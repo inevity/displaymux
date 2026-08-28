@@ -56,6 +56,8 @@ pub(crate) enum ICaptureEvent {
     },
     /// A peer readiness/session update was received on the outgoing connection.
     PeerReadiness(u64),
+    /// Sending input failed before the connection task published readiness loss.
+    PeerTransportFailed(u64),
     /// A valid active peer requested return-to-server release.
     PeerReleaseStarted {
         handle: CaptureHandle,
@@ -67,19 +69,15 @@ pub(crate) enum ICaptureEvent {
 pub(crate) enum CaptureReleaseReason {
     LocalCaptureLost,
     PeerLeft,
-    PeerReadinessLost,
     PeerReleaseRequested,
     ServiceRequested,
     ReleaseBind,
-    TransportFailed,
 }
 
 impl CaptureReleaseReason {
     pub(crate) const fn failure_reason(self) -> Option<&'static str> {
         match self {
             Self::LocalCaptureLost => Some("local_pointer_capture_lost"),
-            Self::PeerReadinessLost => Some("peer_readiness_lost_during_capture"),
-            Self::TransportFailed => Some("peer_transport_failed_during_capture"),
             Self::PeerLeft
             | Self::PeerReleaseRequested
             | Self::ServiceRequested
@@ -396,12 +394,10 @@ impl CaptureTask {
                                     || !pointer_ready
                                     || self.active_peer_session_epoch != Some(session_epoch))
                             {
-                                log::warn!("releasing capture: peer input readiness changed");
-                                self.release_capture(
-                                    capture,
-                                    CaptureReleaseReason::PeerReadinessLost,
-                                )
-                                .await?;
+                                self.state = State::WaitingForAck;
+                                log::warn!(
+                                    "pausing input delivery: peer input readiness changed"
+                                );
                             }
                             self.event_tx
                                 .send(ICaptureEvent::PeerReadiness(handle))
@@ -580,9 +576,11 @@ impl CaptureTask {
 
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
-            debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
-            self.release_capture(capture, CaptureReleaseReason::TransportFailed)
-                .await?;
+            debounce!(PREV_LOG, DUR, log::warn!("pausing input delivery: {e}"));
+            self.state = State::WaitingForAck;
+            self.event_tx
+                .send(ICaptureEvent::PeerTransportFailed(handle))
+                .expect("channel closed");
         }
         Ok(())
     }
@@ -807,20 +805,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_failed_capture_releases_request_a_notification() {
+    fn only_local_capture_loss_requests_a_failure_notification() {
         assert_eq!(CaptureReleaseReason::PeerLeft.failure_reason(), None);
         assert_eq!(CaptureReleaseReason::ReleaseBind.failure_reason(), None);
         assert_eq!(
             CaptureReleaseReason::LocalCaptureLost.failure_reason(),
             Some("local_pointer_capture_lost")
-        );
-        assert_eq!(
-            CaptureReleaseReason::PeerReadinessLost.failure_reason(),
-            Some("peer_readiness_lost_during_capture")
-        );
-        assert_eq!(
-            CaptureReleaseReason::TransportFailed.failure_reason(),
-            Some("peer_transport_failed_during_capture")
         );
     }
     use std::{cell::RefCell, rc::Rc};

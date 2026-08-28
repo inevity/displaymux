@@ -560,7 +560,11 @@ EdgeIntentRetreated(host) ==
     /\ protocol.edge_intent_target = host
     /\ ~protocol.edge_intent_rearmed
     /\ protocol.edge_intent_timer > 0
-    /\ protocol' = [protocol EXCEPT !.edge_intent_rearmed = TRUE]
+    \* Retreat completes phase one. Start a fresh bounded window for the
+    \* deliberate second crossing instead of charging retreat time against it.
+    /\ protocol' = [protocol EXCEPT
+                       !.edge_intent_rearmed = TRUE,
+                       !.edge_intent_timer = EDGE_INTENT_TIMEOUT]
     /\ UNCHANGED <<tv_mode, tv_input, cursor, capture, input_owner, ws_state,
                    subscribe_active, daemon_healthy, pending_switch,
                    reconnect_count, switch_timer, wake_timer, input_signal,
@@ -1168,9 +1172,10 @@ RemoteInputNotReadyReject(host) ==
                    reconnect_count, switch_timer, wake_timer, input_signal,
                    remote_online, remote_input_ready, wake_pending>>
 
-\* Remote host disconnects (power off, crash, network loss).
-\* If displaying, switching to, reserving, or controlling that host, release
-\* both input paths and initiate verified fullscreen SERVER_HOST fallback.
+\* Confirmed remote-host loss (power off, crash, or transport recovery expiry).
+\* A raw heartbeat miss first passes through PeerTransportRecovery and cannot
+\* fire this action. Once loss is confirmed, release both input paths and
+\* initiate verified fullscreen SERVER_HOST fallback.
 RemoteHostOffline(host) ==
     /\ host \in RemoteHosts
     /\ remote_online[host] = TRUE
@@ -1548,5 +1553,9 @@ TLCFiniteState ==
 \*     and pointer together. Timeout or native client failure keeps both local.
 \* C13 (single SSAP owner): one actor serializes writes, correlates responses,
 \*     and publishes state events. No state mutex is held across an await.
+\* C14 (peer transport refinement): raw heartbeat loss enters the bounded
+\*     suspect state in PeerTransportRecovery. Same-session recovery preserves
+\*     ownership; explicit backend loss, session change, or confirmation expiry
+\*     emits the durable failure consumed by RemoteHostOffline.
 
 =================================================================================

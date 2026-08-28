@@ -1194,9 +1194,10 @@ RemoteInputNotReadyReject(host) ==
                    reconnect_count, switch_timer, wake_timer, input_signal,
                    remote_online, remote_input_ready, wake_pending>>
 
-\* Remote host disconnects (power off, crash, network loss).
-\* If displaying, switching to, reserving, or controlling that host, release
-\* both input paths and initiate verified fullscreen SERVER_HOST fallback.
+\* Confirmed remote-host loss (power off, crash, or transport recovery expiry).
+\* A raw heartbeat miss first passes through PeerTransportRecovery and cannot
+\* fire this action. Once loss is confirmed, release both input paths and
+\* initiate verified fullscreen SERVER_HOST fallback.
 RemoteHostOffline(host) ==
     /\ host \in RemoteHosts
     /\ remote_online[host] = TRUE
@@ -1574,6 +1575,10 @@ TLCFiniteState ==
 \*     and pointer together. Timeout or native client failure keeps both local.
 \* C13 (single SSAP owner): one actor serializes writes, correlates responses,
 \*     and publishes state events. No state mutex is held across an await.
+\* C14 (peer transport refinement): raw heartbeat loss enters the bounded
+\*     suspect state in PeerTransportRecovery. Same-session recovery preserves
+\*     ownership; explicit backend loss, session change, or confirmation expiry
+\*     emits the durable failure consumed by RemoteHostOffline.
 
 =================================================================================
 ```
@@ -1587,6 +1592,10 @@ Executable artifacts live in `../tla/`:
   state space is intentionally not claimed as exhaustively checked.
 - `TvDisplaySwitchFinite.cfg`: both remote hosts, timers reduced to 2, one
   request epoch, and up to two switch epochs through `TLCFiniteState`.
+- `PeerTransportRecovery.tla` and `PeerTransportRecovery.cfg`: focused
+  refinement from raw heartbeat loss to confirmed peer loss. The model keeps a
+  committed same-session peer during bounded transport suspicion and separates
+  transport expiry from explicit backend or session failure.
 - `tlc-pre-fix/`: preserved parser, invariant, and liveness check inputs from
   the review that found the defects corrected here.
 
@@ -1596,6 +1605,10 @@ edge-intent protocol. TLC completed with no error: 308,009,681 states generated,
 8,717,850 distinct states, depth 34, all twelve invariants and all four liveness
 properties checked. This is bounded validation, not a proof of the unbounded
 production specification.
+
+The focused peer-transport configuration was checked with TLC 2.19 on
+2026-08-28. TLC completed with no error: 247 states generated, 76 distinct
+states, depth 10, all six invariants and both liveness properties checked.
 
 ## Architecture Design
 
@@ -1696,7 +1709,7 @@ lan-mouse commit. `SwitchComplete` issues a grant; only
 `LanMouseCommitGrant` changes data-plane ownership.
 
 Failure is always recoverable: SwitchFailed, SwitchTimeout, SignalLossRevert,
-WakeTimeout, RemoteInputNotReadyReject, RemoteHostOffline, and
+WakeTimeout, RemoteInputNotReadyReject, confirmed RemoteHostOffline, and
 SSAPDisconnect plus SSAPSubscribe recovery all converge to freshly observed
 fullscreen `SERVER_HOST`, server HDMI signal present, keyboard and pointer
 owners both on `SERVER_HOST`, and idle capture. During a TV-control outage,
@@ -1890,10 +1903,11 @@ freshly observed fullscreen `tv_input = SERVER_HOST`, server signal present,
 | Target active-input mismatch or no HDMI signal | Fresh epoch-tagged query | Input remains local; display by fallback deadline | SwitchTimeout → fallback command/verify |
 | Signal drops after stable connection | Single-flight periodic observation | Input local when detected; display by fallback deadline | SignalLossRevert → fallback command/verify |
 | Remote host input readiness missing before enter | lan-mouse hub readiness report | immediate | RemoteInputNotReadyReject |
-| Bundle reservation or readiness lost while pending/owned | Named-host hub update | input immediate | RemoteInputReadinessUpdate → verified fallback |
+| Explicit keyboard/pointer backend readiness loss while pending/owned | Named-host hub update with current session | input immediate | RemoteInputReadinessUpdate → verified fallback |
 | Grant is stale, expires, or is not committed | Request/lease epoch and deadline | input remains local | GrantTimeout → verified fallback |
 | Wake attempt never completes | Configured wake deadline | input remains local | WakeTimeout invalidates request epoch |
-| Remote host spoke disconnects | lan-mouse hub event | input immediate | RemoteHostOffline → active/deferred fallback |
+| Raw remote-host heartbeat miss | Lan Mouse transport event | preserve ownership for one renewal interval | PeerTransportRecovery suspect → same-session recovery or confirmation |
+| Remote-host transport loss is confirmed | Recovery deadline expires or session changes | input local after confirmation; display by fallback deadline | RemoteHostOffline → active/deferred fallback |
 | Unexpected subscription callback | Target/phase mismatch | input immediate | SubscriptionFires → verified fallback |
 | WebSocket disconnects | Configured keepalive budget | input immediate; display after reconnect | SSAPDisconnect → fallback_deferred → resume |
 | TV reboot | disconnect/reconnect lifecycle | input immediate; display after verified resync | reconnect → subscribe → fallback command/verify |

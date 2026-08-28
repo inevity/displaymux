@@ -11,8 +11,8 @@ use crate::{
     notification::SystemNotifier,
     switch::{
         BundleLeaseManager, EdgeIntentDecision, EdgeIntentGate, EdgeIntentKey, GateContext,
-        GateError, GrantIdentity, PeerBundleReadiness, PreparedGrant, SwitchClientError,
-        SwitchController,
+        GateError, GrantIdentity, PeerBundleReadiness, PeerTransportDecision,
+        PeerTransportRecovery, PreparedGrant, SwitchClientError, SwitchController,
     },
 };
 use futures::StreamExt;
@@ -54,6 +54,13 @@ pub enum ServiceError {
 }
 
 async fn wait_for_switch_deadline(deadline: &mut Option<Pin<Box<Sleep>>>) {
+    match deadline {
+        Some(deadline) => deadline.as_mut().await,
+        None => futures::future::pending().await,
+    }
+}
+
+async fn wait_for_peer_transport_deadline(deadline: &mut Option<Pin<Box<Sleep>>>) {
     match deadline {
         Some(deadline) => deadline.as_mut().await,
         None => futures::future::pending().await,
@@ -103,6 +110,8 @@ pub struct Service {
     switch_controller: Option<SwitchController>,
     system_notifier: SystemNotifier,
     switch_deadline: Option<Pin<Box<Sleep>>>,
+    peer_transport_recovery: PeerTransportRecovery,
+    peer_transport_deadline: Option<Pin<Box<Sleep>>>,
     switch_event_rx: mpsc::Receiver<SwitchTaskEvent>,
     switch_event_tx: mpsc::Sender<SwitchTaskEvent>,
     switch_task: Option<SwitchTask>,
@@ -249,6 +258,8 @@ impl Service {
             switch_controller,
             system_notifier,
             switch_deadline: None,
+            peer_transport_recovery: PeerTransportRecovery::default(),
+            peer_transport_deadline: None,
             switch_event_rx,
             switch_event_tx,
             switch_task: None,
@@ -289,6 +300,9 @@ impl Service {
                 _ = wait_for_switch_deadline(&mut self.switch_deadline) => {
                     self.handle_switch_deadline();
                 }
+                _ = wait_for_peer_transport_deadline(&mut self.peer_transport_deadline) => {
+                    self.handle_peer_transport_deadline();
+                }
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
@@ -303,6 +317,7 @@ impl Service {
         self.capture.release();
         self.cancel_switch_task();
         self.switch_deadline = None;
+        self.clear_peer_transport_recovery();
         log::debug!("terminating capture ...");
         self.capture.terminate().await;
         self.active_switch_capture = None;
@@ -645,6 +660,9 @@ impl Service {
             ICaptureEvent::PeerReadiness(handle) => {
                 self.broadcast_client(handle);
                 self.handle_peer_readiness_change(handle);
+            }
+            ICaptureEvent::PeerTransportFailed(handle) => {
+                self.handle_peer_transport_loss(handle);
             }
             ICaptureEvent::PeerReleaseStarted {
                 handle,
@@ -1327,7 +1345,9 @@ impl Service {
             self.fail_context(context, "controller_missing_after_commit");
             return;
         };
-        if context.target == controller.server_host() {
+        let server_host = controller.server_host();
+        let controller_now_ms = controller.now_ms();
+        if context.target == server_host {
             self.bundle_lease.invalidate();
             self.switch_deadline = None;
             log::info!(
@@ -1340,13 +1360,17 @@ impl Service {
             self.fail_context(context, "peer_missing_after_commit");
             return;
         };
-        let bundle_ready = readiness.online && readiness.keyboard_ready && readiness.pointer_ready;
+        let Some((bundle_ready, session_epoch)) =
+            self.lease_readiness_after_observation(&context, readiness)
+        else {
+            return;
+        };
         if let Err(error) = self.bundle_lease.renew(
             &context.lease.request_id,
             renewed_until_ms,
             bundle_ready,
-            readiness.session_epoch,
-            controller.now_ms(),
+            session_epoch,
+            controller_now_ms,
         ) {
             log::warn!("committed lease acknowledgement rejected locally: {error}");
             self.fail_context(context, "commit_ack_rejected");
@@ -1395,12 +1419,16 @@ impl Service {
             self.fail_context(context, "peer_missing_during_renewal");
             return;
         };
-        let bundle_ready = readiness.online && readiness.keyboard_ready && readiness.pointer_ready;
+        let Some((bundle_ready, session_epoch)) =
+            self.lease_readiness_after_observation(&context, readiness)
+        else {
+            return;
+        };
         if let Err(error) = self.bundle_lease.renew(
             &context.lease.request_id,
             renewed_until_ms,
             bundle_ready,
-            readiness.session_epoch,
+            session_epoch,
             self.controller_now_ms(),
         ) {
             log::warn!("lease renewal acknowledgement rejected locally: {error}");
@@ -1421,16 +1449,161 @@ impl Service {
             return;
         };
         let Some(readiness) = self.peer_readiness(handle) else {
+            self.clear_peer_transport_recovery();
             self.fail_context(context, "peer_removed");
             return;
         };
-        if !readiness.online
-            || !readiness.keyboard_ready
-            || !readiness.pointer_ready
-            || readiness.session_epoch != context.lease.peer_session_epoch
-        {
-            self.fail_context(context, "peer_readiness_lost");
+        self.handle_peer_readiness_observation(context, readiness);
+    }
+
+    fn handle_peer_transport_loss(&mut self, handle: ClientHandle) {
+        let Some(context) = self
+            .bundle_lease
+            .context()
+            .filter(|context| context.handle == handle)
+            .cloned()
+        else {
+            return;
+        };
+        self.handle_peer_readiness_observation(
+            context,
+            PeerBundleReadiness {
+                online: false,
+                keyboard_ready: false,
+                pointer_ready: false,
+                session_epoch: 0,
+            },
+        );
+    }
+
+    fn handle_peer_readiness_observation(
+        &mut self,
+        context: GateContext,
+        readiness: PeerBundleReadiness,
+    ) {
+        let bundle_ready = readiness.online
+            && readiness.keyboard_ready
+            && readiness.pointer_ready
+            && readiness.session_epoch == context.lease.peer_session_epoch;
+        if !self.bundle_lease.is_remote_owned() {
+            if !bundle_ready {
+                self.fail_context(context, "peer_readiness_lost");
+            }
+            return;
         }
+
+        let grace = self
+            .switch_controller
+            .as_ref()
+            .map(SwitchController::renew_interval)
+            .unwrap_or(Duration::ZERO);
+        let recovery_was_pending = self.peer_transport_recovery.deadline().is_some();
+        match self
+            .peer_transport_recovery
+            .observe(&context, readiness, Instant::now(), grace)
+        {
+            PeerTransportDecision::Stable => {
+                self.peer_transport_deadline = None;
+            }
+            PeerTransportDecision::Suspect => {
+                let deadline = self
+                    .peer_transport_recovery
+                    .deadline()
+                    .expect("suspect transport recovery has a deadline");
+                self.peer_transport_deadline = Some(Box::pin(tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(deadline),
+                )));
+                if !recovery_was_pending {
+                    tracing::warn!(
+                        event = "peer_transport_suspect",
+                        target_host = %context.target,
+                        lease_epoch = context.lease.lease_epoch,
+                        recovery_grace_ms = grace.as_millis(),
+                        "peer transport was lost; preserving the committed session while recovery is confirmed"
+                    );
+                }
+            }
+            PeerTransportDecision::Recovered => {
+                self.peer_transport_deadline = None;
+                tracing::info!(
+                    event = "peer_transport_recovered",
+                    target_host = %context.target,
+                    lease_epoch = context.lease.lease_epoch,
+                    peer_session_epoch = context.lease.peer_session_epoch,
+                    "peer transport recovered with the committed session"
+                );
+            }
+            PeerTransportDecision::BackendLost | PeerTransportDecision::SessionChanged => {
+                self.peer_transport_deadline = None;
+                self.fail_context(context, "peer_readiness_lost");
+            }
+            PeerTransportDecision::TransportExpired => {
+                self.peer_transport_deadline = None;
+                self.fail_context(context, "peer_offline");
+            }
+        }
+    }
+
+    fn lease_readiness_after_observation(
+        &mut self,
+        context: &GateContext,
+        readiness: PeerBundleReadiness,
+    ) -> Option<(bool, u64)> {
+        self.handle_peer_readiness_observation(context.clone(), readiness);
+        if !self
+            .bundle_lease
+            .context()
+            .is_some_and(|current| current.same_identity(context))
+        {
+            return None;
+        }
+        if self.peer_transport_recovery.is_pending_for(context) {
+            return Some((true, context.lease.peer_session_epoch));
+        }
+        Some((
+            readiness.online && readiness.keyboard_ready && readiness.pointer_ready,
+            readiness.session_epoch,
+        ))
+    }
+
+    fn handle_peer_transport_deadline(&mut self) {
+        self.peer_transport_deadline = None;
+        let Some(context) = self.bundle_lease.context().cloned() else {
+            self.peer_transport_recovery.clear();
+            return;
+        };
+        match self
+            .peer_transport_recovery
+            .expire(&context, Instant::now())
+        {
+            PeerTransportDecision::Suspect => {
+                let deadline = self
+                    .peer_transport_recovery
+                    .deadline()
+                    .expect("suspect transport recovery has a deadline");
+                self.peer_transport_deadline = Some(Box::pin(tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(deadline),
+                )));
+            }
+            PeerTransportDecision::TransportExpired => {
+                tracing::warn!(
+                    event = "peer_transport_confirmed_lost",
+                    target_host = %context.target,
+                    lease_epoch = context.lease.lease_epoch,
+                    "peer transport did not recover before the confirmation deadline"
+                );
+                self.fail_context(context, "peer_offline");
+            }
+            PeerTransportDecision::Stable
+            | PeerTransportDecision::Recovered
+            | PeerTransportDecision::BackendLost
+            | PeerTransportDecision::SessionChanged => {}
+        }
+    }
+
+    fn clear_peer_transport_recovery(&mut self) {
+        self.peer_transport_recovery.clear();
+        self.peer_transport_deadline = None;
     }
 
     fn controller_now_ms(&self) -> u64 {
@@ -1492,6 +1665,7 @@ impl Service {
         reason: &'static str,
         detail: Option<String>,
     ) {
+        self.clear_peer_transport_recovery();
         self.clipboard.handle().cancel(
             ClipboardTransitionId::Outgoing {
                 lease_epoch: context.lease.lease_epoch,
@@ -1528,6 +1702,7 @@ impl Service {
     }
 
     fn defer_failure_until_capture_release(&mut self, context: GateContext, reason: &'static str) {
+        self.clear_peer_transport_recovery();
         self.clipboard.handle().cancel(
             ClipboardTransitionId::Outgoing {
                 lease_epoch: context.lease.lease_epoch,
@@ -1554,6 +1729,7 @@ impl Service {
     }
 
     fn release_gate_after_capture(&mut self, reason: &'static str, notify_failure: bool) {
+        self.clear_peer_transport_recovery();
         let Some(context) = self.bundle_lease.invalidate() else {
             return;
         };

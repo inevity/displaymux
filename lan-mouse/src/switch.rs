@@ -198,6 +198,10 @@ impl BundleLeaseManager {
         }
     }
 
+    pub(crate) fn is_remote_owned(&self) -> bool {
+        matches!(self.state, BundleGateState::RemoteOwned { .. })
+    }
+
     pub(crate) fn reserve(
         &mut self,
         handle: ClientHandle,
@@ -406,6 +410,119 @@ pub(crate) struct PeerBundleReadiness {
     pub(crate) keyboard_ready: bool,
     pub(crate) pointer_ready: bool,
     pub(crate) session_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerTransportDecision {
+    Stable,
+    Suspect,
+    Recovered,
+    BackendLost,
+    SessionChanged,
+    TransportExpired,
+}
+
+#[derive(Clone, Debug)]
+struct PendingPeerTransportRecovery {
+    context: GateContext,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PeerTransportRecovery {
+    pending: Option<PendingPeerTransportRecovery>,
+}
+
+impl PeerTransportRecovery {
+    pub(crate) fn observe(
+        &mut self,
+        context: &GateContext,
+        readiness: PeerBundleReadiness,
+        now: Instant,
+        grace: Duration,
+    ) -> PeerTransportDecision {
+        if readiness.online && readiness.session_epoch != 0 {
+            let pending_deadline = self
+                .pending
+                .as_ref()
+                .filter(|pending| pending.context.same_identity(context))
+                .map(|pending| pending.expires_at);
+            if readiness.session_epoch != context.lease.peer_session_epoch {
+                self.pending = None;
+                return PeerTransportDecision::SessionChanged;
+            }
+            if !readiness.keyboard_ready || !readiness.pointer_ready {
+                self.pending = None;
+                return PeerTransportDecision::BackendLost;
+            }
+            if pending_deadline.is_some_and(|deadline| deadline <= now) {
+                self.pending = None;
+                return PeerTransportDecision::TransportExpired;
+            }
+            let recovered = pending_deadline.is_some();
+            self.pending = None;
+            return if recovered {
+                PeerTransportDecision::Recovered
+            } else {
+                PeerTransportDecision::Stable
+            };
+        }
+
+        if let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.context.same_identity(context))
+        {
+            if pending.expires_at <= now {
+                self.pending = None;
+                return PeerTransportDecision::TransportExpired;
+            }
+            return PeerTransportDecision::Suspect;
+        }
+
+        let Some(expires_at) = now
+            .checked_add(grace)
+            .filter(|expires_at| *expires_at > now)
+        else {
+            self.pending = None;
+            return PeerTransportDecision::TransportExpired;
+        };
+        self.pending = Some(PendingPeerTransportRecovery {
+            context: context.clone(),
+            expires_at,
+        });
+        PeerTransportDecision::Suspect
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|pending| pending.expires_at)
+    }
+
+    pub(crate) fn is_pending_for(&self, context: &GateContext) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.context.same_identity(context))
+    }
+
+    pub(crate) fn expire(&mut self, context: &GateContext, now: Instant) -> PeerTransportDecision {
+        let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.context.same_identity(context))
+        else {
+            self.pending = None;
+            return PeerTransportDecision::Stable;
+        };
+        if pending.expires_at > now {
+            return PeerTransportDecision::Suspect;
+        }
+        self.pending = None;
+        PeerTransportDecision::TransportExpired
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending = None;
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1177,6 +1294,143 @@ mod tests {
                 50,
             )
             .unwrap()
+    }
+
+    fn readiness(online: bool, keyboard: bool, pointer: bool, session: u64) -> PeerBundleReadiness {
+        PeerBundleReadiness {
+            online,
+            keyboard_ready: keyboard,
+            pointer_ready: pointer,
+            session_epoch: session,
+        }
+    }
+
+    #[test]
+    fn transient_transport_loss_recovers_the_same_session() {
+        let context = reserve(&mut BundleLeaseManager::default());
+        let now = Instant::now();
+        let grace = Duration::from_secs(5);
+        let mut recovery = PeerTransportRecovery::default();
+
+        assert_eq!(
+            recovery.observe(&context, readiness(false, false, false, 0), now, grace),
+            PeerTransportDecision::Suspect
+        );
+        assert_eq!(
+            recovery.observe(
+                &context,
+                readiness(true, true, true, 22),
+                now.checked_add(Duration::from_secs(1)).unwrap(),
+                grace,
+            ),
+            PeerTransportDecision::Recovered
+        );
+        assert_eq!(recovery.deadline(), None);
+    }
+
+    #[test]
+    fn late_same_session_recovery_cannot_extend_confirmation_deadline() {
+        let context = reserve(&mut BundleLeaseManager::default());
+        let now = Instant::now();
+        let grace = Duration::from_secs(5);
+        let mut recovery = PeerTransportRecovery::default();
+
+        assert_eq!(
+            recovery.observe(&context, readiness(false, false, false, 0), now, grace),
+            PeerTransportDecision::Suspect
+        );
+        assert_eq!(
+            recovery.observe(
+                &context,
+                readiness(true, true, true, 22),
+                now.checked_add(grace).unwrap(),
+                grace,
+            ),
+            PeerTransportDecision::TransportExpired
+        );
+        assert_eq!(recovery.deadline(), None);
+    }
+
+    #[test]
+    fn repeated_transport_loss_does_not_extend_confirmation_deadline() {
+        let context = reserve(&mut BundleLeaseManager::default());
+        let now = Instant::now();
+        let grace = Duration::from_secs(5);
+        let mut recovery = PeerTransportRecovery::default();
+
+        assert_eq!(
+            recovery.observe(&context, readiness(false, false, false, 0), now, grace),
+            PeerTransportDecision::Suspect
+        );
+        let deadline = recovery.deadline();
+        assert_eq!(
+            recovery.observe(
+                &context,
+                readiness(false, false, false, 0),
+                now.checked_add(Duration::from_secs(4)).unwrap(),
+                grace,
+            ),
+            PeerTransportDecision::Suspect
+        );
+        assert_eq!(recovery.deadline(), deadline);
+    }
+
+    #[test]
+    fn persistent_transport_loss_expires_after_confirmation_window() {
+        let context = reserve(&mut BundleLeaseManager::default());
+        let now = Instant::now();
+        let grace = Duration::from_secs(5);
+        let mut recovery = PeerTransportRecovery::default();
+
+        assert_eq!(
+            recovery.observe(&context, readiness(false, false, false, 0), now, grace),
+            PeerTransportDecision::Suspect
+        );
+        assert_eq!(
+            recovery.expire(&context, now.checked_add(grace).unwrap()),
+            PeerTransportDecision::TransportExpired
+        );
+        assert_eq!(recovery.deadline(), None);
+    }
+
+    #[test]
+    fn explicit_backend_loss_fails_without_transport_grace() {
+        let context = reserve(&mut BundleLeaseManager::default());
+        let mut recovery = PeerTransportRecovery::default();
+
+        assert_eq!(
+            recovery.observe(
+                &context,
+                readiness(true, false, true, 22),
+                Instant::now(),
+                Duration::from_secs(5),
+            ),
+            PeerTransportDecision::BackendLost
+        );
+        assert_eq!(recovery.deadline(), None);
+    }
+
+    #[test]
+    fn changed_session_cannot_inherit_suspect_lease() {
+        let context = reserve(&mut BundleLeaseManager::default());
+        let now = Instant::now();
+        let grace = Duration::from_secs(5);
+        let mut recovery = PeerTransportRecovery::default();
+
+        assert_eq!(
+            recovery.observe(&context, readiness(false, false, false, 0), now, grace),
+            PeerTransportDecision::Suspect
+        );
+        assert_eq!(
+            recovery.observe(
+                &context,
+                readiness(true, true, true, 23),
+                now.checked_add(Duration::from_secs(1)).unwrap(),
+                grace,
+            ),
+            PeerTransportDecision::SessionChanged
+        );
+        assert_eq!(recovery.deadline(), None);
     }
 
     fn arm(manager: &mut BundleLeaseManager, context: &GateContext) -> GrantIdentity {
