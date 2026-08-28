@@ -169,6 +169,13 @@ lan-mouse daemon
 The Ansible deployment under [`deploy/`](deploy/README.md) renders these files
 from the sanitized inventory and group-variable examples.
 
+> [!IMPORTANT]
+> On a Linux controller host using Hyprlock or Hypridle, starting the lock
+> screen must not stop `lan-mouse.service` or `tv-multiview.service`. Keep both
+> services running while the controller session is locked so that the active
+> remote host retains keyboard and pointer input. Do not add service-stopping
+> commands to `on_lock_cmd` or a lock listener's `on-timeout` command.
+
 ### 5. Move between hosts
 
 Movement follows `displaymux_host_assignments`. The controller reaches the left
