@@ -118,6 +118,8 @@ struct State {
     keyboard: Option<WlKeyboard>,
     pointer_lock: Option<ZwpLockedPointerV1>,
     pointer_lock_state: PointerLockState,
+    // Diagnostic identity only; never used to authorize or release capture.
+    pointer_lock_generation: u64,
     pending_begin: Option<Position>,
     rel_pointer: Option<ZwpRelativePointerV1>,
     shortcut_inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
@@ -360,6 +362,7 @@ impl LayerShellInputCapture {
             },
             pointer_lock: None,
             pointer_lock_state: PointerLockState::Released,
+            pointer_lock_generation: 0,
             pending_begin: None,
             rel_pointer: None,
             shortcut_inhibitor: None,
@@ -413,6 +416,24 @@ impl LayerShellInputCapture {
 }
 
 impl State {
+    fn trace_capture_state(&self, action: &'static str) {
+        tracing::info!(
+            target: "lan_mouse::capture_diagnostics",
+            event = "wayland_capture_state",
+            action,
+            lock_generation = self.pointer_lock_generation,
+            pointer = ?self.pointer.as_ref().map(|pointer| pointer.id()),
+            pointer_lock = ?self.pointer_lock.as_ref().map(|lock| lock.id()),
+            lock_state = ?self.pointer_lock_state,
+            focused_surface = ?self.focused.as_ref().map(|window| window.surface.id()),
+            focused_edge = ?self.focused.as_ref().map(|window| window.pos),
+            focused_serial = ?self.focused_serial,
+            pending_begin = ?self.pending_begin,
+            queued_events = self.pending_events.len(),
+            "Wayland capture state"
+        );
+    }
+
     fn update_output_info(&mut self, name: u32) {
         let output = self
             .outputs
@@ -479,6 +500,7 @@ impl State {
 
         // lock pointer
         if self.pointer_lock.is_none() {
+            self.pointer_lock_generation = self.pointer_lock_generation.wrapping_add(1);
             self.pointer_lock_state = PointerLockState::Pending;
             self.pointer_lock = Some(self.globals.pointer_constraints.lock_pointer(
                 surface,
@@ -488,6 +510,7 @@ impl State {
                 qh,
                 (),
             ));
+            self.trace_capture_state("lock_requested");
         }
 
         // request relative input
@@ -536,6 +559,7 @@ impl State {
     }
 
     fn ungrab(&mut self) {
+        self.trace_capture_state("ungrab_requested");
         // get focused client
         let window = match self.focused.as_ref() {
             Some(focused) => focused,
@@ -566,9 +590,11 @@ impl State {
             shortcut_inhibitor.destroy();
             self.shortcut_inhibitor = None;
         }
+        self.trace_capture_state("ungrab_requests_queued");
     }
 
     fn resume_if_focused(&mut self, pos: Position) -> bool {
+        self.trace_capture_state("resume_requested");
         if !same_focused_edge(self.focused.as_ref().map(|window| window.pos), pos) {
             return false;
         }
@@ -734,6 +760,7 @@ impl Capture for LayerShellInputCapture {
         inner.flush_events()?;
         inner.roundtrip()?;
         let resumed = inner.state.pointer_lock_state == PointerLockState::Locked;
+        inner.state.trace_capture_state("resume_roundtrip_completed");
         if !resumed {
             log::warn!("Wayland pointer lock was not confirmed while resuming {pos} capture");
             inner.state.ungrab();
@@ -813,6 +840,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
+            tracing::info!(
+                target: "lan_mouse::capture_diagnostics",
+                event = "wayland_seat_capabilities",
+                ?capabilities,
+                "Wayland seat capabilities received"
+            );
+            state.trace_capture_state("before_seat_capabilities");
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 if let Some(p) = state.pointer.take() {
                     p.release();
@@ -825,6 +859,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 }
                 seat.get_keyboard(qh, ());
             }
+            state.trace_capture_state("after_seat_capabilities");
         }
     }
 }
@@ -842,9 +877,20 @@ impl Dispatch<WlPointer, ()> for State {
             wl_pointer::Event::Enter {
                 serial,
                 surface,
-                surface_x: _,
-                surface_y: _,
+                surface_x,
+                surface_y,
             } => {
+                tracing::info!(
+                    target: "lan_mouse::capture_diagnostics",
+                    event = "wayland_pointer_enter",
+                    event_pointer = ?pointer.id(),
+                    event_surface = ?surface.id(),
+                    serial,
+                    surface_x,
+                    surface_y,
+                    "Wayland pointer enter received"
+                );
+                app.trace_capture_state("before_pointer_enter");
                 // get client corresponding to the focused surface
                 {
                     if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {
@@ -862,8 +908,20 @@ impl Dispatch<WlPointer, ()> for State {
                     .map(|w| w.pos)
                     .unwrap();
                 app.begin_when_pointer_locked(pos);
+                app.trace_capture_state("after_pointer_enter");
             }
-            wl_pointer::Event::Leave { .. } => {
+            wl_pointer::Event::Leave { serial, surface } => {
+                tracing::info!(
+                    target: "lan_mouse::capture_diagnostics",
+                    event = "wayland_pointer_leave",
+                    event_pointer = ?pointer.id(),
+                    event_surface = ?surface.id(),
+                    serial,
+                    matches_current_pointer = app.pointer.as_ref().is_some_and(|current| current == pointer),
+                    matches_focused_surface = app.focused.as_ref().is_some_and(|window| window.surface == surface),
+                    "Wayland pointer leave received"
+                );
+                app.trace_capture_state("before_pointer_leave");
                 let retreated_pos = app.focused.as_ref().map(|window| window.pos);
                 /* There are rare cases, where when a window is opened in
                  * just the wrong moment, the pointer is released, while
@@ -882,6 +940,7 @@ impl Dispatch<WlPointer, ()> for State {
                     app.pending_events
                         .push_back((pos, CaptureEvent::EdgeRetreated));
                 }
+                app.trace_capture_state("after_pointer_leave");
             }
             wl_pointer::Event::Button {
                 serial: _,
@@ -1027,7 +1086,17 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if !app.current_pointer_lock(pointer_lock) {
+        let current_lock = app.current_pointer_lock(pointer_lock);
+        tracing::info!(
+            target: "lan_mouse::capture_diagnostics",
+            event = "wayland_pointer_lock_event",
+            protocol_event = ?event,
+            event_lock = ?pointer_lock.id(),
+            current_lock,
+            "Wayland pointer lock event received"
+        );
+        app.trace_capture_state("before_pointer_lock_event");
+        if !current_lock {
             return;
         }
         match event {
@@ -1046,6 +1115,7 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
             }
             _ => {}
         }
+        app.trace_capture_state("after_pointer_lock_event");
     }
 }
 

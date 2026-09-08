@@ -123,6 +123,7 @@ impl Capture {
         let cancellation_token = CancellationToken::new();
         let gate = Rc::new(RefCell::new(CaptureGate::default()));
         let capture_task = CaptureTask {
+            diagnostic_active_lease_epoch: None,
             active_peer_session_epoch: None,
             active_client: None,
             backend,
@@ -241,6 +242,8 @@ macro_rules! debounce {
 }
 
 struct CaptureTask {
+    // Diagnostic identity only; the gate remains the authorization authority.
+    diagnostic_active_lease_epoch: Option<u64>,
     active_peer_session_epoch: Option<u64>,
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
@@ -485,6 +488,20 @@ impl CaptureTask {
         let (handle, event) = event;
         log::trace!("({handle}): {event:?}");
 
+        if matches!(event, CaptureEvent::Begin | CaptureEvent::EdgeRetreated) {
+            tracing::info!(
+                target: "lan_mouse::capture_diagnostics",
+                event = "capture_control_event",
+                capture_event = ?event,
+                handle,
+                active_client = ?self.active_client,
+                active_lease_epoch = ?self.diagnostic_active_lease_epoch,
+                peer_session_epoch = ?self.active_peer_session_epoch,
+                last_armed_lease_epoch = self.gate.borrow().last_epoch,
+                "Capture control event received"
+            );
+        }
+
         if event == CaptureEvent::EdgeRetreated {
             if self.active_client == Some(handle) {
                 log::warn!("releasing capture: local pointer capture was lost");
@@ -555,6 +572,15 @@ impl CaptureTask {
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.active_peer_session_epoch = Some(permit.peer_session_epoch);
+            self.diagnostic_active_lease_epoch = Some(permit.lease_epoch);
+            tracing::info!(
+                target: "lan_mouse::capture_diagnostics",
+                event = "capture_lease_activated",
+                handle,
+                lease_epoch = permit.lease_epoch,
+                peer_session_epoch = permit.peer_session_epoch,
+                "Capture lease activated"
+            );
         }
 
         if Some(handle) != self.active_client {
@@ -590,6 +616,16 @@ impl CaptureTask {
         capture: &mut InputCapture,
         reason: CaptureReleaseReason,
     ) -> Result<(), CaptureError> {
+        tracing::info!(
+            target: "lan_mouse::capture_diagnostics",
+            event = "capture_release_requested",
+            ?reason,
+            active_client = ?self.active_client,
+            active_lease_epoch = ?self.diagnostic_active_lease_epoch,
+            peer_session_epoch = ?self.active_peer_session_epoch,
+            "Capture release requested"
+        );
+        self.diagnostic_active_lease_epoch = None;
         let released_handle = self.active_client.take();
         let pressed_keys = if released_handle.is_some() {
             capture.take_pressed_keys()
