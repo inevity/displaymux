@@ -6,3 +6,4 @@
 /osswitch-vendor-*/
 /osswitch-vendor-*.zip
 /ansible-local-*/
+/diagnostics/

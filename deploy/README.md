@@ -15,6 +15,13 @@ Two binary sources are supported:
 - `github_release` downloads the published native archives, verifies their
   manifest-provided SHA-256 digests, and skips native compilation.
 
+Native builds run workspace tests by default. For an explicitly requested
+build-only diagnostic deployment, set `lan_mouse_native_tests: false`.
+Set `lan_mouse_capture_backends` to a mapping of Linux inventory host names to
+capture backends when a host must keep an explicit backend selection; omitted
+hosts retain automatic selection. The Linux service template passes the selected
+value through `--capture-backend`.
+
 Release mode deploys no-GTK Lan Mouse on Linux x86_64/ARM64, macOS
 Intel/Apple Silicon, and Windows x86_64. It deploys `tv-multiview` only on the
 Linux x86_64 controller. The Windows and macOS controller archives are

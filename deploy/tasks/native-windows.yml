@@ -253,6 +253,7 @@
 - name: Build and test lan-mouse natively on Windows
   block:
     - name: Run no-GTK Windows workspace tests
+      when: lan_mouse_native_tests | default(true) | bool
       ansible.windows.win_shell: |
         $ErrorActionPreference = 'Stop'
         $env:CARGO_HOME = "{{ win_cargo_home }}"

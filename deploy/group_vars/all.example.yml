@@ -4,6 +4,8 @@
 # Lan Mouse source and release selection.
 lan_mouse_repo_url: "https://github.com/inevity/displaymux.git"
 lan_mouse_install_method: native_build  # native_build|github_release
+lan_mouse_native_tests: true  # Disable only for an explicitly requested build-only deployment.
+lan_mouse_capture_backends: {}  # Optional Linux inventory-host -> capture backend overrides.
 lan_mouse_github_repository: "inevity/displaymux"
 lan_mouse_github_release_tag: latest  # latest or an immutable release tag
 lan_mouse_rust_toolchain: "1.95.0"

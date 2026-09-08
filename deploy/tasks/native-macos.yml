@@ -169,6 +169,7 @@
     PATH: "{{ mac_cargo.stdout | trim | dirname }}:{{ ansible_facts.env.PATH }}"
   block:
     - name: Run no-GTK macOS workspace tests
+      when: lan_mouse_native_tests | default(true) | bool
       ansible.builtin.command:
         argv:
           - "{{ mac_cargo.stdout | trim }}"

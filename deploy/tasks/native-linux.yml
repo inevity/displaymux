@@ -85,7 +85,7 @@
 
     - name: Build and test package as the desktop user
       ansible.builtin.command:
-        argv: [makepkg, --force, --noconfirm, --check, --cleanbuild]
+        argv: [makepkg, --force, --noconfirm, "{{ '--check' if (lan_mouse_native_tests | default(true) | bool) else '--nocheck' }}", --cleanbuild]
         chdir: "{{ ansible_facts.env.HOME }}/.cache/lan-mouse-pkgbuild"
       changed_when: true
 
