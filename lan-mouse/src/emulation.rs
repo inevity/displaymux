@@ -462,8 +462,9 @@ impl ListenTask {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(addr);
-                            self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
-                            pending_releases.disconnected(addr);
+                            // Silence releases pressed keys, but does not close the transport.
+                            // Keep the return barrier and any release retry until an actual
+                            // disconnect; input can resume on this same connection without Enter.
                             false
                         } else {
                             true
@@ -825,6 +826,92 @@ mod tests {
 
     fn peer() -> SocketAddr {
         "127.0.0.1:4242".parse().unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_peer_keeps_return_registration_and_retries_release() {
+        use std::sync::{Arc, RwLock};
+        use tokio::{net::UdpSocket, task::LocalSet, time::timeout};
+        use webrtc_dtls::{config::Config, conn::DTLSConn, crypto::Certificate};
+        use webrtc_util::Conn;
+
+        let _ = env_logger::builder().is_test(true).try_init();
+        LocalSet::new().run_until(async {
+            timeout(Duration::from_secs(15), async {
+                let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+                let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let listen_addr = reserved.local_addr().unwrap();
+                drop(reserved);
+                let authorized = Arc::new(RwLock::new(HashMap::from([
+                    (crate::crypto::certificate_fingerprint(&cert), "test peer".to_owned()),
+                ])));
+                let listener = LanMouseListener::new(listen_addr.port(), cert.clone(), authorized)
+                    .await.unwrap();
+                let proxy = EmulationProxy::new(Some(input_emulation::Backend::Dummy), None);
+                let keyboard_ready = proxy.keyboard_ready.clone();
+                let pointer_ready = proxy.pointer_ready.clone();
+                let (request_tx, request_rx) = channel();
+                let (event_tx, event_rx) = channel();
+                let task = spawn_local(ListenTask { listener, emulation_proxy: proxy, request_rx, event_tx }.run());
+                let mut emulation = Emulation { task, request_tx, event_rx };
+                assert!(matches!(emulation.event().await, EmulationEvent::EmulationEnabled { .. }));
+                // Supply ready capabilities for the protocol test without injecting OS input.
+                keyboard_ready.set(true);
+                pointer_ready.set(true);
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let peer_addr = socket.local_addr().unwrap();
+                socket.connect(listen_addr).await.unwrap();
+                let conn = DTLSConn::new(Arc::new(socket), Config {
+                    certificates: vec![cert],
+                    insecure_skip_verify: true,
+                    ..Default::default()
+                }, true, None).await.unwrap();
+                let (bytes, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) =
+                    ProtoEvent::Enter(Position::Left).into();
+                conn.send(&bytes[..len]).await.unwrap();
+                loop {
+                    match emulation.event().await {
+                        EmulationEvent::ReleaseCapture { completion } => { completion.send(true).unwrap(); }
+                        EmulationEvent::Entered { addr, .. } => { assert_eq!(addr, peer_addr); break; }
+                        EmulationEvent::Disconnected { .. } => panic!("peer disconnected during enter"),
+                        _ => {}
+                    }
+                }
+                let mut bytes = [0; lan_mouse_proto::MAX_EVENT_SIZE];
+                conn.recv(&mut bytes).await.unwrap();
+                assert!(matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::Ack(_)));
+
+                emulation.request_capture_release(peer_addr, 7);
+                conn.recv(&mut bytes).await.unwrap();
+                assert!(matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::ReleaseRequest { release_epoch: 7 }));
+
+                // No traffic across the production five-second maintenance tick.
+                // The service must retain its incoming return barrier throughout.
+                let deadline = tokio::time::sleep(Duration::from_secs(6));
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => break,
+                        event = emulation.event() => assert!(!matches!(event, EmulationEvent::Disconnected { .. }), "idle timeout removed the return barrier"),
+                    }
+                }
+                let (ping, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+                conn.send(&ping[..len]).await.unwrap();
+                loop {
+                    conn.recv(&mut bytes).await.unwrap();
+                    if matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::ReleaseRequest { release_epoch: 7 }) {
+                        break;
+                    }
+                }
+                let (ack, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) =
+                    ProtoEvent::ReleaseAck { release_epoch: 7 }.into();
+                conn.send(&ack[..len]).await.unwrap();
+                assert!(matches!(emulation.event().await, EmulationEvent::ReleaseAcknowledged { release_epoch: 7, .. }));
+                conn.close().await.unwrap();
+                assert!(matches!(emulation.event().await, EmulationEvent::Disconnected { addr } if addr == peer_addr));
+                emulation.terminate().await;
+            }).await.expect("return handshake did not finish");
+        }).await;
     }
 
     #[test]
