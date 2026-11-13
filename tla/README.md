@@ -1,5 +1,15 @@
 # TvDisplaySwitch TLC Artifacts
 
+The [2026-11-13 edge-switch audit](../docs/edge_switch_formal_audit_2026-11-13.md)
+and [125-configuration result inventory](../docs/edge_switch_formal_results_2026-11-13.md)
+cover `EdgeGeometry`, `EdgeHandoff`, `NativeCaptureQueue`,
+`InputReleaseLifecycle*` and `TransportLifetime*`. These include current-code
+counterexamples, proposed contracts, mutants and reachability witnesses.
+The combined proposed handoff contract fails its native-release/TV-completion
+ordering requirement. A `corrected` configuration name is not a production
+qualification, and passing selected witness schedules is not an unrestricted
+state-space pass. The audit records exact bounds, fairness and source limits.
+
 `TvDisplaySwitch.tla` is mechanically extracted from the TLA+ code block in
 `../docs/fullscreenmultiviewswitchdesign.md`. Keep the two copies identical.
 
@@ -39,10 +49,10 @@ java -XX:+UseParallelGC \
 from `/tmp` after the first checker run. Those files document the parser,
 safety, and liveness failures and are not canonical runnable modules.
 
-## Latest Completed Check
+## Controller and peer-health checks
 
-TLC 2.19 completed `PeerTransportRecovery.cfg` on 2026-08-28 with no
-error:
+TLC `2026.09.03.193042` reran `PeerTransportRecovery.cfg` on 2026-11-13
+with no error:
 
 - 247 states generated
 - 76 distinct states
@@ -50,14 +60,20 @@ error:
 - all six invariants checked
 - both liveness properties checked
 
-TLC 2.19 completed `TvDisplaySwitchFinite.cfg` on 2026-07-14 after the
-edge-intent protocol was added, with no error:
+TLC `2026.09.03.193042` reran `TvDisplaySwitchFinite.cfg` on 2026-11-13.
+The initial 4 GB run exhausted its heap during final liveness checking;
+checkpoint recovery with 12 GB completed with no error:
 
-- 308,009,681 states generated
+- 308,009,681 states generated in the initial full exploration
+- 44,488,504 states generated during checkpoint recovery
 - 8,717,850 distinct states
 - depth 34
 - all twelve invariants checked
 - all four liveness properties checked
+
+The audit records the exact commands, original memory failure, recovery result
+and scope limits. This controller-model pass does not qualify native geometry,
+queued events, input cleanup or a second ownership visit.
 
 The corrected model also requires first edge contact, backend retreat evidence,
 and a second matching contact before reservation, wake, TV control, readiness
