@@ -486,14 +486,14 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 0, // Vertical
-                        value: v as f64,
+                        value: -(v as f64),
                     })));
                 }
                 if h != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
                         axis: 1, // Horizontal
-                        value: h as f64,
+                        value: -(h as f64),
                     })));
                 }
             } else {
@@ -506,7 +506,7 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(
                         PointerEvent::AxisDiscrete120 {
                             axis: 0, // Vertical
-                            value: V120_STEPS_PER_LINE * v as i32,
+                            value: (v as i32).saturating_mul(-V120_STEPS_PER_LINE),
                         },
                     )));
                 }
@@ -514,7 +514,7 @@ fn get_events(
                     result.push(CaptureEvent::Input(Event::Pointer(
                         PointerEvent::AxisDiscrete120 {
                             axis: 1, // Horizontal
-                            value: V120_STEPS_PER_LINE * h as i32,
+                            value: (h as i32).saturating_mul(-V120_STEPS_PER_LINE),
                         },
                     )));
                 }
@@ -1027,6 +1027,58 @@ extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_scroll_capture_uses_wire_direction_on_both_axes() {
+        use core_graphics::event::ScrollEventUnit;
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        for axis in [0, 1] {
+            for native_value in [-3, 3] {
+                for continuous in [false, true] {
+                    let units = if continuous {
+                        ScrollEventUnit::PIXEL
+                    } else {
+                        ScrollEventUnit::LINE
+                    };
+                    let (vertical, horizontal) = if axis == 0 {
+                        (native_value, 0)
+                    } else {
+                        (0, native_value)
+                    };
+                    let event = CGEvent::new_scroll_event(
+                        source.clone(),
+                        units,
+                        2,
+                        vertical,
+                        horizontal,
+                        0,
+                    )
+                    .unwrap();
+                    let mut events = Vec::new();
+                    get_events(
+                        &CGEventType::ScrollWheel,
+                        &event,
+                        &mut events,
+                        &mut XMods::empty(),
+                    )
+                    .unwrap();
+                    let expected = if continuous {
+                        PointerEvent::Axis {
+                            time: 0,
+                            axis,
+                            value: -(native_value as f64),
+                        }
+                    } else {
+                        PointerEvent::AxisDiscrete120 {
+                            axis,
+                            value: -native_value * 40,
+                        }
+                    };
+                    assert_eq!(events, vec![CaptureEvent::Input(Event::Pointer(expected))]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn topology_bounds_are_recomputed_instead_of_accumulated() {

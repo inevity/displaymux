@@ -204,6 +204,17 @@ fn post_event(event: &CGEvent) {
     event.post(CGEventTapLocation::HID);
 }
 
+fn scroll_event(source: CGEventSource, units: u32, axis: u8, value: i32) -> Result<CGEvent, ()> {
+    // The wire follows Wayland: positive means down/right. Quartz uses up/left.
+    let value = value.saturating_neg();
+    let (count, vertical, horizontal) = match axis {
+        0 => (1, value, 0),
+        1 => (2, 0, value),
+        _ => return Err(()),
+    };
+    CGEvent::new_scroll_event(source, units, count, vertical, horizontal, 0)
+}
+
 fn pointer_delta(from: CGPoint, to: CGPoint) -> (i64, i64) {
     ((to.x - from.x) as i64, (to.y - from.y) as i64)
 }
@@ -524,21 +535,11 @@ impl Emulation for MacOSEmulation {
                         value,
                     } => {
                         let value = value as i32;
-                        let (count, wheel1, wheel2, wheel3) = match axis {
-                            0 => (1, value, 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
-                            1 => (2, 0, value, 0), // 1 = horizontal => 2 scroll wheel devices (y, x) -> (0, x)
-                            _ => {
-                                log::warn!("invalid scroll event: {axis}, {value}");
-                                return Ok(());
-                            }
-                        };
-                        let event = match CGEvent::new_scroll_event(
+                        let event = match scroll_event(
                             self.event_source.clone(),
                             ScrollEventUnit::PIXEL,
-                            count,
-                            wheel1,
-                            wheel2,
-                            wheel3,
+                            axis,
+                            value,
                         ) {
                             Ok(e) => e,
                             Err(()) => {
@@ -550,21 +551,11 @@ impl Emulation for MacOSEmulation {
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         const LINES_PER_STEP: i32 = 3;
-                        let (count, wheel1, wheel2, wheel3) = match axis {
-                            0 => (1, value / (120 / LINES_PER_STEP), 0, 0), // 0 = vertical => 1 scroll wheel device (y axis)
-                            1 => (2, 0, value / (120 / LINES_PER_STEP), 0), // 1 = horizontal => 2 scroll wheel devices (y, x) -> (0, x)
-                            _ => {
-                                log::warn!("invalid scroll event: {axis}, {value}");
-                                return Ok(());
-                            }
-                        };
-                        let event = match CGEvent::new_scroll_event(
+                        let event = match scroll_event(
                             self.event_source.clone(),
                             ScrollEventUnit::LINE,
-                            count,
-                            wheel1,
-                            wheel2,
-                            wheel3,
+                            axis,
+                            value / (120 / LINES_PER_STEP),
                         ) {
                             Ok(e) => e,
                             Err(()) => {
@@ -731,6 +722,42 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_scroll_events_preserve_wire_direction_on_both_axes() {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        for axis in [0, 1] {
+            for value in [-120, -15, 0, 15, 120] {
+                for (units, fields) in [
+                    (
+                        ScrollEventUnit::LINE,
+                        [
+                            EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+                            EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                        ],
+                    ),
+                    (
+                        ScrollEventUnit::PIXEL,
+                        [
+                            EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
+                            EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                        ],
+                    ),
+                ] {
+                    let event = scroll_event(source.clone(), units, axis, value).unwrap();
+                    assert_eq!(
+                        event
+                            .get_integer_value_field(fields[axis as usize])
+                            .signum(),
+                        -(value as i64).signum(),
+                        "axis={axis}, units={units}, value={value}"
+                    );
+                    assert_eq!(event.get_integer_value_field(fields[1 - axis as usize]), 0);
+                }
+            }
+        }
+        assert!(scroll_event(source, ScrollEventUnit::LINE, 2, 1).is_err());
+    }
 
     #[test]
     fn display_center_handles_negative_desktop_coordinates() {
