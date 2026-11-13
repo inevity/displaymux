@@ -20,7 +20,7 @@ use core_graphics::{
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent,
-    LAN_MOUSE_EVENT_SOURCE_USER_DATA, PointerEvent,
+    LAN_MOUSE_EVENT_SOURCE_USER_DATA, LAN_MOUSE_POSITION_EVENT_SOURCE_USER_DATA, PointerEvent,
 };
 use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
@@ -194,7 +194,7 @@ impl InputCaptureState {
         }))
         .ok_or(MacosCaptureCreationError::NoActiveDisplay)?;
 
-        log::debug!("Updated displays bounds: {0:?}", self.bounds);
+        tracing::info!(target: "lan_mouse::capture_diagnostics", event = "macos_capture_bounds", bounds = ?self.bounds, "Updated macOS capture bounds");
         Ok(())
     }
 
@@ -613,6 +613,10 @@ fn create_event_tap<'a>(
         }
 
         let source_user_data = cg_ev.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA);
+        if source_user_data == LAN_MOUSE_POSITION_EVENT_SOURCE_USER_DATA {
+            state.rearm_pos = None;
+            return CallbackResult::Keep;
+        }
         let lan_mouse_event = source_user_data == LAN_MOUSE_EVENT_SOURCE_USER_DATA;
         let drives_return_barrier = lan_mouse_event_drives_return_barrier(
             event_type,
@@ -663,8 +667,20 @@ fn create_event_tap<'a>(
                         .send(ProducerEvent::Grab(new_pos))
                         .expect("Failed to send notification");
                 } else {
-                    log::info!(
-                        "remote pointer reached {new_pos} edge; requesting server return without native cursor grab"
+                    // Remote motion never grabs the local cursor. Still require an
+                    // inward retreat before emitting the next return-edge contact.
+                    state.rearm_pos = Some(new_pos);
+                    let location = cg_ev.location();
+                    tracing::info!(
+                        target: "lan_mouse::capture_diagnostics",
+                        event = "macos_return_edge",
+                        position = ?new_pos,
+                        x = location.x,
+                        y = location.y,
+                        dx = cg_ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
+                        dy = cg_ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+                        bounds = ?state.bounds,
+                        "Remote pointer contacted a macOS return edge"
                     );
                 }
                 res_events.push(CaptureEvent::Begin);
@@ -1149,6 +1165,11 @@ mod tests {
         assert!(!lan_mouse_event_drives_return_barrier(
             CGEventType::MouseMoved,
             0,
+            false,
+        ));
+        assert!(!lan_mouse_event_drives_return_barrier(
+            CGEventType::MouseMoved,
+            LAN_MOUSE_POSITION_EVENT_SOURCE_USER_DATA,
             false,
         ));
     }

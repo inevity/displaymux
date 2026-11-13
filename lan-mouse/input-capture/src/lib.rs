@@ -161,6 +161,7 @@ impl InputCapture {
         log::debug!("destroying capture {id} @ {pos}");
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
+        self.pending.retain(|(handle, _)| *handle != id);
 
         log::debug!("remaining ids @ {pos}: {remaining:?}");
         if remaining.is_empty() {

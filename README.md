@@ -182,13 +182,24 @@ Movement follows `displaymux_host_assignments`. The controller reaches the left
 client through its left edge and the right client through its right edge. Each
 generated client uses the inverse edge to return to the controller.
 
-Leaving the server for a non-server host uses a deliberate two-crossing guard:
+Switching through an edge uses a deliberate two-crossing guard in both
+directions, including macOS or Windows returning to the server:
 
-1. Push through the configured edge once. DisplayMux primes the intent, releases
-   capture, and performs no controller switch.
+1. Push through the configured edge once. DisplayMux primes the intent without
+   changing the display or input owner.
 2. Move away from that edge. The native capture backend must report the retreat.
 3. Push through the same edge again within `edge_double_tap_ms` (3000 ms in the
    example).
+
+For a return to the server, only this confirmed second contact releases remote
+input and requests display recovery. Holding the pointer at the edge does not
+count as another contact. Input inactivity preserves the return path; leaving
+the remote session clears its pending intent. The emergency release shortcut
+and failure recovery remain immediate.
+
+For a switch from the server to a remote host, confirmation continues through
+the target checks:
+
 4. DisplayMux verifies that the same target and peer session are still current,
    and that the peer is online with both keyboard and pointer emulation ready.
 5. For a target with a display route, the controller verifies the selected route

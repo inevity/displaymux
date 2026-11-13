@@ -45,6 +45,10 @@ pub(crate) enum EmulationEvent {
         /// certificate fingerprint of the connection
         fingerprint: String,
     },
+    /// The peer ended its current input ownership without closing the transport.
+    Left {
+        addr: SocketAddr,
+    },
     /// connection closed
     Disconnected {
         addr: SocketAddr,
@@ -329,8 +333,12 @@ impl ListenTask {
                                 if pending_enter.as_ref().is_some_and(|pending| pending.addr == addr) {
                                     pending_enter = None;
                                 }
-                                entered_connections.remove(&addr);
+                                let was_entered = entered_connections.remove(&addr);
+                                pending_releases.disconnected(addr);
                                 self.emulation_proxy.remove(addr);
+                                if was_entered {
+                                    self.event_tx.send(EmulationEvent::Left { addr }).expect("channel closed");
+                                }
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
@@ -447,8 +455,10 @@ impl ListenTask {
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
                     EmulationRequest::Release { addr, release_epoch } => {
-                        pending_releases.request(addr, release_epoch);
-                        self.listener.reply(addr, ProtoEvent::ReleaseRequest { release_epoch }).await;
+                        if entered_connections.contains(&addr) {
+                            pending_releases.request(addr, release_epoch);
+                            self.listener.reply(addr, ProtoEvent::ReleaseRequest { release_epoch }).await;
+                        }
                     }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
@@ -829,7 +839,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn idle_peer_keeps_return_registration_and_retries_release() {
+    async fn return_authority_survives_idle_but_ends_on_leave_and_restarts_on_enter() {
         use std::sync::{Arc, RwLock};
         use tokio::{net::UdpSocket, task::LocalSet, time::timeout};
         use webrtc_dtls::{config::Config, conn::DTLSConn, crypto::Certificate};
@@ -907,6 +917,42 @@ mod tests {
                     ProtoEvent::ReleaseAck { release_epoch: 7 }.into();
                 conn.send(&ack[..len]).await.unwrap();
                 assert!(matches!(emulation.event().await, EmulationEvent::ReleaseAcknowledged { release_epoch: 7, .. }));
+
+                emulation.request_capture_release(peer_addr, 8);
+                conn.recv(&mut bytes).await.unwrap();
+                assert!(matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::ReleaseRequest { release_epoch: 8 }));
+                let (leave, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) =
+                    ProtoEvent::Leave(0).into();
+                conn.send(&leave[..len]).await.unwrap();
+                assert!(matches!(emulation.event().await, EmulationEvent::Left { addr } if addr == peer_addr));
+                conn.recv(&mut bytes).await.unwrap();
+                assert!(matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::Ack(_)));
+
+                // A queued edge after Leave must not restore return authority.
+                emulation.request_capture_release(peer_addr, 9);
+                let (ping, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+                conn.send(&ping[..len]).await.unwrap();
+                for _ in 0..2 {
+                    conn.recv(&mut bytes).await.unwrap();
+                    assert!(matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::Pong(_) | ProtoEvent::Readiness { .. }));
+                }
+
+                let (enter, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) =
+                    ProtoEvent::Enter(Position::Left).into();
+                conn.send(&enter[..len]).await.unwrap();
+                loop {
+                    match emulation.event().await {
+                        EmulationEvent::ReleaseCapture { completion } => { completion.send(true).unwrap(); }
+                        EmulationEvent::Entered { addr, .. } => { assert_eq!(addr, peer_addr); break; }
+                        EmulationEvent::Disconnected { .. } | EmulationEvent::Left { .. } => panic!("new ownership episode ended during enter"),
+                        _ => {}
+                    }
+                }
+                conn.recv(&mut bytes).await.unwrap();
+                assert!(matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::Ack(_)));
+                emulation.request_capture_release(peer_addr, 10);
+                conn.recv(&mut bytes).await.unwrap();
+                assert!(matches!(ProtoEvent::try_from(bytes).unwrap(), ProtoEvent::ReleaseRequest { release_epoch: 10 }));
                 conn.close().await.unwrap();
                 assert!(matches!(emulation.event().await, EmulationEvent::Disconnected { addr } if addr == peer_addr));
                 emulation.terminate().await;

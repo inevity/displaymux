@@ -67,10 +67,8 @@ async fn wait_for_peer_transport_deadline(deadline: &mut Option<Pin<Box<Sleep>>>
     }
 }
 
-fn server_edge_intent_gate(controller: Option<&SwitchController>) -> Option<EdgeIntentGate> {
-    controller
-        .filter(|controller| controller.local_host() == controller.server_host())
-        .map(|controller| EdgeIntentGate::new(controller.edge_double_tap_timeout()))
+fn switch_edge_intent_gate(controller: Option<&SwitchController>) -> Option<EdgeIntentGate> {
+    controller.map(|controller| EdgeIntentGate::new(controller.edge_double_tap_timeout()))
 }
 
 pub struct Service {
@@ -183,7 +181,7 @@ impl Service {
                 SystemNotifier::new(controller.local_host(), controller.server_host())
             })
             .unwrap_or_else(SystemNotifier::disabled);
-        let edge_intent_gate = server_edge_intent_gate(switch_controller.as_ref());
+        let edge_intent_gate = switch_edge_intent_gate(switch_controller.as_ref());
         let (switch_event_tx, switch_event_rx) = mpsc::channel(1);
         let client_manager = ClientManager::default();
         for client in config.clients() {
@@ -429,7 +427,7 @@ impl Service {
                 None
             }
         };
-        self.edge_intent_gate = server_edge_intent_gate(self.switch_controller.as_ref());
+        self.edge_intent_gate = switch_edge_intent_gate(self.switch_controller.as_ref());
         self.system_notifier = self
             .switch_controller
             .as_ref()
@@ -487,6 +485,11 @@ impl Service {
                     });
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
+                }
+            }
+            EmulationEvent::Left { addr } => {
+                if let Some(addr) = self.remove_incoming(addr) {
+                    self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
             }
             EmulationEvent::Disconnected { addr } => {
@@ -557,6 +560,31 @@ impl Service {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
+                    if let (Some(gate), Some(controller)) = (
+                        self.edge_intent_gate.as_mut(),
+                        self.switch_controller.as_ref(),
+                    ) {
+                        // Each successful incoming ownership episode gets a fresh handle.
+                        // Its intent must not be inherited by the next visit on this transport.
+                        let key = EdgeIntentKey {
+                            handle,
+                            target: controller.server_host(),
+                            peer_session_epoch: 0,
+                        };
+                        match gate.candidate(key, Instant::now()) {
+                            EdgeIntentDecision::Primed => {
+                                tracing::info!(
+                                    handle,
+                                    "return edge intent primed; move away and cross again"
+                                );
+                                return;
+                            }
+                            EdgeIntentDecision::AwaitingRetreat => return,
+                            EdgeIntentDecision::Confirmed => {
+                                tracing::info!(handle, "return edge intent confirmed");
+                            }
+                        }
+                    }
                     let _ = self.clipboard.handle().capture_provisional();
                     self.next_release_epoch = self
                         .next_release_epoch
@@ -1858,6 +1886,9 @@ impl Service {
             .find(|(_, incoming)| incoming.addr == addr)
             .map(|(k, _)| *k)?;
         self.capture.destroy(handle);
+        if let Some(gate) = self.edge_intent_gate.as_mut() {
+            gate.remove(handle);
+        }
         self.incoming_conns.remove(&addr);
         self.incoming_conn_info
             .remove(&handle)
@@ -2011,5 +2042,59 @@ impl Service {
             .map(|(c, s)| FrontendEvent::State(handle, c, s))
             .unwrap_or(FrontendEvent::NoSuchClient(handle));
         self.notify_frontend(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SwitchControllerConfig;
+
+    #[tokio::test]
+    async fn controller_and_both_remote_roles_require_two_distinct_edge_contacts() {
+        for local_host in [SwitchHost::Controller, SwitchHost::Left, SwitchHost::Right] {
+            let controller = SwitchController::new(SwitchControllerConfig {
+                url: "http://127.0.0.1:4244".parse().unwrap(),
+                token: "test-token".to_owned(),
+                local_host,
+                server_host: SwitchHost::Controller,
+                http_timeout_ms: 1000,
+                request_timeout_ms: 5000,
+                poll_interval_ms: 100,
+                edge_double_tap_ms: 3000,
+                lease_ttl_ms: 10000,
+                renew_interval_ms: 1000,
+            })
+            .unwrap();
+            let mut gate = switch_edge_intent_gate(Some(&controller))
+                .expect("every switching role needs the edge intent gate");
+            let now = Instant::now();
+            let key = EdgeIntentKey {
+                handle: Service::ENTER_HANDLE_BEGIN,
+                target: SwitchHost::Controller,
+                peer_session_epoch: 0,
+            };
+            assert_eq!(gate.candidate(key, now), EdgeIntentDecision::Primed);
+            assert_eq!(
+                gate.candidate(key, now),
+                EdgeIntentDecision::AwaitingRetreat
+            );
+            assert!(gate.retreat(key.handle, now));
+            assert_eq!(gate.candidate(key, now), EdgeIntentDecision::Confirmed);
+
+            assert_eq!(gate.candidate(key, now), EdgeIntentDecision::Primed);
+            assert!(gate.retreat(key.handle, now));
+            gate.remove(key.handle);
+            let next_visit = EdgeIntentKey {
+                handle: key.handle + 1,
+                ..key
+            };
+            assert_eq!(gate.candidate(next_visit, now), EdgeIntentDecision::Primed);
+            assert!(!gate.retreat(key.handle, now));
+            assert_eq!(
+                gate.candidate(next_visit, now),
+                EdgeIntentDecision::AwaitingRetreat
+            );
+        }
     }
 }

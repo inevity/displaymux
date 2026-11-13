@@ -12,7 +12,8 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent,
-    LAN_MOUSE_EVENT_SOURCE_USER_DATA, PointerEvent, scancode,
+    LAN_MOUSE_EVENT_SOURCE_USER_DATA, LAN_MOUSE_POSITION_EVENT_SOURCE_USER_DATA, PointerEvent,
+    scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
@@ -626,7 +627,11 @@ impl Emulation for MacOSEmulation {
         let (delta_x, delta_y) = pointer_delta(current, center);
         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, delta_x);
         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, delta_y);
-        post_event(&event);
+        event.set_integer_value_field(
+            EventField::EVENT_SOURCE_USER_DATA,
+            LAN_MOUSE_POSITION_EVENT_SOURCE_USER_DATA,
+        );
+        event.post(CGEventTapLocation::HID);
         Ok(())
     }
 
