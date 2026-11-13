@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use std::{io, ptr, slice};
 use x11::{
     xlib::{self, XCloseDisplay},
@@ -102,7 +101,6 @@ impl Drop for X11Emulation {
     }
 }
 
-#[async_trait]
 impl Emulation for X11Emulation {
     async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
         match event {

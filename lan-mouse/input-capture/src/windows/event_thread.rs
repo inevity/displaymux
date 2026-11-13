@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ptr::addr_of_mut;
 
 use std::default::Default;
@@ -16,14 +16,15 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{PCWSTR, w};
 
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
     HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW,
+    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -32,7 +33,7 @@ use input_event::{
     scancode::{self, Linux},
 };
 
-use super::{CaptureEvent, Position, display_util};
+use super::{CaptureContext, CaptureError, CaptureEvent, Position, display_util};
 use crate::event_queue::{EventQueue, PushOutcome};
 
 const EDGE_REARM_DISTANCE: i32 = 3;
@@ -41,21 +42,25 @@ pub(crate) struct EventThread {
     event_queue: Arc<EventQueue>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
     release_waiters: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
-    resume_requests: Arc<Mutex<Vec<(Position, oneshot::Sender<bool>)>>>,
+    resume_requests: Arc<Mutex<Vec<(Position, u64, oneshot::Sender<bool>)>>>,
     thread: Option<thread::JoinHandle<()>>,
     thread_id: u32,
+    exited: CancellationToken,
 }
 
 impl EventThread {
-    pub(crate) fn new(event_queue: Arc<EventQueue>) -> Self {
+    pub(crate) fn new(event_queue: Arc<EventQueue>, context: CaptureContext) -> Self {
         let request_buffer = Default::default();
         let release_waiters = Default::default();
         let resume_requests = Default::default();
+        let exited = CancellationToken::new();
         let (thread, thread_id) = start(
             event_queue.clone(),
             Arc::clone(&request_buffer),
             Arc::clone(&release_waiters),
             Arc::clone(&resume_requests),
+            context,
+            exited.clone(),
         );
         Self {
             event_queue,
@@ -64,49 +69,72 @@ impl EventThread {
             resume_requests,
             thread: Some(thread),
             thread_id,
+            exited,
         }
     }
 
-    pub(crate) async fn release_capture(&self) {
+    pub(crate) async fn release_capture(&self) -> Result<(), CaptureError> {
         let (completion_tx, completion_rx) = oneshot::channel();
         self.release_waiters.lock().unwrap().push(completion_tx);
-        self.signal(RequestType::Release);
-        let _ = completion_rx.await;
+        self.signal(RequestType::Release)?;
+        self.wait_completion(completion_rx).await
     }
 
-    pub(crate) async fn resume_if_focused(&self, pos: Position) -> bool {
+    pub(crate) async fn resume_if_focused(
+        &self,
+        pos: Position,
+        context_epoch: u64,
+    ) -> Result<bool, CaptureError> {
         let (completion_tx, completion_rx) = oneshot::channel();
         self.resume_requests
             .lock()
             .unwrap()
-            .push((pos, completion_tx));
-        self.signal(RequestType::ResumeIfFocused);
-        completion_rx.await.unwrap_or(false)
+            .push((pos, context_epoch, completion_tx));
+        self.signal(RequestType::ResumeIfFocused)?;
+        self.wait_completion(completion_rx).await
     }
 
-    pub(crate) fn create(&self, pos: Position) {
-        self.client_update(ClientUpdate::Create(pos));
+    pub(crate) async fn create(
+        &self,
+        pos: Position,
+        registration: u64,
+    ) -> Result<(), CaptureError> {
+        let (completion, result) = oneshot::channel();
+        self.client_update(ClientUpdate::Create(pos, registration, completion))?;
+        self.wait_completion(result).await
     }
 
-    pub(crate) fn destroy(&self, pos: Position) {
-        self.client_update(ClientUpdate::Destroy(pos));
+    pub(crate) async fn destroy(&self, pos: Position) -> Result<(), CaptureError> {
+        let (completion, result) = oneshot::channel();
+        self.client_update(ClientUpdate::Destroy(pos, completion))?;
+        self.wait_completion(result).await
+    }
+
+    async fn wait_completion<T>(&self, result: oneshot::Receiver<T>) -> Result<T, CaptureError> {
+        tokio::select! {
+            result = result => result.map_err(|_| CaptureError::ReleaseIncomplete),
+            _ = self.exited.cancelled() => Err(CaptureError::ReleaseIncomplete),
+        }
     }
 
     fn exit(&self) {
-        self.signal(RequestType::Exit);
+        if let Err(error) = self.signal(RequestType::Exit) {
+            tracing::warn!(%error, "Could not signal capture thread exit");
+        }
     }
 
-    fn client_update(&self, request: ClientUpdate) {
+    fn client_update(&self, request: ClientUpdate) -> Result<(), CaptureError> {
         {
             let mut requests = self.request_buffer.lock().unwrap();
             requests.push(request);
         }
-        self.signal(RequestType::ClientUpdate);
+        self.signal(RequestType::ClientUpdate)
     }
 
-    fn signal(&self, event_type: RequestType) {
+    fn signal(&self, event_type: RequestType) -> Result<(), CaptureError> {
         let id = self.thread_id;
-        unsafe { PostThreadMessageW(id, WM_USER, WPARAM(event_type as usize), LPARAM(0)).unwrap() };
+        unsafe { PostThreadMessageW(id, WM_USER, WPARAM(event_type as usize), LPARAM(0)) }
+            .map_err(|_| CaptureError::ReleaseIncomplete)
     }
 }
 
@@ -126,17 +154,29 @@ enum RequestType {
 }
 
 enum ClientUpdate {
-    Create(Position),
-    Destroy(Position),
+    Create(Position, u64, oneshot::Sender<()>),
+    Destroy(Position, oneshot::Sender<()>),
 }
 
 fn send_event(pos: Position, event: CaptureEvent) -> PushOutcome {
-    EVENT_QUEUE.with_borrow(|queue| queue.as_ref().unwrap().push(pos, event))
+    let registration = CLIENTS.with_borrow(|clients| clients.get(&pos).copied());
+    let Some(registration) = registration else {
+        return PushOutcome::Overflow;
+    };
+    CAPTURE_CONTEXT.with_borrow(|context| {
+        let source = context
+            .as_ref()
+            .expect("capture context")
+            .source(pos, registration);
+        EVENT_QUEUE.with_borrow(|queue| queue.as_ref().unwrap().push(source, event))
+    })
 }
 
 thread_local! {
     /// all configured clients
-    static CLIENTS: RefCell<HashSet<Position>> = RefCell::new(HashSet::new());
+    static CLIENTS: RefCell<HashMap<Position, u64>> = RefCell::new(HashMap::new());
+    static CAPTURE_CONTEXT: RefCell<Option<CaptureContext>> = const { RefCell::new(None) };
+    static OBSERVED_CONTEXT: Cell<u64> = const { Cell::new(0) };
     /// currently active client
     static ACTIVE_CLIENT: Cell<Option<Position>> = const { Cell::new(None) };
     /// released edge blocked until the pointer moves inward again
@@ -167,19 +207,30 @@ fn start(
     event_queue: Arc<EventQueue>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
     release_waiters: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
-    resume_requests: Arc<Mutex<Vec<(Position, oneshot::Sender<bool>)>>>,
+    resume_requests: Arc<Mutex<Vec<(Position, u64, oneshot::Sender<bool>)>>>,
+    context: CaptureContext,
+    exited: CancellationToken,
 ) -> (thread::JoinHandle<()>, u32) {
     /* condition variable to wait for thead id */
     let thread_id = Arc::new((Condvar::new(), Mutex::new(None)));
     let thread_id_ = Arc::clone(&thread_id);
 
-    let msg_thread = thread::spawn(|| {
+    let msg_thread = thread::spawn(move || {
+        struct ExitGuard(Arc<EventQueue>, CancellationToken);
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                self.0.close();
+                self.1.cancel();
+            }
+        }
+        let _exit_guard = ExitGuard(event_queue.clone(), exited);
         start_routine(
             thread_id_,
             event_queue,
             request_buffer,
             release_waiters,
             resume_requests,
+            context,
         )
     });
 
@@ -197,9 +248,17 @@ fn start_routine(
     event_queue: Arc<EventQueue>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
     release_waiters: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
-    resume_requests: Arc<Mutex<Vec<(Position, oneshot::Sender<bool>)>>>,
+    resume_requests: Arc<Mutex<Vec<(Position, u64, oneshot::Sender<bool>)>>>,
+    context: CaptureContext,
 ) {
     EVENT_QUEUE.replace(Some(event_queue));
+    OBSERVED_CONTEXT.set(context.epoch());
+    CAPTURE_CONTEXT.replace(Some(context));
+    // PostThreadMessage requires the receiving thread to have a message queue.
+    let mut initial_message = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut initial_message, None, 0, 0, PM_NOREMOVE);
+    }
     /* communicate thread id */
     {
         let (cnd, mtx) = &*ready;
@@ -271,6 +330,8 @@ fn start_routine(
                     if let Some(pos) = ACTIVE_CLIENT.take() {
                         REARM_CLIENT.replace(Some(pos));
                     }
+                    CAPTURE_CONTEXT
+                        .with_borrow(|context| context.as_ref().unwrap().release_delivery());
                     let waiters = release_waiters
                         .lock()
                         .unwrap()
@@ -286,8 +347,11 @@ fn start_routine(
                         .unwrap()
                         .drain(..)
                         .collect::<Vec<_>>();
-                    for (pos, completion) in requests {
-                        let resumed = ACTIVE_CLIENT.get().is_none()
+                    for (pos, context_epoch, completion) in requests {
+                        refresh_display_context();
+                        let resumed = CAPTURE_CONTEXT.with_borrow(|context| {
+                            context.as_ref().unwrap().is_current(context_epoch)
+                        }) && ACTIVE_CLIENT.get().is_none()
                             && REARM_CLIENT.get() == Some(pos)
                             && send_event(pos, CaptureEvent::Begin) == PushOutcome::Queued;
                         if resumed {
@@ -324,11 +388,16 @@ fn start_routine(
 }
 
 fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
+    synchronize_context();
     if wparam.0 != WM_MOUSEMOVE as usize {
         return ACTIVE_CLIENT.get().is_some();
     }
     let mouse_low_level: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
     let curr_pos = (mouse_low_level.pt.x, mouse_low_level.pt.y);
+    if !refresh_display_context() {
+        PREV_POS.replace(Some(curr_pos));
+        return false;
+    }
     let prev_pos = PREV_POS.get().unwrap_or(curr_pos);
     PREV_POS.replace(Some(curr_pos));
 
@@ -341,7 +410,8 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 
     if let Some(pos) = REARM_CLIENT.get() {
-        if edge_retreat_observed(pos, ENTRY_POINT.get(), prev_pos, curr_pos)
+        if DISPLAYS.with_borrow(|(displays, _)| display_util::in_display_region(curr_pos, displays))
+            && edge_retreat_observed(pos, ENTRY_POINT.get(), prev_pos, curr_pos)
             && send_event(pos, CaptureEvent::EdgeRetreated) == PushOutcome::Queued
         {
             REARM_CLIENT.take();
@@ -350,17 +420,15 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     }
 
     /* check if a client was activated */
-    let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
-        update_display_regions(displays, generation);
-        display_util::entered_barrier(prev_pos, curr_pos, displays)
-    });
+    let entered = DISPLAYS
+        .with_borrow(|(displays, _)| display_util::entered_barrier(prev_pos, curr_pos, displays));
 
     let Some(pos) = entered else {
         return ret;
     };
 
     /* check if a client is registered for the barrier */
-    if !CLIENTS.with_borrow(|clients| clients.contains(&pos)) {
+    if !CLIENTS.with_borrow(|clients| clients.contains_key(&pos)) {
         return ret;
     }
 
@@ -482,19 +550,44 @@ unsafe extern "system" fn window_proc(
     if uint == WM_DISPLAYCHANGE {
         log::debug!("display resolution changed");
         DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
+        CAPTURE_CONTEXT.with_borrow(|context| {
+            if let Some(context) = context {
+                context.invalidate();
+            }
+        });
     }
     LRESULT(1)
 }
 
 static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);
 
-fn update_display_regions(displays: &mut Vec<RECT>, generation: &mut i32) {
-    let global_generation = DISPLAY_RESOLUTION_GENERATION.load(Ordering::Acquire);
-    if *generation != global_generation {
-        enumerate_displays(displays);
-        log::debug!("displays: {displays:?}");
-        *generation = global_generation;
+fn synchronize_context() {
+    let epoch = CAPTURE_CONTEXT.with_borrow(|context| context.as_ref().unwrap().epoch());
+    if OBSERVED_CONTEXT.replace(epoch) != epoch {
+        ACTIVE_CLIENT.take();
+        REARM_CLIENT.take();
+        PREV_POS.take();
     }
+}
+
+fn refresh_display_context() -> bool {
+    let global_generation = DISPLAY_RESOLUTION_GENERATION.load(Ordering::Acquire);
+    let mut observed = Vec::new();
+    enumerate_displays(&mut observed);
+    let valid = !observed.is_empty();
+    let changed = DISPLAYS.with_borrow_mut(|(displays, generation)| {
+        let changed = *generation != global_generation || *displays != observed;
+        if changed {
+            *displays = observed;
+            *generation = global_generation;
+        }
+        changed
+    });
+    if changed {
+        CAPTURE_CONTEXT.with_borrow(|context| context.as_ref().unwrap().invalidate());
+        synchronize_context();
+    }
+    valid && !changed
 }
 
 fn enumerate_displays(display_rects: &mut Vec<RECT>) {
@@ -525,17 +618,35 @@ fn enumerate_displays(display_rects: &mut Vec<RECT>) {
             );
             if ret == FALSE {
                 log::warn!("no display mode");
+                display_rects.clear();
+                return;
             }
 
             let pos = dev_mode.Anonymous1.Anonymous2.dmPosition;
             let (x, y) = (pos.x, pos.y);
             let (width, height) = (dev_mode.dmPelsWidth, dev_mode.dmPelsHeight);
+            let Some(right) = i32::try_from(width)
+                .ok()
+                .filter(|width| *width > 0)
+                .and_then(|width| x.checked_add(width))
+            else {
+                display_rects.clear();
+                return;
+            };
+            let Some(bottom) = i32::try_from(height)
+                .ok()
+                .filter(|height| *height > 0)
+                .and_then(|height| y.checked_add(height))
+            else {
+                display_rects.clear();
+                return;
+            };
 
             display_rects.push(RECT {
                 left: x,
-                right: x + width as i32,
+                right,
                 top: y,
-                bottom: y + height as i32,
+                bottom,
             });
         }
     }
@@ -543,10 +654,11 @@ fn enumerate_displays(display_rects: &mut Vec<RECT>) {
 
 fn update_clients(request: ClientUpdate) {
     match request {
-        ClientUpdate::Create(pos) => {
-            CLIENTS.with_borrow_mut(|clients| clients.insert(pos));
+        ClientUpdate::Create(pos, registration, completion) => {
+            CLIENTS.with_borrow_mut(|clients| clients.insert(pos, registration));
+            let _ = completion.send(());
         }
-        ClientUpdate::Destroy(pos) => {
+        ClientUpdate::Destroy(pos, completion) => {
             if let Some(active_pos) = ACTIVE_CLIENT.get() {
                 if pos == active_pos {
                     let _ = ACTIVE_CLIENT.take();
@@ -556,6 +668,7 @@ fn update_clients(request: ClientUpdate) {
                 REARM_CLIENT.take();
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
+            let _ = completion.send(());
         }
     }
 }

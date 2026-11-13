@@ -13,24 +13,28 @@ EXTENDS Naturals
 
 VARIABLE s
 vars == <<s>>
+KeepFailedReleases == FALSE
+EnabledFailedReleaseAccounting == TRUE
 
 Init ==
   \E held \in BOOLEAN, down \in BOOLEAN, kind \in {"key", "button"} :
     s = [phase |-> "input", kind |-> kind, initiallyHeld |-> held,
       requestedDown |-> down, remembered |-> held, osDown |-> held,
       skipped |-> FALSE, inputAttempted |-> FALSE, inputResult |-> "none",
-      cleanupAttempted |-> FALSE, permission |-> TRUE, last |-> "init"]
+      cleanupAttempted |-> FALSE, cleanupResult |-> "none", permission |-> TRUE, last |-> "init"]
 
 TypeOK ==
   /\ s.phase \in {"input", "inject", "consumed", "cleanup", "release", "done"}
   /\ s.kind \in {"key", "button"}
   /\ s.inputResult \in {"none", "ok", "error"}
+  /\ s.cleanupResult \in {"none", "ok", "error"}
   /\ \A f \in {"initiallyHeld", "requestedDown", "remembered", "osDown", "skipped", "inputAttempted", "cleanupAttempted", "permission"} : s[f] \in BOOLEAN
 
 Consume ==
   /\ s.phase = "input"
   /\ LET duplicate == s.requestedDown = s.remembered
-     IN s' = [s EXCEPT !.remembered = s.requestedDown,
+     IN s' = [s EXCEPT !.remembered = IF KeepFailedReleases
+                                       THEN s.remembered \/ s.requestedDown ELSE s.requestedDown,
        !.phase = IF duplicate THEN "consumed" ELSE "inject",
        !.skipped = duplicate, !.inputResult = IF duplicate THEN "ok" ELSE "none",
        !.last = IF duplicate THEN "duplicate_suppressed" ELSE "update_pressed_before_await"]
@@ -40,6 +44,7 @@ Inject(accepted, delivered) ==
   /\ (delivered => accepted /\ s.permission) /\ (~s.permission => ~accepted)
   /\ s' = [s EXCEPT !.inputAttempted = TRUE,
        !.inputResult = IF accepted THEN "ok" ELSE "error",
+       !.remembered = IF KeepFailedReleases /\ accepted /\ ~s.requestedDown THEN FALSE ELSE @,
        !.osDown = IF delivered THEN s.requestedDown ELSE @,
        !.phase = IF accepted THEN "consumed" ELSE "cleanup",
        !.last = IF accepted THEN "input_api_accepted" ELSE "input_error_exits_session"]
@@ -49,12 +54,15 @@ RequestCleanup == /\ s.phase = "consumed"
 BeginCleanup ==
   /\ s.phase = "cleanup"
   /\ s' = [s EXCEPT !.cleanupAttempted = s.remembered,
-       !.remembered = FALSE, !.phase = IF s.remembered THEN "release" ELSE "done",
+       !.remembered = IF KeepFailedReleases THEN @ ELSE FALSE,
+       !.phase = IF s.remembered THEN "release" ELSE "done",
        !.last = IF s.remembered THEN "remembered_input_scheduled_for_release" ELSE "no_remembered_input_to_release"]
 Release(accepted, delivered) ==
   /\ s.phase = "release" /\ accepted \in BOOLEAN /\ delivered \in BOOLEAN
   /\ (delivered => accepted /\ s.permission) /\ (~s.permission => ~accepted)
   /\ s' = [s EXCEPT !.osDown = IF delivered THEN FALSE ELSE @, !.phase = "done",
+       !.cleanupResult = IF accepted THEN "ok" ELSE "error",
+       !.remembered = IF KeepFailedReleases /\ accepted THEN FALSE ELSE @,
        !.last = IF delivered THEN "cleanup_release_delivered" ELSE "cleanup_release_unverified_or_error"]
 PermissionChange == s' = [s EXCEPT !.permission = ~@, !.last = "permission_changed"]
 Advance == Consume \/ (\E a \in BOOLEAN, d \in BOOLEAN : Inject(a, d))
@@ -69,4 +77,8 @@ FailedDownStillSchedulesRelease == s.phase = "done" /\ ~s.initiallyHeld /\ s.req
 \* the only remembered token, so subsequent terminate never retries that up.
 FailedUpNotForgotten == s.phase = "done" /\ s.initiallyHeld /\ ~s.requestedDown /\ s.inputResult = "error" => ~s.osDown \/ s.cleanupAttempted
 ConditionalCompletion == WF_vars(Advance) => (s.phase # "input" ~> s.phase = "done")
+FailedCleanupRetained == s.cleanupResult = "error" => s.remembered
+\* Deliberately stronger OS-delivery obligation: the APIs supply no such
+\* receipt. Its expected counterexample records the remaining trust boundary.
+AcceptedCleanupWouldProveDelivery == s.cleanupResult = "ok" => ~s.osDown
 ====

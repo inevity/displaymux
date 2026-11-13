@@ -4305,6 +4305,7 @@ dependencies = [
  "axum",
  "futures-util",
  "native-tls",
+ "rand 0.9.4",
  "rusqlite",
  "serde",
  "serde_json",

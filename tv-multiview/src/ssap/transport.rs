@@ -764,6 +764,14 @@ left = "HDMI_2"
         .expect("condition was not reached");
     }
 
+    async fn confirm_native_capture(coordinator: &CoordinatorHandle) {
+        let fence = coordinator.snapshot().native_capture_fence.clone();
+        coordinator
+            .apply_safety(Event::NativeCaptureReleased { fence })
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn parses_colon_separated_mac() {
         assert_eq!(
@@ -798,6 +806,7 @@ left = "HDMI_2"
             8,
             4,
         );
+        confirm_native_capture(&coordinator).await;
         let mut socket = ScriptedSocket::new(synchronized_messages());
         let mut backoff = ReconnectBackoff::new(1_000, 60_000);
         assert_eq!(backoff.failed(), (1_000, 1));
@@ -854,6 +863,7 @@ left = "HDMI_2"
             8,
             4,
         );
+        confirm_native_capture(&coordinator).await;
         let mut backoff = ReconnectBackoff::new(1_000, 60_000);
         let metrics = RuntimeMetrics::default();
         let mut first = ScriptedSocket::new(synchronized_messages());
@@ -911,6 +921,7 @@ left = "HDMI_2"
             8,
             4,
         );
+        confirm_native_capture(&coordinator).await;
         coordinator
             .apply_safety(Event::TransportSynchronized {
                 mode: TvMode::Fullscreen,

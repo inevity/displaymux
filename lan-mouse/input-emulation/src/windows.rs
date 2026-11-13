@@ -4,7 +4,6 @@ use input_event::{
     LAN_MOUSE_WINDOWS_EXTRA_INFO, PointerEvent, scancode,
 };
 
-use async_trait::async_trait;
 use std::{
     io,
     ops::BitOrAssign,
@@ -39,7 +38,7 @@ const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 pub(crate) struct WindowsEmulation {
     display_selector: Option<String>,
     pointer_motion: PointerMotionAccumulator,
-    repeat_task: Option<AbortHandle>,
+    repeat_task: Option<(EmulationHandle, u32, AbortHandle)>,
     error_tx: mpsc::Sender<EmulationError>,
     error_rx: mpsc::Receiver<EmulationError>,
 }
@@ -83,9 +82,12 @@ impl WindowsEmulation {
     }
 }
 
-#[async_trait]
 impl Emulation for WindowsEmulation {
-    async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
+    async fn consume(
+        &mut self,
+        event: Event,
+        handle: EmulationHandle,
+    ) -> Result<(), EmulationError> {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
@@ -112,13 +114,20 @@ impl Emulation for WindowsEmulation {
                     key,
                     state,
                 } => {
-                    match state {
-                        // pressed
-                        0 => self.kill_repeat_task(),
-                        1 => self.spawn_repeat_task(key),
-                        _ => {}
+                    if state == 0
+                        && self
+                            .repeat_task
+                            .as_ref()
+                            .is_some_and(|(owner, repeating, _)| {
+                                *owner == handle && *repeating == key
+                            })
+                    {
+                        self.kill_repeat_task();
                     }
                     key_event(key, state)?;
+                    if state == 1 {
+                        self.spawn_repeat_task(handle, key);
+                    }
                 }
                 KeyboardEvent::Modifiers { .. } => {}
             },
@@ -128,11 +137,19 @@ impl Emulation for WindowsEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {
+    async fn destroy(&mut self, handle: EmulationHandle) {
+        if self
+            .repeat_task
+            .as_ref()
+            .is_some_and(|(owner, _, _)| *owner == handle)
+        {
+            self.kill_repeat_task();
+        }
         self.pointer_motion.reset();
     }
 
     async fn terminate(&mut self) {
+        self.kill_repeat_task();
         self.pointer_motion.reset();
     }
 
@@ -277,7 +294,7 @@ fn rect_center(rect: RECT) -> POINT {
 }
 
 impl WindowsEmulation {
-    fn spawn_repeat_task(&mut self, key: u32) {
+    fn spawn_repeat_task(&mut self, handle: EmulationHandle, key: u32) {
         // there can only be one repeating key and it's
         // always the last to be pressed
         self.kill_repeat_task();
@@ -292,12 +309,18 @@ impl WindowsEmulation {
                 tokio::time::sleep(DEFAULT_REPEAT_INTERVAL).await;
             }
         });
-        self.repeat_task = Some(repeat_task.abort_handle());
+        self.repeat_task = Some((handle, key, repeat_task.abort_handle()));
     }
     fn kill_repeat_task(&mut self) {
-        if let Some(task) = self.repeat_task.take() {
+        if let Some((_, _, task)) = self.repeat_task.take() {
             task.abort();
         }
+    }
+}
+
+impl Drop for WindowsEmulation {
+    fn drop(&mut self) {
+        self.kill_repeat_task();
     }
 }
 

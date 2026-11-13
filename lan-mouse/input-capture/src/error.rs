@@ -164,4 +164,6 @@ pub enum MacosCaptureCreationError {
     ActiveDisplays(CGError),
     #[error("no active display is available")]
     NoActiveDisplay,
+    #[error("could not subscribe to display configuration changes: {0}")]
+    DisplayReconfiguration(CGError),
 }

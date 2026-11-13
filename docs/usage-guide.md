@@ -1,0 +1,85 @@
+# Osswitch operation and verification
+
+This guide describes the edge-switch correction under verification. It does
+not establish that the source has been deployed. The current completion and
+native-build blockers are in the
+[implementation record](edge_switch_code_correspondence_2026-11-13.md).
+
+## Prepare and deploy
+
+1. Follow [deployment preparation](../deploy/README.md#before-running): configure
+   the three hosts, SSH, the native Rust toolchains, Mac Xcode command-line
+   tools, and Windows MSVC Build Tools. Keep the real inventory, controller
+   token, passwords, and LG pairing database in their ignored local locations.
+2. Set the controller/left/right assignments and the display input mappings in
+   `deploy/group_vars/all.yml`. The playbook generates the matching host
+   configurations, services, and native source bundle; editing generated host
+   configurations is unnecessary. This integration requires matching build
+   revisions on all three hosts, DTLS wire version 2, and controller API version 3.
+3. Complete native check/tests before installing this correction. Use the
+   existing Ansible deployment route from `deploy/`:
+
+   ```sh
+   ansible-playbook -i inventory.ini playbook.yml
+   ```
+
+   Group variables load automatically. Native builds and tests run on their
+   destination OS; a Linux check cannot compile the Mac/Windows backend paths.
+   Do not bypass a failed native check by disabling tests for this rollout.
+4. Complete the one-time external permissions from the deployment guide:
+   macOS Accessibility/input permissions, interactive Windows logon, the LG
+   pairing key, and the Linux firewall rules. Configuration and service setup
+   are already automated by Ansible; OS consent and display pairing remain
+   explicit operator steps.
+
+## Switch and return
+
+1. Confirm both peers are connected and report `keyboard_ready` and
+   `pointer_ready`. The existing `lan-mouse cli list --json` command includes
+   these fields and the peer build identity.
+2. Contact the configured outgoing edge, retreat inward, and contact it again
+   within the configured double-contact interval. Holding the edge is one
+   contact. A topology or capture-registration change restarts this gesture.
+3. After switching, the same contact → inward retreat → second contact
+   sequence returns from either macOS or Windows to the server. Inactive input
+   releases held keys/buttons but retains return authority for that ownership
+   visit. Leave/disconnect ends the visit.
+4. Emergency release remains separate from the ordinary two-contact policy.
+   An explicit native release happens before best-effort network cleanup.
+
+## Read recovery status
+
+Authenticated controller `/status` reports logical keyboard/pointer owners,
+`native_capture_local`, `native_capture_fence`, and the phase. Logical server
+ownership means remote authorization was revoked; it is not a native release
+receipt. `fallback_input_pending` means TV recovery has settled but native input
+release is still unconfirmed. The server-role Lan Mouse process reconciles this
+through the authenticated internal API at startup, before preparation, after
+cleanup, and during idle maintenance. A receipt from an older controller
+process or capture generation is rejected.
+
+An input injection error retains the exact keys/buttons requiring release.
+They are retried before a recreated emulation backend becomes ready. Windows
+input-denial errors use the existing automatic retry policy. Other backend
+errors require their existing explicit re-enable operation after the underlying
+permission/display problem is resolved: `lan-mouse cli enable-emulation` or
+`lan-mouse cli enable-capture`. A failed cleanup must not be interpreted as
+successful release merely because the transport is still online.
+
+## Verify a rollout
+
+Check Linux user-unit logs with `journalctl --user -u lan-mouse -u tv-multiview`.
+Mac logs are under `~/Library/Logs/lan-mouse*.log`; Windows logs are under
+`%LOCALAPPDATA%\lan-mouse\logs`. Confirm the same build revision on every host
+before interpreting mixed-host behavior.
+
+Exercise Linux → macOS → Linux and Linux → Windows → Linux, including one
+contact held at the edge, an actual inward retreat, repeated re-entry, and a
+return after input inactivity. Confirm vertical/horizontal scrolling, release
+of a held key/button, and recovery after the shared display activates or its
+layout changes. Check both visible behavior and matching lifecycle logs.
+
+The formal models check specified finite states and interleavings. They do not
+prove Quartz/Win32 event delivery, actual displayed TV frames, or unconditional
+dependency socket reclamation. A native API accepting an injected key-up is
+distinct from observing the application process that key-up.

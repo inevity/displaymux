@@ -7,7 +7,8 @@ use std::{
 
 use futures::StreamExt;
 use input_capture::{
-    CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    CaptureContext, CaptureError, CaptureEvent, CaptureHandle, CaptureObservation, InputCapture,
+    InputCaptureError, Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::{Ownership, ProtoEvent};
@@ -19,29 +20,55 @@ use tokio_util::sync::CancellationToken;
 use crate::connect::LanMouseConnection;
 
 pub(crate) struct Capture {
+    context: CaptureContext,
     cancellation_token: CancellationToken,
     gate: Rc<RefCell<CaptureGate>>,
     request_tx: Sender<CaptureRequest>,
     task: JoinHandle<()>,
     event_rx: Receiver<ICaptureEvent>,
+    native_released: Rc<Cell<bool>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CaptureReleaseHandle {
+    gate: Rc<RefCell<CaptureGate>>,
+    request_tx: Sender<CaptureRequest>,
+    native_released: Rc<Cell<bool>>,
+}
+
+impl CaptureReleaseHandle {
+    pub(crate) async fn release(&self) -> bool {
+        self.gate.borrow_mut().clear();
+        let (completion, result) = oneshot::channel();
+        if self
+            .request_tx
+            .send(CaptureRequest::Release(Some(completion)))
+            .is_err()
+        {
+            return self.native_released.get();
+        }
+        result.await.unwrap_or(false)
+    }
 }
 
 pub(crate) enum ICaptureEvent {
     /// a client was entered
-    CaptureBegin(CaptureHandle),
+    CaptureBegin(CaptureHandle, u64),
+    ContextInvalidated,
     /// capture disabled
     CaptureDisabled,
     /// capture disabled
     CaptureEnabled,
     /// An unarmed outgoing edge was reached and its backend capture was released.
-    CaptureCandidate(CaptureHandle),
+    CaptureCandidate(CaptureHandle, u64),
     /// The native backend proved that the pointer retreated from a released edge.
-    EdgeRetreated(CaptureHandle),
+    EdgeRetreated(CaptureHandle, u64),
     /// A matching one-shot permit reached the edge and needs a current service decision.
     CommitRequested {
         handle: CaptureHandle,
         lease_epoch: u64,
         peer_session_epoch: u64,
+        context_epoch: u64,
         decision: oneshot::Sender<bool>,
     },
     /// Capture was released after the service denied or dropped commit authorization.
@@ -109,7 +136,7 @@ enum CaptureRequest {
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
     /// Resume a released edge when the backend still has authoritative focus.
-    ResumeIfFocused(CaptureHandle),
+    ResumeIfFocused(CaptureHandle, u64),
 }
 
 impl Capture {
@@ -122,7 +149,11 @@ impl Capture {
         let (event_tx, event_rx) = channel();
         let cancellation_token = CancellationToken::new();
         let gate = Rc::new(RefCell::new(CaptureGate::default()));
+        let context = CaptureContext::default();
+        let native_released = Rc::new(Cell::new(true));
         let capture_task = CaptureTask {
+            context: context.clone(),
+            native_released: native_released.clone(),
             source_epoch: rand::random::<u64>().max(1),
             active_ownership: None,
             released_ownership: None,
@@ -141,6 +172,8 @@ impl Capture {
         };
         let task = spawn_local(capture_task.run());
         Self {
+            context,
+            native_released,
             cancellation_token,
             gate,
             request_tx,
@@ -185,6 +218,14 @@ impl Capture {
         self.request_release(None);
     }
 
+    pub(crate) fn release_handle(&self) -> CaptureReleaseHandle {
+        CaptureReleaseHandle {
+            gate: self.gate.clone(),
+            request_tx: self.request_tx.clone(),
+            native_released: self.native_released.clone(),
+        }
+    }
+
     pub(crate) fn release_with_completion(&self, completion: oneshot::Sender<bool>) {
         if completion.is_closed() {
             return;
@@ -204,21 +245,36 @@ impl Capture {
         handle: CaptureHandle,
         lease_epoch: u64,
         peer_session_epoch: u64,
+        context_epoch: u64,
         valid_for: Duration,
     ) {
-        let armed = self
-            .gate
-            .borrow_mut()
-            .arm(handle, lease_epoch, peer_session_epoch, valid_for);
+        if !self.context.is_current(context_epoch) {
+            return;
+        }
+        let armed = self.gate.borrow_mut().arm(
+            handle,
+            lease_epoch,
+            peer_session_epoch,
+            context_epoch,
+            valid_for,
+        );
         if armed {
             self.request_tx
-                .send(CaptureRequest::ResumeIfFocused(handle))
+                .send(CaptureRequest::ResumeIfFocused(handle, context_epoch))
                 .expect("channel closed");
         }
     }
 
     pub(crate) fn disarm(&self, lease_epoch: u64) {
         self.gate.borrow_mut().disarm(lease_epoch);
+    }
+
+    pub(crate) fn context_epoch(&self) -> u64 {
+        self.context.epoch()
+    }
+
+    pub(crate) fn context_is_current(&self, epoch: u64) -> bool {
+        self.context.is_current(epoch)
     }
 
     pub(crate) async fn event(&mut self) -> ICaptureEvent {
@@ -248,6 +304,8 @@ macro_rules! debounce {
 }
 
 struct CaptureTask {
+    context: CaptureContext,
+    native_released: Rc<Cell<bool>>,
     source_epoch: u64,
     active_ownership: Option<Ownership>,
     released_ownership: Option<(CaptureHandle, Ownership)>,
@@ -312,13 +370,13 @@ impl CaptureTask {
                         CaptureRequest::Release(completion) => {
                             self.gate.borrow_mut().clear();
                             if let Some(completion) = completion {
-                                let _ = completion.send(true);
+                                let _ = completion.send(self.native_released.get());
                             }
                         }
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
-                        CaptureRequest::ResumeIfFocused(_) => {}
+                        CaptureRequest::ResumeIfFocused(..) => {}
                     },
                     _ = self.cancellation_token.cancelled() => return,
                 }
@@ -329,9 +387,10 @@ impl CaptureTask {
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
         /* allow cancelling capture request */
         let mut capture = tokio::select! {
-            r = InputCapture::new(self.backend) => r?,
+            r = InputCapture::with_context(self.backend, self.context.clone()) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
+        self.native_released.set(false);
 
         let _capture_guard = DropGuard::new(
             self.event_tx.clone(),
@@ -342,14 +401,18 @@ impl CaptureTask {
         /* create barriers for active clients */
         let r = self.create_captures(&mut capture).await;
         if let Err(e) = r {
-            capture.terminate().await?;
+            let cleanup = capture.terminate().await;
+            self.native_released.set(cleanup.is_ok());
+            cleanup?;
             return Err(e.into());
         }
 
         let r = self.do_capture_session(&mut capture).await;
 
         // FIXME replace with async drop when stabilized
-        capture.terminate().await?;
+        let cleanup = capture.terminate().await;
+        self.native_released.set(cleanup.is_ok());
+        cleanup?;
 
         r
     }
@@ -369,8 +432,19 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        let context = self.context.clone();
+        let mut observed_epoch = context.epoch();
         loop {
             tokio::select! {
+                _ = context.changed() => {
+                    let epoch = context.epoch();
+                    if epoch != observed_epoch {
+                        observed_epoch = epoch;
+                        self.gate.borrow_mut().clear();
+                        self.release_capture(capture, CaptureReleaseReason::LocalCaptureLost).await?;
+                        self.event_tx.send(ICaptureEvent::ContextInvalidated).expect("channel closed");
+                    }
+                },
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
@@ -485,8 +559,9 @@ impl CaptureTask {
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
-                    CaptureRequest::ResumeIfFocused(handle) => {
-                        if capture.resume_if_focused(handle).await? {
+                    CaptureRequest::ResumeIfFocused(handle, context_epoch) => {
+                        if !context.is_current(context_epoch) { continue; }
+                        if capture.resume_if_focused(handle, context_epoch).await? {
                             log::info!("resuming still-focused edge for client {handle}");
                         } else {
                             log::info!(
@@ -504,9 +579,16 @@ impl CaptureTask {
     async fn handle_capture_event(
         &mut self,
         capture: &mut InputCapture,
-        event: (CaptureHandle, CaptureEvent),
+        event: (CaptureHandle, CaptureObservation),
     ) -> Result<(), CaptureError> {
-        let (handle, event) = event;
+        let (handle, observation) = event;
+        let CaptureObservation {
+            event,
+            context_epoch,
+        } = observation;
+        if !self.context.is_current(context_epoch) {
+            return Ok(());
+        }
         log::trace!("({handle}): {event:?}");
 
         if matches!(event, CaptureEvent::Begin | CaptureEvent::EdgeRetreated) {
@@ -531,7 +613,7 @@ impl CaptureTask {
                     .await;
             }
             self.event_tx
-                .send(ICaptureEvent::EdgeRetreated(handle))
+                .send(ICaptureEvent::EdgeRetreated(handle, context_epoch))
                 .expect("channel closed");
             return Ok(());
         }
@@ -545,7 +627,7 @@ impl CaptureTask {
 
         if event == CaptureEvent::Begin {
             self.event_tx
-                .send(ICaptureEvent::CaptureBegin(handle))
+                .send(ICaptureEvent::CaptureBegin(handle, context_epoch))
                 .expect("channel closed");
         }
 
@@ -565,11 +647,15 @@ impl CaptureTask {
         // one-shot permit. The first crossing is released before the service
         // may start any controller work.
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            let permit = self.gate.borrow_mut().consume(handle);
+            let permit = self
+                .gate
+                .borrow_mut()
+                .consume(handle)
+                .filter(|permit| permit.context_epoch == context_epoch);
             let Some(permit) = permit else {
                 release_then_notify(capture.release(), || {
                     self.event_tx
-                        .send(ICaptureEvent::CaptureCandidate(handle))
+                        .send(ICaptureEvent::CaptureCandidate(handle, context_epoch))
                         .expect("channel closed");
                 })
                 .await?;
@@ -577,7 +663,7 @@ impl CaptureTask {
             };
 
             let authorized = request_commit_authorization(&self.event_tx, handle, permit).await;
-            if !authorized {
+            if !authorized || !self.context.is_current(context_epoch) {
                 release_then_notify(capture.release(), || {
                     self.event_tx
                         .send(ICaptureEvent::CommitDeniedReleased {
@@ -745,6 +831,7 @@ async fn request_commit_authorization(
             handle,
             lease_epoch: permit.lease_epoch,
             peer_session_epoch: permit.peer_session_epoch,
+            context_epoch: permit.context_epoch,
             decision: decision_tx,
         })
         .expect("channel closed");
@@ -772,6 +859,7 @@ struct CapturePermit {
     handle: CaptureHandle,
     lease_epoch: u64,
     peer_session_epoch: u64,
+    context_epoch: u64,
     expires_at: Instant,
 }
 
@@ -781,6 +869,7 @@ impl CaptureGate {
         handle: CaptureHandle,
         lease_epoch: u64,
         peer_session_epoch: u64,
+        context_epoch: u64,
         valid_for: Duration,
     ) -> bool {
         if lease_epoch > self.last_epoch {
@@ -790,6 +879,7 @@ impl CaptureGate {
                     handle,
                     lease_epoch,
                     peer_session_epoch,
+                    context_epoch,
                     expires_at,
                 });
                 return true;
@@ -896,6 +986,46 @@ mod tests {
     }
     use std::{cell::RefCell, rc::Rc};
 
+    #[tokio::test]
+    async fn release_receipt_requires_native_completion_and_revokes_the_permit() {
+        for native_result in [Some(true), Some(false), None] {
+            let (request_tx, mut request_rx) = channel();
+            let gate = Rc::new(RefCell::new(CaptureGate::default()));
+            gate.borrow_mut().arm(4, 7, 22, 1, Duration::from_secs(1));
+            let release = CaptureReleaseHandle {
+                gate: gate.clone(),
+                request_tx,
+                native_released: Rc::new(Cell::new(false)),
+            };
+            let completion = async {
+                let CaptureRequest::Release(Some(completion)) = request_rx.recv().await.unwrap()
+                else {
+                    panic!("expected release request");
+                };
+                assert!(gate.borrow().armed.is_none());
+                if let Some(result) = native_result {
+                    completion.send(result).unwrap();
+                }
+            };
+            let (reported, ()) = futures::join!(release.release(), completion);
+            assert_eq!(reported, native_result == Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_capture_reports_only_its_completed_cleanup_result() {
+        for completed in [false, true] {
+            let (request_tx, request_rx) = channel();
+            drop(request_rx);
+            let release = CaptureReleaseHandle {
+                gate: Rc::new(RefCell::new(CaptureGate::default())),
+                request_tx,
+                native_released: Rc::new(Cell::new(completed)),
+            };
+            assert_eq!(release.release().await, completed);
+        }
+    }
+
     #[test]
     fn first_crossing_has_no_capture_permit() {
         let mut gate = CaptureGate::default();
@@ -906,7 +1036,7 @@ mod tests {
     #[test]
     fn permit_is_targeted_and_consumed_once() {
         let mut gate = CaptureGate::default();
-        gate.arm(4, 7, 22, Duration::from_secs(1));
+        gate.arm(4, 7, 22, 1, Duration::from_secs(1));
 
         assert!(gate.consume(5).is_none());
         let permit = gate.consume(4).unwrap();
@@ -918,8 +1048,8 @@ mod tests {
     #[test]
     fn delayed_arm_and_disarm_cannot_change_newer_permit() {
         let mut gate = CaptureGate::default();
-        assert!(gate.arm(4, 8, 22, Duration::from_secs(1)));
-        assert!(!gate.arm(5, 7, 31, Duration::from_secs(1)));
+        assert!(gate.arm(4, 8, 22, 1, Duration::from_secs(1)));
+        assert!(!gate.arm(5, 7, 31, 1, Duration::from_secs(1)));
         gate.disarm(7);
 
         assert_eq!(gate.consume(4).unwrap().lease_epoch, 8);
@@ -928,7 +1058,7 @@ mod tests {
     #[test]
     fn expired_permit_cannot_enable_capture() {
         let mut gate = CaptureGate::default();
-        gate.arm(4, 8, 22, Duration::ZERO);
+        gate.arm(4, 8, 22, 1, Duration::ZERO);
 
         assert!(gate.consume(4).is_none());
     }
@@ -959,6 +1089,7 @@ mod tests {
             handle: 4,
             lease_epoch: 7,
             peer_session_epoch: 22,
+            context_epoch: 1,
             expires_at: Instant::now() + Duration::from_secs(1),
         };
 
@@ -969,6 +1100,7 @@ mod tests {
                 lease_epoch,
                 peer_session_epoch,
                 decision,
+                ..
             } = event_rx.recv().await.unwrap()
             else {
                 panic!("expected commit request");
@@ -990,6 +1122,7 @@ mod tests {
             handle: 4,
             lease_epoch: 7,
             peer_session_epoch: 22,
+            context_epoch: 1,
             expires_at: Instant::now() + Duration::from_secs(1),
         };
 

@@ -35,6 +35,12 @@ sending process, receiving backend, and ownership-visit identities. An old visit
 cannot authorize input or release a later visit on the same connection. Rebuild
 and deploy the hub and both spokes together; mixed wire revisions are rejected.
 
+The display controller API uses version 3. A return is complete only after TV
+verification and an explicit native capture-release receipt. While the latter
+is outstanding, status reports `fallback_input_pending`. Display or capture
+registration changes invalidate an unfinished two-contact gesture. See the
+[Osswitch usage guide](../docs/usage-guide.md) for deployment and recovery.
+
 ## OS Support
 
 Most current desktop environments and operating systems are fully supported, this includes

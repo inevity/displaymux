@@ -1,7 +1,6 @@
 use crate::error::EmulationError;
 
 use super::{Emulation, error::WlrootsEmulationCreationError};
-use async_trait::async_trait;
 use bitflags::bitflags;
 use std::collections::HashMap;
 use std::io;
@@ -195,17 +194,23 @@ impl State {
     }
 }
 
-#[async_trait]
 impl Emulation for WlrootsEmulation {
     async fn consume(
         &mut self,
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
+        let needs_release_accounting = matches!(
+            event,
+            Event::Keyboard(_) | Event::Pointer(PointerEvent::Button { .. })
+        );
         if let Some(virtual_input) = self.state.input_for_client.get(&handle) {
             if self.last_flush_failed {
                 match self.queue.flush() {
                     Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if needs_release_accounting {
+                            return Err(WaylandError::Io(e).into());
+                        }
                         /*
                          * outgoing buffer is full - sending more events
                          * will overwhelm the output buffer and leave the
@@ -214,21 +219,31 @@ impl Emulation for WlrootsEmulation {
                         log::warn!("can't keep up, discarding event: ({handle}) - {event:?}");
                         return Ok(());
                     }
-                    _ => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(()) => {}
                 }
             }
-            virtual_input
-                .consume_event(event)
-                .unwrap_or_else(|_| panic!("failed to convert event: {event:?}"));
+            virtual_input.consume_event(event).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("failed to convert event: {event:?}"),
+                )
+            })?;
             match self.queue.flush() {
                 Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.last_flush_failed = true;
+                    if needs_release_accounting {
+                        return Err(WaylandError::Io(e).into());
+                    }
                     log::warn!("can't keep up, discarding event: ({handle}) - {event:?}");
                 }
-                Err(WaylandError::Protocol(e)) => panic!("wayland protocol violation: {e}"),
                 Ok(()) => self.last_flush_failed = false,
                 Err(e) => Err(e)?,
             }
+        } else {
+            return Err(
+                io::Error::new(io::ErrorKind::NotFound, "native input handle is missing").into(),
+            );
         }
         Ok(())
     }

@@ -1,11 +1,13 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::Display,
-    mem::swap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Poll, ready},
 };
 
-use async_trait::async_trait;
 use futures::StreamExt;
 use futures_core::Stream;
 
@@ -37,6 +39,106 @@ mod x11;
 mod dummy;
 
 pub type CaptureHandle = u64;
+
+/// Invalidates observations when their native geometry or ownership context changes.
+#[derive(Clone, Debug)]
+pub struct CaptureContext(Arc<ContextState>);
+
+#[derive(Debug)]
+struct ContextState {
+    epoch: AtomicU64,
+    delivery_epoch: AtomicU64,
+    #[cfg(target_os = "macos")]
+    cursor_hidden: std::sync::atomic::AtomicBool,
+    changed: tokio::sync::Notify,
+}
+
+impl Default for CaptureContext {
+    fn default() -> Self {
+        Self(Arc::new(ContextState {
+            epoch: AtomicU64::new(1),
+            delivery_epoch: AtomicU64::new(1),
+            #[cfg(target_os = "macos")]
+            cursor_hidden: std::sync::atomic::AtomicBool::new(false),
+            changed: tokio::sync::Notify::new(),
+        }))
+    }
+}
+
+impl CaptureContext {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cursor_hidden(&self) -> bool {
+        self.0.cursor_hidden.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_cursor_hidden(&self, hidden: bool) {
+        self.0.cursor_hidden.store(hidden, Ordering::Release);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.0.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn is_current(&self, epoch: u64) -> bool {
+        self.epoch() == epoch
+    }
+
+    pub fn invalidate(&self) {
+        self.0
+            .epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
+            .expect("capture context exhausted");
+        self.0.changed.notify_one();
+    }
+
+    pub async fn changed(&self) {
+        self.0.changed.notified().await;
+    }
+
+    pub(crate) fn release_delivery(&self) {
+        self.0
+            .delivery_epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
+            .expect("capture delivery epoch exhausted");
+    }
+
+    pub(crate) fn delivery_epoch(&self) -> u64 {
+        self.0.delivery_epoch.load(Ordering::Acquire)
+    }
+
+    fn source_is_current(&self, source: CaptureSource) -> bool {
+        self.is_current(source.context_epoch) && self.delivery_epoch() == source.delivery_epoch
+    }
+
+    pub(crate) fn source(&self, position: Position, registration: u64) -> CaptureSource {
+        CaptureSource {
+            position,
+            registration,
+            context_epoch: self.epoch(),
+            delivery_epoch: self.delivery_epoch(),
+        }
+    }
+}
+
+/// Producer identity retained through native and mapped event queues.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaptureSource {
+    position: Position,
+    registration: u64,
+    context_epoch: u64,
+    delivery_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptureObservation {
+    pub event: CaptureEvent,
+    pub context_epoch: u64,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CaptureEvent {
@@ -124,7 +226,10 @@ impl Display for Backend {
 
 pub struct InputCapture {
     /// capture backend
-    capture: Box<dyn Capture>,
+    capture: CaptureBackend,
+    context: CaptureContext,
+    next_registration: u64,
+    registrations: HashMap<Position, u64>,
     /// keys pressed by active capture
     pressed_keys: HashSet<scancode::Linux>,
     /// map from position to ids
@@ -132,7 +237,7 @@ pub struct InputCapture {
     /// map from id to position
     id_map: HashMap<CaptureHandle, Position>,
     /// pending events
-    pending: VecDeque<(CaptureHandle, CaptureEvent)>,
+    pending: VecDeque<(CaptureHandle, CaptureSource, CaptureEvent)>,
 }
 
 impl InputCapture {
@@ -140,19 +245,21 @@ impl InputCapture {
     pub async fn create(&mut self, id: CaptureHandle, pos: Position) -> Result<(), CaptureError> {
         assert!(!self.id_map.contains_key(&id));
 
+        self.next_registration = self
+            .next_registration
+            .checked_add(1)
+            .expect("capture registration exhausted");
+        self.context.invalidate();
+        self.capture.create(pos, self.next_registration).await?;
         self.id_map.insert(id, pos);
-
-        if let Some(v) = self.position_map.get_mut(&pos) {
-            v.push(id);
-            Ok(())
-        } else {
-            self.position_map.insert(pos, vec![id]);
-            self.capture.create(pos).await
-        }
+        self.position_map.entry(pos).or_default().push(id);
+        self.registrations.insert(pos, self.next_registration);
+        Ok(())
     }
 
     /// destroy the client with the given id, if it exists
     pub async fn destroy(&mut self, id: CaptureHandle) -> Result<(), CaptureError> {
+        self.context.invalidate();
         let pos = self
             .id_map
             .remove(&id)
@@ -161,13 +268,21 @@ impl InputCapture {
         log::debug!("destroying capture {id} @ {pos}");
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
-        self.pending.retain(|(handle, _)| *handle != id);
+        self.pending.retain(|(handle, _, _)| *handle != id);
 
         log::debug!("remaining ids @ {pos}: {remaining:?}");
         if remaining.is_empty() {
             log::debug!("destroying capture @ {pos} - no remaining ids");
             self.position_map.remove(&pos);
+            self.registrations.remove(&pos);
             self.capture.destroy(pos).await?;
+        } else {
+            self.next_registration = self
+                .next_registration
+                .checked_add(1)
+                .expect("capture registration exhausted");
+            self.capture.create(pos, self.next_registration).await?;
+            self.registrations.insert(pos, self.next_registration);
         }
         Ok(())
     }
@@ -188,9 +303,13 @@ impl InputCapture {
     /// Resume capture immediately when the backend can prove the pointer is
     /// still focused on the same edge. Backends without that proof keep the
     /// grant armed for the next physical crossing.
-    pub async fn resume_if_focused(&mut self, id: CaptureHandle) -> Result<bool, CaptureError> {
+    pub async fn resume_if_focused(
+        &mut self,
+        id: CaptureHandle,
+        context_epoch: u64,
+    ) -> Result<bool, CaptureError> {
         let pos = *self.id_map.get(&id).expect("no position for this handle");
-        self.capture.resume_if_focused(pos).await
+        self.capture.resume_if_focused(pos, context_epoch).await
     }
 
     /// Drain and return every key the capture has forwarded as
@@ -213,9 +332,20 @@ impl InputCapture {
 
     /// creates a new [`InputCapture`]
     pub async fn new(backend: Option<Backend>) -> Result<Self, CaptureCreationError> {
-        let capture = create(backend).await?;
+        Self::with_context(backend, CaptureContext::default()).await
+    }
+
+    pub async fn with_context(
+        backend: Option<Backend>,
+        context: CaptureContext,
+    ) -> Result<Self, CaptureCreationError> {
+        context.invalidate();
+        let capture = create(backend, context.clone()).await?;
         Ok(Self {
             capture,
+            context,
+            next_registration: 0,
+            registrations: HashMap::new(),
             id_map: Default::default(),
             pending: Default::default(),
             position_map: Default::default(),
@@ -240,68 +370,61 @@ impl InputCapture {
 }
 
 impl Stream for InputCapture {
-    type Item = Result<(CaptureHandle, CaptureEvent), CaptureError>;
+    type Item = Result<(CaptureHandle, CaptureObservation), CaptureError>;
 
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        if let Some(e) = self.pending.pop_front() {
-            return Poll::Ready(Some(Ok(e)));
-        }
-
-        // ready
-        let event = ready!(self.capture.poll_next_unpin(cx));
-
-        // stream closed
-        let event = match event {
-            Some(e) => e,
-            None => return Poll::Ready(None),
-        };
-
-        // error occurred
-        let (pos, event) = match event {
-            Ok(e) => e,
-            Err(e) => return Poll::Ready(Some(Err(e))),
-        };
-
-        // handle key presses
-        if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
-            self.update_pressed_keys(key, state);
-        }
-
-        let len = self
-            .position_map
-            .get(&pos)
-            .map(|ids| ids.len())
-            .unwrap_or(0);
-
-        match len {
-            0 => Poll::Pending,
-            1 => Poll::Ready(Some(Ok((
-                self.position_map.get(&pos).expect("no id")[0],
-                event,
-            )))),
-            _ => {
-                let mut position_map = HashMap::new();
-                swap(&mut self.position_map, &mut position_map);
+        let this = self.as_mut().get_mut();
+        loop {
+            while let Some((handle, source, event)) = this.pending.pop_front() {
+                if this.context.is_current(source.context_epoch)
+                    // One accepted contact belongs to every handle on that edge.
+                    // Releasing its grab while routing the first handle must not
+                    // erase the same contact for the remaining handles.
+                    && (!matches!(event, CaptureEvent::Input(_)) || this.context.source_is_current(source))
+                    && this.registrations.get(&source.position) == Some(&source.registration)
+                    && this.id_map.get(&handle) == Some(&source.position)
                 {
-                    for &id in position_map.get(&pos).expect("position") {
-                        self.pending.push_back((id, event));
-                    }
+                    return Poll::Ready(Some(Ok((
+                        handle,
+                        CaptureObservation {
+                            event,
+                            context_epoch: source.context_epoch,
+                        },
+                    ))));
                 }
-                swap(&mut self.position_map, &mut position_map);
-
-                Poll::Ready(Some(Ok(self.pending.pop_front().expect("event"))))
+            }
+            let Some(event) = ready!(this.capture.poll_next_unpin(cx)) else {
+                return Poll::Ready(None);
+            };
+            let (source, event) = match event {
+                Ok(event) => event,
+                Err(error) => return Poll::Ready(Some(Err(error))),
+            };
+            if !this.context.source_is_current(source)
+                || this.registrations.get(&source.position) != Some(&source.registration)
+            {
+                continue;
+            }
+            if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) =
+                event
+            {
+                this.update_pressed_keys(key, state);
+            }
+            if let Some(handles) = this.position_map.get(&source.position) {
+                for &handle in handles {
+                    this.pending.push_back((handle, source, event));
+                }
             }
         }
     }
 }
 
-#[async_trait]
-trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + Unpin {
+trait Capture: Stream<Item = Result<(CaptureSource, CaptureEvent), CaptureError>> + Unpin {
     /// create a new client with the given id
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError>;
+    async fn create(&mut self, pos: Position, registration: u64) -> Result<(), CaptureError>;
 
     /// destroy the client with the given id, if it exists
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError>;
@@ -311,41 +434,138 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// Resume a released capture only when the backend still has authoritative
     /// focus on the requested edge.
-    async fn resume_if_focused(&mut self, pos: Position) -> Result<bool, CaptureError>;
+    async fn resume_if_focused(
+        &mut self,
+        pos: Position,
+        context_epoch: u64,
+    ) -> Result<bool, CaptureError>;
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
 }
 
+enum CaptureBackend {
+    #[cfg(libei)]
+    InputCapturePortal(Box<libei::LibeiInputCapture>),
+    #[cfg(layer_shell)]
+    LayerShell(Box<layer_shell::LayerShellInputCapture>),
+    #[cfg(x11)]
+    X11(Box<x11::X11InputCapture>),
+    #[cfg(windows)]
+    Windows(Box<windows::WindowsInputCapture>),
+    #[cfg(target_os = "macos")]
+    MacOs(Box<macos::MacOSInputCapture>),
+    Dummy(Box<dummy::DummyInputCapture>),
+}
+
+macro_rules! dispatch_capture {
+    ($capture:expr, $method:ident $(, $arg:expr)*) => {
+        match $capture {
+            #[cfg(libei)]
+            CaptureBackend::InputCapturePortal(backend) => backend.$method($($arg),*),
+            #[cfg(layer_shell)]
+            CaptureBackend::LayerShell(backend) => backend.$method($($arg),*),
+            #[cfg(x11)]
+            CaptureBackend::X11(backend) => backend.$method($($arg),*),
+            #[cfg(windows)]
+            CaptureBackend::Windows(backend) => backend.$method($($arg),*),
+            #[cfg(target_os = "macos")]
+            CaptureBackend::MacOs(backend) => backend.$method($($arg),*),
+            CaptureBackend::Dummy(backend) => backend.$method($($arg),*),
+        }
+    };
+}
+
+macro_rules! dispatch_capture_async {
+    ($capture:expr, $method:ident $(, $arg:expr)*) => {
+        match $capture {
+            #[cfg(libei)]
+            CaptureBackend::InputCapturePortal(backend) => backend.$method($($arg),*).await,
+            #[cfg(layer_shell)]
+            CaptureBackend::LayerShell(backend) => backend.$method($($arg),*).await,
+            #[cfg(x11)]
+            CaptureBackend::X11(backend) => backend.$method($($arg),*).await,
+            #[cfg(windows)]
+            CaptureBackend::Windows(backend) => backend.$method($($arg),*).await,
+            #[cfg(target_os = "macos")]
+            CaptureBackend::MacOs(backend) => backend.$method($($arg),*).await,
+            CaptureBackend::Dummy(backend) => backend.$method($($arg),*).await,
+        }
+    };
+}
+
+impl Capture for CaptureBackend {
+    async fn create(&mut self, pos: Position, registration: u64) -> Result<(), CaptureError> {
+        dispatch_capture_async!(self, create, pos, registration)
+    }
+
+    async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
+        dispatch_capture_async!(self, destroy, pos)
+    }
+
+    async fn release(&mut self) -> Result<(), CaptureError> {
+        dispatch_capture_async!(self, release)
+    }
+
+    async fn resume_if_focused(
+        &mut self,
+        pos: Position,
+        context_epoch: u64,
+    ) -> Result<bool, CaptureError> {
+        dispatch_capture_async!(self, resume_if_focused, pos, context_epoch)
+    }
+
+    async fn terminate(&mut self) -> Result<(), CaptureError> {
+        dispatch_capture_async!(self, terminate)
+    }
+}
+
+impl Stream for CaptureBackend {
+    type Item = Result<(CaptureSource, CaptureEvent), CaptureError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        dispatch_capture!(&mut *self, poll_next_unpin, cx)
+    }
+}
+
 async fn create_backend(
     backend: Backend,
-) -> Result<
-    Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
-    CaptureCreationError,
-> {
+    context: CaptureContext,
+) -> Result<CaptureBackend, CaptureCreationError> {
     match backend {
         #[cfg(libei)]
-        Backend::InputCapturePortal => Ok(Box::new(libei::LibeiInputCapture::new().await?)),
+        Backend::InputCapturePortal => Ok(CaptureBackend::InputCapturePortal(Box::new(
+            libei::LibeiInputCapture::new(context).await?,
+        ))),
         #[cfg(layer_shell)]
-        Backend::LayerShell => Ok(Box::new(layer_shell::LayerShellInputCapture::new()?)),
+        Backend::LayerShell => Ok(CaptureBackend::LayerShell(Box::new(
+            layer_shell::LayerShellInputCapture::new(context)?,
+        ))),
         #[cfg(x11)]
-        Backend::X11 => Ok(Box::new(x11::X11InputCapture::new()?)),
+        Backend::X11 => Ok(CaptureBackend::X11(Box::new(x11::X11InputCapture::new()?))),
         #[cfg(windows)]
-        Backend::Windows => Ok(Box::new(windows::WindowsInputCapture::new())),
+        Backend::Windows => Ok(CaptureBackend::Windows(Box::new(
+            windows::WindowsInputCapture::new(context),
+        ))),
         #[cfg(target_os = "macos")]
-        Backend::MacOs => Ok(Box::new(macos::MacOSInputCapture::new().await?)),
-        Backend::Dummy => Ok(Box::new(dummy::DummyInputCapture::new())),
+        Backend::MacOs => Ok(CaptureBackend::MacOs(Box::new(
+            macos::MacOSInputCapture::new(context).await?,
+        ))),
+        Backend::Dummy => Ok(CaptureBackend::Dummy(Box::new(
+            dummy::DummyInputCapture::new(context),
+        ))),
     }
 }
 
 async fn create(
     backend: Option<Backend>,
-) -> Result<
-    Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
-    CaptureCreationError,
-> {
+    context: CaptureContext,
+) -> Result<CaptureBackend, CaptureCreationError> {
     if let Some(backend) = backend {
-        let b = create_backend(backend).await;
+        let b = create_backend(backend, context).await;
         if b.is_ok() {
             log::info!("using capture backend: {backend}");
         }
@@ -364,7 +584,7 @@ async fn create(
         #[cfg(target_os = "macos")]
         Backend::MacOs,
     ] {
-        match create_backend(backend).await {
+        match create_backend(backend, context.clone()).await {
             Ok(b) => {
                 log::info!("using capture backend: {backend}");
                 return Ok(b);
@@ -374,4 +594,49 @@ async fn create(
         }
     }
     Err(CaptureCreationError::NoAvailableBackend)
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_contact_reaches_both_handles_even_when_the_first_releases_capture() {
+        let context = CaptureContext::default();
+        let mut capture = InputCapture::with_context(Some(Backend::Dummy), context.clone())
+            .await
+            .unwrap();
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Left).await.unwrap();
+        let source = context.source(Position::Left, capture.registrations[&Position::Left]);
+        capture.pending.push_back((1, source, CaptureEvent::Begin));
+        capture.pending.push_back((2, source, CaptureEvent::Begin));
+        assert_eq!(capture.next().await.unwrap().unwrap().0, 1);
+        capture.release().await.unwrap();
+        assert!(!context.source_is_current(source));
+        let (handle, observation) = capture.next().await.unwrap().unwrap();
+        assert_eq!(handle, 2);
+        assert_eq!(observation.event, CaptureEvent::Begin);
+        assert_eq!(observation.context_epoch, source.context_epoch);
+    }
+
+    #[tokio::test]
+    async fn queued_contact_cannot_be_remapped_to_a_later_registration() {
+        let context = CaptureContext::default();
+        let mut capture = InputCapture::with_context(Some(Backend::Dummy), context.clone())
+            .await
+            .unwrap();
+        capture.create(1, Position::Left).await.unwrap();
+        let old = context.source(Position::Left, capture.registrations[&Position::Left]);
+        capture.destroy(1).await.unwrap();
+        capture.create(2, Position::Left).await.unwrap();
+        capture
+            .pending
+            .push_back((2, old, CaptureEvent::EdgeRetreated));
+        let (handle, observation) = capture.next().await.unwrap().unwrap();
+        assert_eq!(handle, 2);
+        assert_eq!(observation.event, CaptureEvent::Begin);
+        assert!(context.is_current(observation.context_epoch));
+        assert_ne!(observation.context_epoch, old.context_epoch);
+    }
 }

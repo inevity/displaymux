@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use input_event::Event;
 
 use crate::error::EmulationError;
@@ -14,7 +13,6 @@ impl DummyEmulation {
     }
 }
 
-#[async_trait]
 impl Emulation for DummyEmulation {
     async fn consume(
         &mut self,

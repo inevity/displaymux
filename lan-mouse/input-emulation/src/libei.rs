@@ -15,7 +15,6 @@ use ashpd::desktop::{
     PersistMode, Session,
     remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions},
 };
-use async_trait::async_trait;
 
 use reis::{
     ei::{
@@ -164,7 +163,6 @@ impl Drop for LibeiEmulation {
     }
 }
 
-#[async_trait]
 impl Emulation for LibeiEmulation {
     async fn consume(
         &mut self,

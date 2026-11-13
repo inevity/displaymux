@@ -1,4 +1,4 @@
-use crate::{CaptureEvent, Position};
+use crate::{CaptureEvent, CaptureSource};
 use futures::task::AtomicWaker;
 use input_event::{Event, PointerEvent};
 use std::{
@@ -21,7 +21,7 @@ pub(crate) struct EventQueue {
 
 #[derive(Default)]
 struct QueueState {
-    events: VecDeque<(Position, CaptureEvent)>,
+    events: VecDeque<(CaptureSource, CaptureEvent)>,
     critical_count: usize,
     overflowed: bool,
     closed: bool,
@@ -34,7 +34,7 @@ pub(crate) enum PushOutcome {
 }
 
 pub(crate) enum QueuePoll {
-    Event((Position, CaptureEvent)),
+    Event((CaptureSource, CaptureEvent)),
     Overflow,
     Closed,
 }
@@ -50,7 +50,7 @@ impl EventQueue {
         }
     }
 
-    pub(crate) fn push(&self, position: Position, event: CaptureEvent) -> PushOutcome {
+    pub(crate) fn push(&self, position: CaptureSource, event: CaptureEvent) -> PushOutcome {
         let mut state = self.lock();
         if state.closed || state.overflowed {
             return PushOutcome::Overflow;
@@ -59,7 +59,7 @@ impl EventQueue {
             if state
                 .events
                 .back()
-                .is_some_and(|(_, queued)| is_motion(queued))
+                .is_some_and(|(source, queued)| *source == position && is_motion(queued))
             {
                 *state.events.back_mut().expect("motion event") = (position, event);
             } else {
@@ -122,6 +122,12 @@ fn is_motion(event: &CaptureEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const SOURCE: CaptureSource = CaptureSource {
+        position: crate::Position::Left,
+        registration: 1,
+        context_epoch: 1,
+        delivery_epoch: 1,
+    };
     use input_event::{BTN_LEFT, PointerEvent};
     use std::sync::Arc;
     use std::task::{Context, Wake, Waker};
@@ -156,8 +162,8 @@ mod tests {
     #[test]
     fn motion_is_coalesced_to_latest_sample() {
         let queue = EventQueue::new();
-        assert_eq!(queue.push(Position::Left, motion(1.0)), PushOutcome::Queued);
-        assert_eq!(queue.push(Position::Left, motion(2.0)), PushOutcome::Queued);
+        assert_eq!(queue.push(SOURCE, motion(1.0)), PushOutcome::Queued);
+        assert_eq!(queue.push(SOURCE, motion(2.0)), PushOutcome::Queued);
 
         let Poll::Ready(QueuePoll::Event((
             _,
@@ -173,12 +179,12 @@ mod tests {
     #[test]
     fn motion_runs_are_coalesced_without_crossing_critical_events() {
         let queue = EventQueue::new();
-        queue.push(Position::Left, motion(1.0));
-        queue.push(Position::Left, motion(2.0));
-        queue.push(Position::Left, button(1));
-        queue.push(Position::Left, motion(3.0));
-        queue.push(Position::Left, motion(4.0));
-        queue.push(Position::Left, button(0));
+        queue.push(SOURCE, motion(1.0));
+        queue.push(SOURCE, motion(2.0));
+        queue.push(SOURCE, button(1));
+        queue.push(SOURCE, motion(3.0));
+        queue.push(SOURCE, motion(4.0));
+        queue.push(SOURCE, button(0));
 
         let mut observed = Vec::new();
         while let Poll::Ready(QueuePoll::Event((_, event))) = queue.poll(&mut context()) {
@@ -201,11 +207,11 @@ mod tests {
         let queue = EventQueue::new();
         for state in 0..CRITICAL_EVENT_CAPACITY {
             assert_eq!(
-                queue.push(Position::Left, button((state & 1) as u32)),
+                queue.push(SOURCE, button((state & 1) as u32)),
                 PushOutcome::Queued
             );
         }
-        assert_eq!(queue.push(Position::Left, button(1)), PushOutcome::Overflow);
+        assert_eq!(queue.push(SOURCE, button(1)), PushOutcome::Overflow);
         assert!(matches!(
             queue.poll(&mut context()),
             Poll::Ready(QueuePoll::Overflow)
@@ -216,7 +222,7 @@ mod tests {
     #[test]
     fn close_wakes_consumer_after_events_are_drained() {
         let queue = EventQueue::new();
-        queue.push(Position::Left, button(1));
+        queue.push(SOURCE, button(1));
         queue.close();
 
         assert!(matches!(

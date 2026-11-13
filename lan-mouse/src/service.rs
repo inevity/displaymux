@@ -72,6 +72,27 @@ fn switch_edge_intent_gate(controller: Option<&SwitchController>) -> Option<Edge
     controller.map(|controller| EdgeIntentGate::new(controller.edge_double_tap_timeout()))
 }
 
+fn capture_reconcile_interval(
+    controller: Option<&SwitchController>,
+) -> Option<tokio::time::Interval> {
+    controller
+        .filter(|controller| controller.local_host() == controller.server_host())
+        .map(|controller| {
+            let mut interval = tokio::time::interval(controller.renew_interval());
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval
+        })
+}
+
+async fn wait_for_capture_reconcile(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => futures::future::pending().await,
+    }
+}
+
 pub struct Service {
     /// configuration
     config: Config,
@@ -106,7 +127,11 @@ pub struct Service {
     next_trigger_handle: u64,
     bundle_lease: BundleLeaseManager,
     edge_intent_gate: Option<EdgeIntentGate>,
+    edge_context_epoch: u64,
+    switch_capture_context: Option<u64>,
     switch_controller: Option<SwitchController>,
+    capture_reconcile_interval: Option<tokio::time::Interval>,
+    capture_reconcile_task_epoch: Option<u64>,
     system_notifier: SystemNotifier,
     switch_deadline: Option<Pin<Box<Sleep>>>,
     peer_transport_recovery: PeerTransportRecovery,
@@ -138,6 +163,10 @@ struct SwitchTask {
 }
 
 enum SwitchTaskEvent {
+    LocalCaptureConfirmed {
+        task_epoch: u64,
+        result: Result<(), SwitchClientError>,
+    },
     Prepared {
         task_epoch: u64,
         context: GateContext,
@@ -184,6 +213,7 @@ impl Service {
             })
             .unwrap_or_else(SystemNotifier::disabled);
         let edge_intent_gate = switch_edge_intent_gate(switch_controller.as_ref());
+        let capture_reconcile_interval = capture_reconcile_interval(switch_controller.as_ref());
         let (switch_event_tx, switch_event_rx) = mpsc::channel(1);
         let client_manager = ClientManager::default();
         for client in config.clients() {
@@ -255,7 +285,11 @@ impl Service {
             next_trigger_handle: 0,
             bundle_lease: Default::default(),
             edge_intent_gate,
+            edge_context_epoch: 0,
+            switch_capture_context: None,
             switch_controller,
+            capture_reconcile_interval,
+            capture_reconcile_task_epoch: None,
             system_notifier,
             switch_deadline: None,
             peer_transport_recovery: PeerTransportRecovery::default(),
@@ -303,6 +337,9 @@ impl Service {
                 _ = wait_for_peer_transport_deadline(&mut self.peer_transport_deadline) => {
                     self.handle_peer_transport_deadline();
                 }
+                _ = wait_for_capture_reconcile(&mut self.capture_reconcile_interval) => {
+                    self.start_capture_reconcile();
+                }
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
@@ -328,6 +365,15 @@ impl Service {
                 .await
             {
                 log::warn!("failed to notify controller during shutdown: {error}");
+            }
+        }
+        if let Some(controller) = &self.switch_controller {
+            let cancellation = CancellationToken::new();
+            if let Err(error) = controller
+                .confirm_local_capture(&self.capture.release_handle(), true, &cancellation)
+                .await
+            {
+                tracing::warn!(%error, "Native capture release could not be confirmed during shutdown");
             }
         }
         log::debug!("terminating emulation ...");
@@ -430,6 +476,8 @@ impl Service {
             }
         };
         self.edge_intent_gate = switch_edge_intent_gate(self.switch_controller.as_ref());
+        self.capture_reconcile_interval =
+            capture_reconcile_interval(self.switch_controller.as_ref());
         self.system_notifier = self
             .switch_controller
             .as_ref()
@@ -566,8 +614,13 @@ impl Service {
     }
 
     fn handle_capture_event(&mut self, event: ICaptureEvent) {
+        self.synchronize_capture_context();
         match event {
-            ICaptureEvent::CaptureBegin(handle) => {
+            ICaptureEvent::ContextInvalidated => {}
+            ICaptureEvent::CaptureBegin(handle, context_epoch) => {
+                if !self.capture.context_is_current(context_epoch) {
+                    return;
+                }
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
@@ -629,10 +682,16 @@ impl Service {
                 self.capture_status = Status::Enabled;
                 self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
             }
-            ICaptureEvent::CaptureCandidate(handle) => {
-                self.handle_capture_candidate(handle);
+            ICaptureEvent::CaptureCandidate(handle, context_epoch) => {
+                if !self.capture.context_is_current(context_epoch) {
+                    return;
+                }
+                self.handle_capture_candidate(handle, context_epoch);
             }
-            ICaptureEvent::EdgeRetreated(handle) => {
+            ICaptureEvent::EdgeRetreated(handle, context_epoch) => {
+                if !self.capture.context_is_current(context_epoch) {
+                    return;
+                }
                 if self
                     .edge_intent_gate
                     .as_mut()
@@ -645,10 +704,12 @@ impl Service {
                 handle,
                 lease_epoch,
                 peer_session_epoch,
+                context_epoch,
                 decision,
             } => {
-                let authorized =
-                    self.authorize_client_enter(handle, lease_epoch, peer_session_epoch);
+                let authorized = self.capture.context_is_current(context_epoch)
+                    && self.switch_capture_context == Some(context_epoch)
+                    && self.authorize_client_enter(handle, lease_epoch, peer_session_epoch);
                 if authorized {
                     self.active_switch_capture = Some((handle, lease_epoch));
                 }
@@ -805,7 +866,31 @@ impl Service {
         }
     }
 
-    fn handle_capture_candidate(&mut self, handle: ClientHandle) {
+    fn synchronize_capture_context(&mut self) {
+        let epoch = self.capture.context_epoch();
+        if self.edge_context_epoch != epoch {
+            self.edge_context_epoch = epoch;
+            if let Some(gate) = self.edge_intent_gate.as_mut() {
+                gate.clear();
+            }
+        }
+        if self
+            .switch_capture_context
+            .is_some_and(|previous| previous != epoch)
+        {
+            self.switch_capture_context = None;
+            if self.bundle_lease.context().is_some() {
+                self.fail_gate("capture_context_changed");
+            }
+        }
+    }
+
+    fn handle_capture_candidate(&mut self, handle: ClientHandle, context_epoch: u64) {
+        if self.capture_reconcile_task_epoch.is_some()
+            && self.capture_reconcile_task_epoch == self.switch_task.as_ref().map(|task| task.epoch)
+        {
+            self.cancel_switch_task();
+        }
         let Some(target) = self.client_manager.switch_target(handle) else {
             log::warn!("capture candidate {handle} rejected: switch target is not configured");
             self.system_notifier
@@ -913,6 +998,7 @@ impl Service {
                 return;
             }
         };
+        self.switch_capture_context = Some(context_epoch);
         let clipboard_queued = self
             .clipboard
             .handle()
@@ -940,10 +1026,17 @@ impl Service {
         let task_cancellation = cancellation.clone();
         let event_tx = self.switch_event_tx.clone();
         let task_context = context.clone();
+        let release = self.capture.release_handle();
         let task = spawn_local(async move {
-            let result = controller
-                .prepare(&task_context, readiness, &task_cancellation)
-                .await;
+            let result = async {
+                controller
+                    .confirm_local_capture(&release, true, &task_cancellation)
+                    .await?;
+                controller
+                    .prepare(&task_context, readiness, &task_cancellation)
+                    .await
+            }
+            .await;
             let _ = event_tx
                 .send(SwitchTaskEvent::Prepared {
                     task_epoch,
@@ -1064,6 +1157,8 @@ impl Service {
         let task_cancellation = cancellation.clone();
         let event_tx = self.switch_event_tx.clone();
         let request_id = context.lease.request_id.clone();
+        self.capture.release();
+        let release = self.capture.release_handle();
         let task = spawn_local(async move {
             let readiness_result = if let Some(readiness) = readiness {
                 controller
@@ -1075,7 +1170,10 @@ impl Service {
             let cancel_result = controller
                 .cancel(&context, reason, &task_cancellation)
                 .await;
-            let result = cancel_result.and(readiness_result);
+            let native_result = controller
+                .confirm_local_capture(&release, true, &task_cancellation)
+                .await;
+            let result = native_result.and(cancel_result).and(readiness_result);
             let _ = event_tx
                 .send(SwitchTaskEvent::CleanupFinished {
                     task_epoch,
@@ -1084,6 +1182,42 @@ impl Service {
                 })
                 .await;
         });
+        self.switch_task = Some(SwitchTask {
+            epoch: task_epoch,
+            cancellation,
+            task,
+        });
+    }
+
+    fn start_capture_reconcile(&mut self) {
+        if self.capture_status != Status::Enabled
+            || self.bundle_lease.context().is_some()
+            || self.active_switch_capture.is_some()
+            || self.switch_task.is_some()
+        {
+            return;
+        }
+        let Some(controller) = self.switch_controller.clone() else {
+            return;
+        };
+        if controller.local_host() != controller.server_host() {
+            return;
+        }
+        let Some((task_epoch, cancellation)) = self.begin_switch_task() else {
+            return;
+        };
+        let task_cancellation = cancellation.clone();
+        let event_tx = self.switch_event_tx.clone();
+        let release = self.capture.release_handle();
+        let task = spawn_local(async move {
+            let result = controller
+                .confirm_local_capture(&release, false, &task_cancellation)
+                .await;
+            let _ = event_tx
+                .send(SwitchTaskEvent::LocalCaptureConfirmed { task_epoch, result })
+                .await;
+        });
+        self.capture_reconcile_task_epoch = Some(task_epoch);
         self.switch_task = Some(SwitchTask {
             epoch: task_epoch,
             cancellation,
@@ -1138,6 +1272,14 @@ impl Service {
 
     fn handle_switch_task_event(&mut self, event: SwitchTaskEvent) {
         match event {
+            SwitchTaskEvent::LocalCaptureConfirmed { task_epoch, result } => {
+                if !self.finish_switch_task(task_epoch) {
+                    return;
+                }
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Native capture confirmation remains pending");
+                }
+            }
             SwitchTaskEvent::Prepared {
                 task_epoch,
                 context,
@@ -1226,6 +1368,7 @@ impl Service {
         context: GateContext,
         result: Result<PreparedGrant, SwitchClientError>,
     ) {
+        self.synchronize_capture_context();
         if !self
             .bundle_lease
             .context()
@@ -1299,6 +1442,8 @@ impl Service {
             context.handle,
             context.lease.lease_epoch,
             context.lease.peer_session_epoch,
+            self.switch_capture_context
+                .expect("outgoing capture context"),
             Duration::from_millis(valid_for_ms),
         );
         log::info!(
@@ -1801,10 +1946,14 @@ impl Service {
             return false;
         }
         self.switch_task.take();
+        if self.capture_reconcile_task_epoch == Some(task_epoch) {
+            self.capture_reconcile_task_epoch = None;
+        }
         true
     }
 
     fn cancel_switch_task(&mut self) {
+        self.capture_reconcile_task_epoch = None;
         if let Some(task) = self.switch_task.take() {
             task.cancellation.cancel();
             task.task.abort();

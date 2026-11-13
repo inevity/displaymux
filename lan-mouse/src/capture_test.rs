@@ -28,10 +28,11 @@ pub async fn run(config: Config, _args: TestCaptureArgs) -> Result<(), InputCapt
 
 async fn do_capture(input_capture: &mut InputCapture) -> Result<(), CaptureError> {
     loop {
-        let (client, event) = input_capture
+        let (client, observation) = input_capture
             .next()
             .await
             .ok_or(CaptureError::EndOfStream)??;
+        let event = observation.event;
         let pos = match client {
             0 | 4 => Position::Left,
             1 => Position::Right,

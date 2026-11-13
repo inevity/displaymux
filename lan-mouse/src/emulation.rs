@@ -246,6 +246,14 @@ enum EnterDisposition {
     RejectStale,
 }
 
+fn stale_ownership(previous: Option<&Ownership>, ownership: Ownership) -> bool {
+    previous.is_some_and(|previous| {
+        previous.source_epoch != ownership.source_epoch
+            || (previous.receiver_epoch == ownership.receiver_epoch
+                && previous.lease_epoch > ownership.lease_epoch)
+    })
+}
+
 fn enter_disposition(
     latest: &HashMap<SocketAddr, Ownership>,
     entered: &HashMap<SocketAddr, Ownership>,
@@ -253,11 +261,7 @@ fn enter_disposition(
     addr: SocketAddr,
     ownership: Ownership,
 ) -> EnterDisposition {
-    if latest.get(&addr).is_some_and(|previous| {
-        previous.source_epoch != ownership.source_epoch
-            || (previous.receiver_epoch == ownership.receiver_epoch
-                && previous.lease_epoch > ownership.lease_epoch)
-    }) {
+    if stale_ownership(latest.get(&addr), ownership) {
         return EnterDisposition::RejectStale;
     }
     if entered.get(&addr) == Some(&ownership) {
@@ -380,9 +384,16 @@ impl ListenTask {
                                     ));
                                 }
                             }
-                            ProtoEvent::Leave { ownership }
-                                if entered_connections.get(&addr) == Some(&ownership)
-                                    || pending_enter.as_ref().is_some_and(|pending| pending.addr == addr && pending.ownership == ownership) => {
+                            ProtoEvent::Leave { ownership } => {
+                                if self.emulation_proxy.session_epoch.get() != ownership.receiver_epoch
+                                    || stale_ownership(latest_ownership.get(&addr), ownership) {
+                                    continue;
+                                }
+                                // Leave can overtake Enter. Remember that ended visit
+                                // even if no handoff is currently registered for it.
+                                // A newer visit from the same source also supersedes
+                                // an older visit whose Leave was lost.
+                                latest_ownership.insert(addr, ownership);
                                 self.retire_peer(addr, &mut entered_connections, &mut pending_enter, &mut pending_releases);
                             }
                             ProtoEvent::Input { event, ownership }
@@ -625,6 +636,7 @@ impl EmulationProxy {
             handles: Default::default(),
             next_id: 0,
             next_session_epoch: (rand::random::<u64>() >> 1).max(1),
+            pending_input_releases: Vec::new(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -744,6 +756,7 @@ struct EmulationTask {
     handles: HashMap<EmulationPeer, EmulationHandle>,
     next_id: EmulationHandle,
     next_session_epoch: u64,
+    pending_input_releases: Vec<input_emulation::PendingInputRelease>,
 }
 
 impl EmulationTask {
@@ -792,6 +805,15 @@ impl EmulationTask {
             _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
         };
         let (keyboard_ready, pointer_ready) = backend_readiness(emulation.backend());
+        if let Err(error) = emulation
+            .recover_releases(&self.pending_input_releases)
+            .await
+        {
+            let _ = emulation.terminate().await;
+            self.pending_input_releases = emulation.pending_releases();
+            return Err(error.into());
+        }
+        self.pending_input_releases.clear();
 
         let enabled_epoch = self.next_session_epoch;
         let disabled_epoch = enabled_epoch
@@ -818,9 +840,14 @@ impl EmulationTask {
             .do_emulation_session(&mut emulation, enabled_epoch)
             .await;
         // FIXME replace with async drop when stabilized
-        emulation.terminate().await;
+        let cleanup = emulation.terminate().await;
+        self.pending_input_releases = emulation.pending_releases();
         self.owner.set(None);
         self.handles.clear();
+        if let Err(error) = cleanup {
+            tracing::error!(%error, pending_handles = self.pending_input_releases.len(), "Input release remains unresolved; re-entry stays disabled");
+            return Err(error.into());
+        }
         res
     }
 
@@ -871,8 +898,9 @@ impl EmulationTask {
                         }
                     }
                     ProxyRequest::Remove(peer) => {
-                        if let Some(handle) = self.handles.remove(&peer) {
-                            emulation.destroy(handle).await;
+                        if let Some(&handle) = self.handles.get(&peer) {
+                            emulation.destroy(handle).await?;
+                            self.handles.remove(&peer);
                         }
                     }
                     ProxyRequest::Terminate => break Ok(()),
@@ -1081,7 +1109,22 @@ mod tests {
                     assert!(matches!(receive_event(&conn).await, ProtoEvent::Pong(_) | ProtoEvent::Readiness { .. }));
                 }
 
-                let next_ownership = Ownership { lease_epoch: ownership.lease_epoch + 1, ..ownership };
+                // Reordered Leave before Enter must also leave a tombstone.
+                let cancelled_ownership = Ownership { lease_epoch: ownership.lease_epoch + 1, ..ownership };
+                for event in [
+                    ProtoEvent::Leave { ownership: cancelled_ownership },
+                    ProtoEvent::Enter { position: Position::Left, ownership: cancelled_ownership },
+                    ProtoEvent::Ping,
+                ] {
+                    let (bytes, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) = event.into();
+                    conn.send(&bytes[..len]).await.unwrap();
+                }
+                for _ in 0..2 {
+                    assert!(matches!(receive_event(&conn).await, ProtoEvent::Pong(_) | ProtoEvent::Readiness { .. }));
+                }
+                assert!(futures::FutureExt::now_or_never(emulation.event()).is_none(), "ended visit requested a native handoff");
+
+                let next_ownership = Ownership { lease_epoch: ownership.lease_epoch + 2, ..ownership };
                 let (enter, len): ([u8; lan_mouse_proto::MAX_EVENT_SIZE], usize) =
                     ProtoEvent::Enter { position: Position::Left, ownership: next_ownership }.into();
                 conn.send(&enter[..len]).await.unwrap();

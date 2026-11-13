@@ -1,8 +1,8 @@
 use crate::{
     coordinator::{CoordinatorError, CoordinatorHandle, CoordinatorQueueSnapshot},
     domain::{
-        Host, LeaseIdentity, PeerReadiness, ProtocolPhase, ProtocolState, RequestStatus,
-        SignalObservation, TvMode, WsState,
+        Host, LeaseIdentity, NativeCaptureFence, PeerReadiness, ProtocolPhase, ProtocolState,
+        RequestStatus, SignalObservation, TvMode, WsState,
     },
     observability::{RuntimeMetrics, RuntimeSnapshot},
     protocol::{Event, ProtocolError},
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 use tokio::sync::watch;
 
-const PROTOCOL_VERSION: u16 = 2;
+const PROTOCOL_VERSION: u16 = 3;
 const AUTHORIZATION: &str = "authorization";
 
 #[derive(Clone)]
@@ -72,6 +72,8 @@ pub fn router(
             post(renew_enter),
         )
         .route("/internal/readiness/{host}", post(update_readiness))
+        .route("/internal/capture", get(native_capture_status))
+        .route("/internal/capture/released", post(native_capture_released))
         .route(
             "/internal/manual-recovery/{target}",
             post(arm_manual_recovery),
@@ -98,6 +100,49 @@ async fn authenticate(
 
 async fn health() -> &'static str {
     "ok"
+}
+
+#[derive(Debug, Serialize)]
+struct NativeCaptureStatus {
+    fence: NativeCaptureFence,
+    local: bool,
+}
+
+async fn native_capture_status(State(state): State<Arc<AppState>>) -> Response {
+    let snapshot = state.snapshot_rx.borrow().clone();
+    Json(ApiEnvelope::new(
+        state.coordinator.now_ms(),
+        NativeCaptureStatus {
+            fence: snapshot.native_capture_fence.clone(),
+            local: snapshot.native_capture_local,
+        },
+    ))
+    .into_response()
+}
+
+async fn native_capture_released(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<NativeCaptureFence>, JsonRejection>,
+) -> Response {
+    let fence = match json_body(body) {
+        Ok(fence) => fence,
+        Err(error) => return error.into_response(),
+    };
+    match state
+        .coordinator
+        .apply_safety(Event::NativeCaptureReleased { fence })
+        .await
+    {
+        Ok(snapshot) => Json(ApiEnvelope::new(
+            state.coordinator.now_ms(),
+            NativeCaptureStatus {
+                fence: snapshot.native_capture_fence.clone(),
+                local: snapshot.native_capture_local,
+            },
+        ))
+        .into_response(),
+        Err(error) => coordinator_error(error),
+    }
 }
 
 async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -198,6 +243,8 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             manual_recovery_target: protocol.manual_recovery_target,
             keyboard_owner: protocol.keyboard_owner,
             pointer_owner: protocol.pointer_owner,
+            native_capture_local: protocol.native_capture_local,
+            native_capture_fence: protocol.native_capture_fence.clone(),
             reservation_target: pending_switch,
             grant_epoch: request
                 .and_then(|request| request.grant.as_ref())
@@ -232,6 +279,7 @@ fn in_flight_operation(state: &ProtocolState) -> Option<&'static str> {
         ProtocolPhase::Switching | ProtocolPhase::FallbackCommandPending => Some("set_input"),
         ProtocolPhase::Verifying => Some("verify_target"),
         ProtocolPhase::FallbackVerifying => Some("verify_fallback"),
+        ProtocolPhase::FallbackInputPending => Some("release_native_input"),
         ProtocolPhase::MultiviewChanging => Some("set_multiview"),
         ProtocolPhase::Starting
         | ProtocolPhase::Idle
@@ -738,6 +786,8 @@ struct StatusResponse {
     manual_recovery_target: Option<Host>,
     keyboard_owner: Host,
     pointer_owner: Host,
+    native_capture_local: bool,
+    native_capture_fence: NativeCaptureFence,
     reservation_target: Option<Host>,
     grant_epoch: Option<u64>,
     input_signal: BTreeMap<Host, bool>,
@@ -860,16 +910,29 @@ mod tests {
             })
             .await
             .unwrap();
-        (
-            router(
-                handle.clone(),
-                "test-token".to_string(),
-                500,
-                RuntimeMetrics::default(),
-            ),
-            handle,
-            effects,
-        )
+        let app = router(
+            handle.clone(),
+            "test-token".to_string(),
+            500,
+            RuntimeMetrics::default(),
+        );
+        let fence = handle.snapshot().native_capture_fence.clone();
+        let response = app
+            .clone()
+            .oneshot(
+                authenticated(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/internal/capture/released"),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&fence).unwrap()))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        (app, handle, effects)
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
 use super::{Emulation, EmulationHandle, error::EmulationError};
-use async_trait::async_trait;
 use bitflags::bitflags;
 use core_graphics::base::CGFloat;
 use core_graphics::display::{
@@ -12,17 +11,20 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent,
-    LAN_MOUSE_EVENT_SOURCE_USER_DATA, LAN_MOUSE_POSITION_EVENT_SOURCE_USER_DATA, PointerEvent,
-    scancode,
+    LAN_MOUSE_EVENT_SOURCE_USER_DATA, PointerEvent, scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
 
 use super::error::MacOSEmulationCreationError;
 
@@ -38,9 +40,9 @@ pub(crate) struct MacOSEmulation {
     /// global event source for all events
     event_source: CGEventSource,
     /// task handle for key repeats
-    repeat_task: Option<JoinHandle<()>>,
+    repeat_task: Option<(EmulationHandle, u16, JoinHandle<()>)>,
     /// current state of the mouse buttons (tracked by evdev button code)
-    pressed_buttons: HashSet<u32>,
+    pressed_buttons: HashMap<EmulationHandle, HashSet<u32>>,
     /// button previously pressed (evdev button code)
     previous_button: Option<u32>,
     /// timestamp of previous click (button down)
@@ -49,6 +51,9 @@ pub(crate) struct MacOSEmulation {
     button_click_state: i64,
     /// current modifier state
     modifier_state: Rc<Cell<XMods>>,
+    modifiers_by_handle: HashMap<EmulationHandle, XMods>,
+    error_tx: mpsc::UnboundedSender<EmulationError>,
+    error_rx: mpsc::UnboundedReceiver<EmulationError>,
     /// notify to cancel key repeats
     notify_repeat_task: Arc<Notify>,
     /// Stable vendor:model:serial identity for the shared display.
@@ -116,15 +121,19 @@ impl MacOSEmulation {
 
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
+        let (error_tx, error_rx) = mpsc::unbounded_channel();
         Ok(Self {
             event_source,
-            pressed_buttons: HashSet::new(),
+            pressed_buttons: HashMap::new(),
             previous_button: None,
             previous_button_click: None,
             button_click_state: 0,
             repeat_task: None,
             notify_repeat_task: Arc::new(Notify::new()),
             modifier_state: Rc::new(Cell::new(XMods::empty())),
+            modifiers_by_handle: HashMap::new(),
+            error_tx,
+            error_rx,
             display_selector,
         })
     }
@@ -134,16 +143,24 @@ impl MacOSEmulation {
         Some(event.location())
     }
 
-    async fn spawn_repeat_task(&mut self, key: u16) {
+    async fn spawn_repeat_task(
+        &mut self,
+        handle: EmulationHandle,
+        key: u16,
+    ) -> Result<(), EmulationError> {
         // there can only be one repeating key and it's
         // always the last to be pressed
-        self.cancel_repeat_task().await;
+        self.cancel_repeat_task().await?;
         // initial key event
-        key_event(self.event_source.clone(), key, 1, self.modifier_state.get());
+        key_event(self.event_source.clone(), key, 1, self.modifier_state.get())?;
         // repeat task
         let event_source = self.event_source.clone();
-        let notify = self.notify_repeat_task.clone();
+        // A finished task may leave a cancellation permit behind. Each repeat
+        // owns its notification, so that permit cannot cancel the next key.
+        let notify = Arc::new(Notify::new());
+        self.notify_repeat_task = notify.clone();
         let modifiers = self.modifier_state.clone();
+        let error_tx = self.error_tx.clone();
         let repeat_task = tokio::task::spawn_local(async move {
             let stop = tokio::select! {
                 _ = tokio::time::sleep(DEFAULT_REPEAT_DELAY) => false,
@@ -151,58 +168,67 @@ impl MacOSEmulation {
             };
             if !stop {
                 loop {
-                    key_event(event_source.clone(), key, 1, modifiers.get());
+                    if let Err(error) = key_event(event_source.clone(), key, 1, modifiers.get()) {
+                        let _ = error_tx.send(error);
+                        break;
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(DEFAULT_REPEAT_INTERVAL) => {},
                         _ = notify.notified() => break,
                     }
                 }
             }
-            // Always release the key with the correct CGKeyCode, regardless of
-            // whether the repeat loop ran. This matches @feschber's review
-            // request: "still release the key repeat task but with the correct
-            // code."
-            //
-            // Do NOT call update_modifiers here: `key` is a Mac CGKeyCode but
-            // update_modifiers expects a Linux evdev scancode, and the two
-            // codespaces collide (e.g. Mac LeftShift=56 == Linux KeyLeftAlt=56,
-            // Mac Down=125 == Linux KeyLeftMeta=125), corrupting modifier
-            // state for chords like Shift+Option+X or Cmd+Down. Modifier state
-            // is owned by the main consume() loop, which already calls
-            // update_modifiers with the correct Linux scancode on the real key
-            // release event from the client.
-            key_event(event_source.clone(), key, 0, modifiers.get());
+            // Stopping repetition is separate from releasing a held key.
+            // The normal key-up or cleanup path submits the exact key-up.
         });
-        self.repeat_task = Some(repeat_task);
+        self.repeat_task = Some((handle, key, repeat_task));
+        Ok(())
     }
 
-    async fn cancel_repeat_task(&mut self) {
-        if let Some(task) = self.repeat_task.take() {
+    async fn cancel_repeat_task(&mut self) -> Result<(), EmulationError> {
+        if let Some((_, _, task)) = self.repeat_task.take() {
             // There is exactly one repeat task. `notify_one` stores a permit
             // when key-up wins the race before that task first polls, whereas
             // `notify_waiters` would lose the cancellation and wait forever.
             request_repeat_stop(&self.notify_repeat_task);
-            let _ = task.await;
+            task.await
+                .map_err(|error| io::Error::other(format!("repeat task failed: {error}")))?;
         }
+        Ok(())
     }
 
-    async fn release_session_state(&mut self) {
-        self.cancel_repeat_task().await;
-        self.modifier_state.set(XMods::empty());
-        modifier_event(self.event_source.clone(), XMods::empty());
-        self.pressed_buttons.clear();
-        self.previous_button = None;
-        self.previous_button_click = None;
-        self.button_click_state = 0;
+    fn refresh_modifiers(&self) {
+        self.modifier_state.set(
+            self.modifiers_by_handle
+                .values()
+                .copied()
+                .fold(XMods::empty(), |combined, modifiers| combined | modifiers),
+        );
     }
 }
 
-fn post_event(event: &CGEvent) {
+impl Drop for MacOSEmulation {
+    fn drop(&mut self) {
+        if let Some((_, _, task)) = self.repeat_task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn post_event(event: &CGEvent) -> Result<(), EmulationError> {
+    if !request_input_control_permission() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "macOS input control permission was revoked",
+        )
+        .into());
+    }
     event.set_integer_value_field(
         EventField::EVENT_SOURCE_USER_DATA,
         LAN_MOUSE_EVENT_SOURCE_USER_DATA,
     );
     event.post(CGEventTapLocation::HID);
+    Ok(())
 }
 
 fn scroll_event(source: CGEventSource, units: u32, axis: u8, value: i32) -> Result<CGEvent, ()> {
@@ -214,10 +240,6 @@ fn scroll_event(source: CGEventSource, units: u32, axis: u8, value: i32) -> Resu
         _ => return Err(()),
     };
     CGEvent::new_scroll_event(source, units, count, vertical, horizontal, 0)
-}
-
-fn pointer_delta(from: CGPoint, to: CGPoint) -> (i64, i64) {
-    ((to.x - from.x) as i64, (to.y - from.y) as i64)
 }
 
 fn resolve_display(selector: Option<MacDisplaySelector>) -> Result<CGDirectDisplayID, io::Error> {
@@ -291,14 +313,14 @@ fn is_arrow_key(key: u16) -> bool {
     )
 }
 
-fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods) {
-    let event = match CGEvent::new_keyboard_event(event_source, key, state != 0) {
-        Ok(e) => e,
-        Err(_) => {
-            log::warn!("unable to create key event");
-            return;
-        }
-    };
+fn key_event(
+    event_source: CGEventSource,
+    key: u16,
+    state: u8,
+    modifiers: XMods,
+) -> Result<(), EmulationError> {
+    let event = CGEvent::new_keyboard_event(event_source, key, state != 0)
+        .map_err(|_| io::Error::other("unable to create key event"))?;
     let mut flags = to_cgevent_flags(modifiers);
     // Hardware-generated arrow keys on macOS carry NumericPad + SecondaryFn.
     // CGEventTap-based hotkey matchers (e.g. tiling window managers) check
@@ -308,20 +330,20 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
         flags |= CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn;
     }
     event.set_flags(flags);
-    post_event(&event);
+    post_event(&event)?;
     log::trace!("key event: {key} {state}");
+    Ok(())
 }
 
-fn modifier_event(event_source: CGEventSource, depressed: XMods) {
-    let Ok(event) = CGEvent::new(event_source) else {
-        log::warn!("could not create CGEvent");
-        return;
-    };
+fn modifier_event(event_source: CGEventSource, depressed: XMods) -> Result<(), EmulationError> {
+    let event = CGEvent::new(event_source)
+        .map_err(|_| io::Error::other("could not create modifier event"))?;
     let flags = to_cgevent_flags(depressed);
     event.set_type(CGEventType::FlagsChanged);
     event.set_flags(flags);
-    post_event(&event);
+    post_event(&event)?;
     log::trace!("modifiers updated: {depressed:?}");
+    Ok(())
 }
 
 fn get_display_at_point(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
@@ -400,12 +422,11 @@ fn clamp_to_screen_space(
     )
 }
 
-#[async_trait]
 impl Emulation for MacOSEmulation {
     async fn consume(
         &mut self,
         event: Event,
-        _handle: EmulationHandle,
+        handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
         log::trace!("{event:?}");
         match event {
@@ -415,8 +436,7 @@ impl Emulation for MacOSEmulation {
                         let mut mouse_location = match self.get_mouse_location() {
                             Some(l) => l,
                             None => {
-                                log::warn!("could not get mouse location!");
-                                return Ok(());
+                                return Err(io::Error::other("could not get mouse location").into());
                             }
                         };
 
@@ -430,7 +450,8 @@ impl Emulation for MacOSEmulation {
                         // otherwise emit a normal mouse-moved event.
                         let event_type = self
                             .pressed_buttons
-                            .iter()
+                            .values()
+                            .flatten()
                             .next()
                             .map(|&btn| drag_event_type(btn))
                             .unwrap_or(CGEventType::MouseMoved);
@@ -442,13 +463,12 @@ impl Emulation for MacOSEmulation {
                         ) {
                             Ok(e) => e,
                             Err(_) => {
-                                log::warn!("mouse event creation failed!");
-                                return Ok(());
+                                return Err(io::Error::other("mouse event creation failed").into());
                             }
                         };
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
-                        post_event(&event);
+                        post_event(&event)?;
                     }
                     PointerEvent::Button {
                         time: _,
@@ -475,18 +495,15 @@ impl Emulation for MacOSEmulation {
                                 (CGEventType::OtherMouseUp, CGMouseButton::Center)
                             }
                             _ => {
-                                log::warn!("invalid button event: {button},{state}");
-                                return Ok(());
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!("invalid button event: {button},{state}"),
+                                )
+                                .into());
                             }
                         };
                         // store button state using the evdev button code so
                         // back, forward, and middle are tracked independently
-                        if state == 1 {
-                            self.pressed_buttons.insert(button);
-                        } else {
-                            self.pressed_buttons.remove(&button);
-                        }
-
                         // update double-click tracking using the evdev button
                         // code so that back/forward don't alias with middle
                         if state == 1 {
@@ -504,7 +521,9 @@ impl Emulation for MacOSEmulation {
                         }
 
                         log::debug!("click_state: {}", self.button_click_state);
-                        let location = self.get_mouse_location().unwrap();
+                        let location = self.get_mouse_location().ok_or_else(|| {
+                            io::Error::other("could not get mouse location for button event")
+                        })?;
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
@@ -513,8 +532,7 @@ impl Emulation for MacOSEmulation {
                         ) {
                             Ok(e) => e,
                             Err(()) => {
-                                log::warn!("mouse event creation failed!");
-                                return Ok(());
+                                return Err(io::Error::other("mouse event creation failed").into());
                             }
                         };
                         event.set_integer_value_field(
@@ -528,7 +546,13 @@ impl Emulation for MacOSEmulation {
                                 btn_num,
                             );
                         }
-                        post_event(&event);
+                        post_event(&event)?;
+                        let buttons = self.pressed_buttons.entry(handle).or_default();
+                        if state == 1 {
+                            buttons.insert(button);
+                        } else {
+                            buttons.remove(&button);
+                        }
                     }
                     PointerEvent::Axis {
                         time: _,
@@ -544,11 +568,10 @@ impl Emulation for MacOSEmulation {
                         ) {
                             Ok(e) => e,
                             Err(()) => {
-                                log::warn!("scroll event creation failed!");
-                                return Ok(());
+                                return Err(io::Error::other("scroll event creation failed").into());
                             }
                         };
-                        post_event(&event);
+                        post_event(&event)?;
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         const LINES_PER_STEP: i32 = 3;
@@ -560,11 +583,10 @@ impl Emulation for MacOSEmulation {
                         ) {
                             Ok(e) => e,
                             Err(()) => {
-                                log::warn!("scroll event creation failed!");
-                                return Ok(());
+                                return Err(io::Error::other("scroll event creation failed").into());
                             }
                         };
-                        post_event(&event);
+                        post_event(&event)?;
                     }
                 }
 
@@ -582,18 +604,38 @@ impl Emulation for MacOSEmulation {
                     let code = match KeyMap::from_key_mapping(KeyMapping::Evdev(key as u16)) {
                         Ok(k) => k.mac as CGKeyCode,
                         Err(_) => {
-                            log::warn!("unable to map key event");
-                            return Ok(());
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("unable to map key event: {key}"),
+                            )
+                            .into());
                         }
                     };
-                    let is_modifier = update_modifiers(&self.modifier_state, key, state);
+                    let modifiers = Cell::new(*self.modifiers_by_handle.entry(handle).or_default());
+                    let is_modifier = update_modifiers(&modifiers, key, state);
+                    self.modifiers_by_handle.insert(handle, modifiers.get());
+                    self.refresh_modifiers();
                     if is_modifier {
-                        modifier_event(self.event_source.clone(), self.modifier_state.get());
+                        modifier_event(self.event_source.clone(), self.modifier_state.get())?;
                     }
                     match state {
                         // pressed
-                        1 => self.spawn_repeat_task(code).await,
-                        _ => self.cancel_repeat_task().await,
+                        1 => self.spawn_repeat_task(handle, code).await?,
+                        _ => {
+                            if self
+                                .repeat_task
+                                .as_ref()
+                                .is_some_and(|(owner, key, _)| *owner == handle && *key == code)
+                            {
+                                self.cancel_repeat_task().await?;
+                            }
+                            key_event(
+                                self.event_source.clone(),
+                                code,
+                                0,
+                                self.modifier_state.get(),
+                            )?;
+                        }
                     }
                 }
                 KeyboardEvent::Modifiers {
@@ -602,8 +644,11 @@ impl Emulation for MacOSEmulation {
                     locked,
                     group,
                 } => {
-                    set_modifiers(&self.modifier_state, depressed, latched, locked, group);
-                    modifier_event(self.event_source.clone(), self.modifier_state.get());
+                    let modifiers = Cell::new(XMods::empty());
+                    set_modifiers(&modifiers, depressed, latched, locked, group);
+                    self.modifiers_by_handle.insert(handle, modifiers.get());
+                    self.refresh_modifiers();
+                    modifier_event(self.event_source.clone(), self.modifier_state.get())?;
                 }
             },
         }
@@ -614,35 +659,51 @@ impl Emulation for MacOSEmulation {
     fn center_pointer(&mut self, _handle: EmulationHandle) -> Result<(), EmulationError> {
         let display = resolve_display(self.display_selector)?;
         let center = display_center(get_display_bounds(display));
-        let current = self
+        let center = CGPoint::new(center.x.floor(), center.y.floor());
+        if !center.x.is_finite() || !center.y.is_finite() {
+            return Err(io::Error::other("invalid display geometry for pointer centering").into());
+        }
+        // Quartz moves the cursor synchronously without posting a motion event.
+        // There is no queued centering effect left behind when Enter is cancelled.
+        CGDisplay::warp_mouse_cursor_position(center)
+            .map_err(|error| io::Error::other(format!("could not center pointer: {error}")))?;
+        let observed = self
             .get_mouse_location()
-            .ok_or_else(|| io::Error::other("could not read mouse location"))?;
-        let event = CGEvent::new_mouse_event(
-            self.event_source.clone(),
-            CGEventType::MouseMoved,
-            center,
-            CGMouseButton::Left,
-        )
-        .map_err(|_| io::Error::other("could not create pointer-centering event"))?;
-        let (delta_x, delta_y) = pointer_delta(current, center);
-        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, delta_x);
-        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, delta_y);
-        event.set_integer_value_field(
-            EventField::EVENT_SOURCE_USER_DATA,
-            LAN_MOUSE_POSITION_EVENT_SOURCE_USER_DATA,
-        );
-        event.post(CGEventTapLocation::HID);
+            .ok_or_else(|| io::Error::other("could not verify pointer centering"))?;
+        if observed != center || resolve_display(self.display_selector)? != display {
+            return Err(io::Error::other("pointer or display changed while centering").into());
+        }
         Ok(())
     }
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {
-        self.release_session_state().await;
+    async fn destroy(&mut self, handle: EmulationHandle) {
+        if self
+            .repeat_task
+            .as_ref()
+            .is_some_and(|(owner, _, _)| *owner == handle)
+        {
+            if let Err(error) = self.cancel_repeat_task().await {
+                tracing::warn!(%error, "Could not join key repeat task");
+            }
+        }
+        self.modifiers_by_handle.remove(&handle);
+        self.pressed_buttons.remove(&handle);
+        self.refresh_modifiers();
     }
 
     async fn terminate(&mut self) {
-        self.release_session_state().await;
+        if let Err(error) = self.cancel_repeat_task().await {
+            tracing::warn!(%error, "Could not join key repeat task");
+        }
+    }
+
+    fn poll_error(&mut self, cx: &mut Context<'_>) -> Poll<EmulationError> {
+        match self.error_rx.poll_recv(cx) {
+            Poll::Ready(Some(error)) => Poll::Ready(error),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -790,17 +851,9 @@ mod tests {
     }
 
     #[test]
-    fn pointer_centering_preserves_inward_motion_delta() {
-        let center = CGPoint::new(-289.0, -1080.0);
-
-        assert_eq!(
-            pointer_delta(CGPoint::new(-2208.0, -1080.0), center),
-            (1919, 0)
-        );
-        assert_eq!(
-            pointer_delta(CGPoint::new(1630.0, -1080.0), center),
-            (-1919, 0)
-        );
+    fn display_center_preserves_the_shifted_shared_display() {
+        let center = display_center((-2208.0, -2160.0, 1630.0, 0.0));
+        assert_eq!(center, CGPoint::new(-289.0, -1080.0));
     }
 
     #[tokio::test(flavor = "current_thread")]

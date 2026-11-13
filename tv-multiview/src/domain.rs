@@ -80,6 +80,7 @@ pub enum ProtocolPhase {
     FallbackCommandPending,
     FallbackVerifying,
     FallbackDeferred,
+    FallbackInputPending,
     MultiviewChanging,
 }
 
@@ -153,6 +154,12 @@ pub struct ActiveSession {
     pub renewed_until_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeCaptureFence {
+    pub session_id: String,
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalObservation {
     pub present: bool,
@@ -179,6 +186,8 @@ pub struct ProtocolState {
     pub grant_epoch: u64,
     pub keyboard_owner: Host,
     pub pointer_owner: Host,
+    pub native_capture_fence: NativeCaptureFence,
+    pub native_capture_local: bool,
     pub active_request: Option<EnterRequest>,
     pub request_history: VecDeque<EnterRequest>,
     pub retained_request_limit: usize,
@@ -243,6 +252,11 @@ impl ProtocolState {
             grant_epoch: 0,
             keyboard_owner: server_host,
             pointer_owner: server_host,
+            native_capture_fence: NativeCaptureFence {
+                session_id: format!("{:032x}", rand::random::<u128>()),
+                generation: 0,
+            },
+            native_capture_local: false,
             active_request: None,
             request_history: VecDeque::with_capacity(retained_request_limit),
             retained_request_limit,
@@ -273,6 +287,7 @@ impl ProtocolState {
         self.daemon_healthy()
             && !self.fallback_required
             && self.phase != ProtocolPhase::FallbackDeferred
+            && self.phase != ProtocolPhase::FallbackInputPending
     }
 
     pub fn request(&self, request_id: &str) -> Option<&EnterRequest> {
@@ -325,6 +340,9 @@ impl ProtocolState {
     }
 
     pub fn validate(&self, now_ms: u64) -> Result<(), InvariantViolation> {
+        if self.phase == ProtocolPhase::Idle && !self.native_capture_local {
+            return Err(InvariantViolation::IdleWithoutNativeCaptureRelease);
+        }
         if self.keyboard_owner != self.pointer_owner {
             return Err(InvariantViolation::SplitInputOwnership);
         }
@@ -392,6 +410,8 @@ impl ProtocolState {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum InvariantViolation {
+    #[error("controller idle without a completed native capture release")]
+    IdleWithoutNativeCaptureRelease,
     #[error("keyboard and pointer ownership split")]
     SplitInputOwnership,
     #[error("fallback required while remote input remains owned")]

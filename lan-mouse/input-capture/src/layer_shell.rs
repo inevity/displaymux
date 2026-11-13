@@ -1,7 +1,6 @@
-use async_trait::async_trait;
 use futures_core::Stream;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     env,
     fmt::{self, Display},
     io::{self, ErrorKind},
@@ -15,7 +14,10 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     os::unix::prelude::AsRawFd,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use wayland_protocols::{
@@ -50,7 +52,10 @@ use wayland_client::{
     delegate_noop,
     globals::{Global, GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
-        wl_buffer, wl_compositor,
+        wl_buffer,
+        wl_callback::{self, WlCallback},
+        wl_compositor,
+        wl_display::WlDisplay,
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
         wl_pointer::{self, WlPointer},
@@ -63,7 +68,7 @@ use wayland_client::{
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
-use crate::{CaptureError, CaptureEvent};
+use crate::{CaptureContext, CaptureError, CaptureEvent, CaptureSource};
 
 use super::{
     Capture, Position,
@@ -71,6 +76,7 @@ use super::{
 };
 
 struct Globals {
+    display: WlDisplay,
     compositor: wl_compositor::WlCompositor,
     pointer_constraints: ZwpPointerConstraintsV1,
     relative_pointer_manager: ZwpRelativePointerManagerV1,
@@ -113,14 +119,16 @@ struct OutputInfo {
 }
 
 struct State {
-    active_positions: HashSet<Position>,
+    active_positions: HashMap<Position, u64>,
+    context: CaptureContext,
+    focused_source: Option<CaptureSource>,
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
     pointer_lock: Option<ZwpLockedPointerV1>,
     pointer_lock_state: PointerLockState,
     // Diagnostic identity only; never used to authorize or release capture.
     pointer_lock_generation: u64,
-    pending_begin: Option<Position>,
+    pending_begin: Option<CaptureSource>,
     rel_pointer: Option<ZwpRelativePointerV1>,
     shortcut_inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
     active_windows: Vec<Arc<Window>>,
@@ -131,7 +139,7 @@ struct State {
     wayland_fd: RawFd,
     read_guard: Option<ReadEventsGuard>,
     qh: QueueHandle<Self>,
-    pending_events: VecDeque<(Position, CaptureEvent)>,
+    pending_events: VecDeque<(CaptureSource, CaptureEvent)>,
     outputs: Vec<Output>,
     scroll_discrete_pending: bool,
 }
@@ -146,23 +154,23 @@ enum PointerLockState {
 
 fn confirm_pointer_lock(
     state: &mut PointerLockState,
-    pending_begin: &mut Option<Position>,
-) -> Option<Position> {
+    pending_begin: &mut Option<CaptureSource>,
+) -> Option<CaptureSource> {
     *state = PointerLockState::Locked;
     pending_begin.take()
 }
 
 fn queue_confirmed_begin(
-    pending_events: &mut VecDeque<(Position, CaptureEvent)>,
-    pos: Position,
+    pending_events: &mut VecDeque<(CaptureSource, CaptureEvent)>,
+    source: CaptureSource,
 ) {
     let insert_at = pending_events
         .iter()
-        .position(|(queued_pos, event)| {
-            *queued_pos == pos && matches!(event, CaptureEvent::Input(_))
+        .position(|(queued_source, event)| {
+            *queued_source == source && matches!(event, CaptureEvent::Input(_))
         })
         .unwrap_or(pending_events.len());
-    pending_events.insert(insert_at, (pos, CaptureEvent::Begin));
+    pending_events.insert(insert_at, (source, CaptureEvent::Begin));
 }
 
 struct Inner {
@@ -183,6 +191,7 @@ struct Window {
     surface: WlSurface,
     layer_surface: ZwlrLayerSurfaceV1,
     pos: Position,
+    registration: u64,
 }
 
 impl Window {
@@ -191,6 +200,7 @@ impl Window {
         qh: &QueueHandle<State>,
         output: &WlOutput,
         pos: Position,
+        registration: u64,
         size: (i32, i32),
     ) -> Window {
         log::debug!("creating window output: {output:?}, size: {size:?}");
@@ -239,6 +249,7 @@ impl Window {
         surface.commit();
         Window {
             pos,
+            registration,
             buffer,
             surface,
             layer_surface,
@@ -304,7 +315,9 @@ fn draw(f: &mut File, (width, height): (u32, u32)) {
 }
 
 impl LayerShellInputCapture {
-    pub fn new() -> std::result::Result<Self, LayerShellCaptureCreationError> {
+    pub fn new(
+        context: CaptureContext,
+    ) -> std::result::Result<Self, LayerShellCaptureCreationError> {
         let conn = Connection::connect_to_env()?;
         let (global_list, mut queue) = registry_queue_init::<State>(&conn)?;
 
@@ -347,10 +360,13 @@ impl LayerShellInputCapture {
 
         let mut state = State {
             active_positions: Default::default(),
+            context,
+            focused_source: None,
             pointer: None,
             keyboard: None,
             global_list,
             globals: Globals {
+                display: conn.display(),
                 compositor,
                 shm,
                 layer_shell,
@@ -400,18 +416,44 @@ impl LayerShellInputCapture {
         Ok(LayerShellInputCapture(inner))
     }
 
-    fn add_client(&mut self, pos: Position) {
-        self.0.get_mut().state.add_client(pos);
+    fn add_client(&mut self, pos: Position, registration: u64) {
+        self.0.get_mut().state.add_client(pos, registration);
     }
 
     fn delete_client(&mut self, pos: Position) {
+        self.0.get_mut().state.delete_client(pos);
+    }
+
+    async fn roundtrip(&mut self) -> Result<(), CaptureError> {
+        let done = Arc::new(AtomicBool::new(false));
         let inner = self.0.get_mut();
-        inner.state.active_positions.remove(&pos);
-        // remove all windows corresponding to this client
-        while let Some(i) = inner.state.active_windows.iter().position(|w| w.pos == pos) {
-            inner.state.active_windows.remove(i);
-            inner.state.focused = None;
+        inner
+            .state
+            .globals
+            .display
+            .sync(&inner.state.qh, done.clone());
+        inner.flush_events()?;
+        while !done.load(Ordering::Acquire) {
+            futures::future::poll_fn(|cx| self.poll_dispatch(cx)).await?;
         }
+        Ok(())
+    }
+
+    fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), CaptureError>> {
+        let mut guard = ready!(self.0.poll_read_ready_mut(cx))?;
+        let inner = guard.get_inner_mut();
+        while inner.read()? {
+            inner.prepare_read()?;
+        }
+        inner.dispatch_events()?;
+        if let Err(error) = inner.flush_events() {
+            if error.kind() != ErrorKind::WouldBlock {
+                return Poll::Ready(Err(error.into()));
+            }
+        }
+        inner.prepare_read()?;
+        guard.clear_ready();
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -469,6 +511,7 @@ impl State {
     }
 
     fn deregister_global(&mut self, name: u32) {
+        let before = self.outputs.len();
         self.outputs.retain(|o| {
             if o.global.name == name {
                 log::debug!("{o} (global {:?}) removed", o.global);
@@ -478,6 +521,9 @@ impl State {
                 true
             }
         });
+        if self.outputs.len() != before {
+            self.update_windows();
+        }
     }
 
     fn grab(
@@ -536,19 +582,23 @@ impl State {
     }
 
     fn begin_when_pointer_locked(&mut self, pos: Position) {
+        let Some(window) = self.focused.as_ref().filter(|window| window.pos == pos) else {
+            return;
+        };
+        let source = self.context.source(pos, window.registration);
+        self.focused_source = Some(source);
         if self.pointer_lock_state == PointerLockState::Locked {
-            queue_confirmed_begin(&mut self.pending_events, pos);
+            queue_confirmed_begin(&mut self.pending_events, source);
         } else {
-            self.pending_begin = Some(pos);
+            self.pending_begin = Some(source);
         }
     }
 
     fn pointer_locked(&mut self) {
-        if let Some(pos) = confirm_pointer_lock(
-            &mut self.pointer_lock_state,
-            &mut self.pending_begin,
-        ) {
-            queue_confirmed_begin(&mut self.pending_events, pos);
+        if let Some(source) =
+            confirm_pointer_lock(&mut self.pointer_lock_state, &mut self.pending_begin)
+        {
+            queue_confirmed_begin(&mut self.pending_events, source);
         }
     }
 
@@ -560,6 +610,10 @@ impl State {
 
     fn ungrab(&mut self) {
         self.trace_capture_state("ungrab_requested");
+        self.context.release_delivery();
+        if let Some(source) = self.focused_source.as_mut() {
+            source.delivery_epoch = self.context.delivery_epoch();
+        }
         // get focused client
         let window = match self.focused.as_ref() {
             Some(focused) => focused,
@@ -613,8 +667,12 @@ impl State {
         true
     }
 
-    fn add_client(&mut self, pos: Position) {
-        self.active_positions.insert(pos);
+    fn add_client(&mut self, pos: Position, registration: u64) {
+        if self.active_positions.get(&pos) == Some(&registration) {
+            return;
+        }
+        self.delete_client(pos);
+        self.active_positions.insert(pos, registration);
         let outputs = get_output_configuration(self, pos);
 
         log::info!(
@@ -630,14 +688,35 @@ impl State {
         );
         outputs.iter().for_each(|o| {
             if let Some(info) = o.info.as_ref() {
-                let window = Window::new(self, &self.qh, &o.wl_output, pos, info.size);
+                let window =
+                    Window::new(self, &self.qh, &o.wl_output, pos, registration, info.size);
                 let window = Arc::new(window);
                 self.active_windows.push(window);
             }
         });
     }
 
+    fn delete_client(&mut self, pos: Position) {
+        if self
+            .focused
+            .as_ref()
+            .is_some_and(|window| window.pos == pos)
+        {
+            self.ungrab();
+            self.focused = None;
+            self.focused_serial = None;
+            self.focused_source = None;
+        }
+        self.active_positions.remove(&pos);
+        self.active_windows.retain(|window| window.pos != pos);
+    }
+
     fn update_windows(&mut self) {
+        self.context.invalidate();
+        self.ungrab();
+        self.focused = None;
+        self.focused_serial = None;
+        self.focused_source = None;
         log::info!("active outputs: ");
         for output in self.outputs.iter().filter(|o| o.info.is_some()) {
             log::info!(" * {output}");
@@ -645,9 +724,9 @@ impl State {
 
         self.active_windows.clear();
 
-        let active_positions = self.active_positions.iter().cloned().collect::<Vec<_>>();
-        for pos in active_positions {
-            self.add_client(pos);
+        let active_positions = std::mem::take(&mut self.active_positions);
+        for (pos, registration) in active_positions {
+            self.add_client(pos, registration);
         }
     }
 }
@@ -657,14 +736,11 @@ fn same_focused_edge(focused: Option<Position>, requested: Position) -> bool {
 }
 
 impl Inner {
-    fn read(&mut self) -> bool {
+    fn read(&mut self) -> io::Result<bool> {
         match self.state.read_guard.take().unwrap().read() {
-            Ok(_) => true,
-            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => false,
-            Err(WaylandError::Io(e)) => {
-                log::error!("error reading from wayland socket: {e}");
-                false
-            }
+            Ok(_) => Ok(true),
+            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(WaylandError::Io(e)) => Err(e),
             Err(WaylandError::Protocol(e)) => {
                 panic!("wayland protocol violation: {e}")
             }
@@ -687,12 +763,10 @@ impl Inner {
         }
     }
 
-    fn dispatch_events(&mut self) {
+    fn dispatch_events(&mut self) -> io::Result<()> {
         match self.queue.dispatch_pending(&mut self.state) {
-            Ok(_) => {}
-            Err(DispatchError::Backend(WaylandError::Io(e))) => {
-                log::error!("Wayland Error: {e}");
-            }
+            Ok(_) => Ok(()),
+            Err(DispatchError::Backend(WaylandError::Io(e))) => Err(e),
             Err(DispatchError::Backend(e)) => {
                 panic!("backend error: {e}");
             }
@@ -721,61 +795,64 @@ impl Inner {
         }
         Ok(())
     }
-
-    fn roundtrip(&mut self) -> io::Result<()> {
-        self.state.read_guard.take();
-        self.queue
-            .roundtrip(&mut self.state)
-            .map_err(|error| io::Error::other(format!("Wayland roundtrip failed: {error}")))?;
-        self.prepare_read()
-    }
 }
 
-#[async_trait]
 impl Capture for LayerShellInputCapture {
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        self.add_client(pos);
+    async fn create(&mut self, pos: Position, registration: u64) -> Result<(), CaptureError> {
+        self.add_client(pos, registration);
         let inner = self.0.get_mut();
-        Ok(inner.flush_events()?)
+        inner.flush_events()?;
+        self.roundtrip().await
     }
 
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
         self.delete_client(pos);
         let inner = self.0.get_mut();
-        Ok(inner.flush_events()?)
+        inner.flush_events()?;
+        self.roundtrip().await
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
         log::debug!("releasing pointer");
         let inner = self.0.get_mut();
         inner.state.ungrab();
-        Ok(inner.flush_events()?)
+        inner.flush_events()?;
+        self.roundtrip().await
     }
 
-    async fn resume_if_focused(&mut self, pos: Position) -> Result<bool, CaptureError> {
+    async fn resume_if_focused(
+        &mut self,
+        pos: Position,
+        context_epoch: u64,
+    ) -> Result<bool, CaptureError> {
         let inner = self.0.get_mut();
-        if !inner.state.resume_if_focused(pos) {
+        if !inner.state.context.is_current(context_epoch) || !inner.state.resume_if_focused(pos) {
             return Ok(false);
         }
         inner.flush_events()?;
-        inner.roundtrip()?;
-        let resumed = inner.state.pointer_lock_state == PointerLockState::Locked;
-        inner.state.trace_capture_state("resume_roundtrip_completed");
+        self.roundtrip().await?;
+        let inner = self.0.get_mut();
+        let resumed = inner.state.pointer_lock_state == PointerLockState::Locked
+            && inner.state.context.is_current(context_epoch);
+        inner
+            .state
+            .trace_capture_state("resume_roundtrip_completed");
         if !resumed {
             log::warn!("Wayland pointer lock was not confirmed while resuming {pos} capture");
             inner.state.ungrab();
             inner.flush_events()?;
+            self.roundtrip().await?;
         }
         Ok(resumed)
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {
-        Ok(())
+        self.release().await
     }
 }
 
 impl Stream for LayerShellInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(CaptureSource, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(event) = self.0.get_mut().state.pending_events.pop_front() {
@@ -783,46 +860,26 @@ impl Stream for LayerShellInputCapture {
         }
 
         loop {
-            let mut guard = ready!(self.0.poll_read_ready_mut(cx))?;
-
-            {
-                let inner = guard.get_inner_mut();
-
-                // read events
-                while inner.read() {
-                    // prepare next read
-                    match inner.prepare_read() {
-                        Ok(_) => {}
-                        Err(e) => return Poll::Ready(Some(Err(e.into()))),
-                    }
-                }
-
-                // dispatch the events
-                inner.dispatch_events();
-
-                // flush outgoing events
-                if let Err(e) = inner.flush_events() {
-                    if e.kind() != ErrorKind::WouldBlock {
-                        return Poll::Ready(Some(Err(e.into())));
-                    }
-                }
-
-                // prepare for the next read
-                match inner.prepare_read() {
-                    Ok(_) => {}
-                    Err(e) => return Poll::Ready(Some(Err(e.into()))),
-                }
-            }
-
-            // clear read readiness for tokio read guard
-            // guard.clear_ready_matching(Ready::READABLE);
-            guard.clear_ready();
-
-            // if an event has been queued during dispatch_events() we return it
-            match guard.get_inner_mut().state.pending_events.pop_front() {
+            ready!(self.poll_dispatch(cx))?;
+            match self.0.get_mut().state.pending_events.pop_front() {
                 Some(event) => return Poll::Ready(Some(Ok(event))),
                 None => continue,
             }
+        }
+    }
+}
+
+impl Dispatch<WlCallback, Arc<AtomicBool>> for State {
+    fn event(
+        _state: &mut Self,
+        _callback: &WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _connection: &Connection,
+        _queue: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            done.store(true, Ordering::Release);
         }
     }
 }
@@ -847,17 +904,22 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 "Wayland seat capabilities received"
             );
             state.trace_capture_state("before_seat_capabilities");
+            state.context.invalidate();
+            state.ungrab();
+            state.focused = None;
+            state.focused_source = None;
+            state.focused_serial = None;
+            if let Some(pointer) = state.pointer.take() {
+                pointer.release();
+            }
+            if let Some(keyboard) = state.keyboard.take() {
+                keyboard.release();
+            }
             if capabilities.contains(wl_seat::Capability::Pointer) {
-                if let Some(p) = state.pointer.take() {
-                    p.release();
-                }
                 state.pointer.replace(seat.get_pointer(qh, ()));
             }
             if capabilities.contains(wl_seat::Capability::Keyboard) {
-                if let Some(k) = state.keyboard.take() {
-                    k.release();
-                }
-                seat.get_keyboard(qh, ());
+                state.keyboard.replace(seat.get_keyboard(qh, ()));
             }
             state.trace_capture_state("after_seat_capabilities");
         }
@@ -873,6 +935,13 @@ impl Dispatch<WlPointer, ()> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if !app
+            .pointer
+            .as_ref()
+            .is_some_and(|current| current == pointer)
+        {
+            return;
+        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -911,6 +980,13 @@ impl Dispatch<WlPointer, ()> for State {
                 app.trace_capture_state("after_pointer_enter");
             }
             wl_pointer::Event::Leave { serial, surface } => {
+                if !app
+                    .focused
+                    .as_ref()
+                    .is_some_and(|window| window.surface == surface)
+                {
+                    return;
+                }
                 tracing::info!(
                     target: "lan_mouse::capture_diagnostics",
                     event = "wayland_pointer_leave",
@@ -922,7 +998,7 @@ impl Dispatch<WlPointer, ()> for State {
                     "Wayland pointer leave received"
                 );
                 app.trace_capture_state("before_pointer_leave");
-                let retreated_pos = app.focused.as_ref().map(|window| window.pos);
+                let retreated_source = app.focused_source.take();
                 /* There are rare cases, where when a window is opened in
                  * just the wrong moment, the pointer is released, while
                  * still grabbed.
@@ -936,9 +1012,9 @@ impl Dispatch<WlPointer, ()> for State {
                 app.ungrab();
                 app.focused = None;
                 app.focused_serial = None;
-                if let Some(pos) = retreated_pos {
+                if let Some(source) = retreated_source {
                     app.pending_events
-                        .push_back((pos, CaptureEvent::EdgeRetreated));
+                        .push_back((source, CaptureEvent::EdgeRetreated));
                 }
                 app.trace_capture_state("after_pointer_leave");
             }
@@ -948,9 +1024,11 @@ impl Dispatch<WlPointer, ()> for State {
                 button,
                 state,
             } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(source) = app.focused_source else {
+                    return;
+                };
                 app.pending_events.push_back((
-                    window.pos,
+                    source,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
                         time,
                         button,
@@ -959,7 +1037,9 @@ impl Dispatch<WlPointer, ()> for State {
                 ));
             }
             wl_pointer::Event::Axis { time, axis, value } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(source) = app.focused_source else {
+                    return;
+                };
                 if app.scroll_discrete_pending {
                     // each axisvalue120 event is coupled with
                     // a corresponding axis event, which needs to
@@ -967,7 +1047,7 @@ impl Dispatch<WlPointer, ()> for State {
                     app.scroll_discrete_pending = false;
                 } else {
                     app.pending_events.push_back((
-                        window.pos,
+                        source,
                         CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                             time,
                             axis: u32::from(axis) as u8,
@@ -977,10 +1057,12 @@ impl Dispatch<WlPointer, ()> for State {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(source) = app.focused_source else {
+                    return;
+                };
                 app.scroll_discrete_pending = true;
                 app.pending_events.push_back((
-                    window.pos,
+                    source,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::AxisDiscrete120 {
                         axis: u32::from(axis) as u8,
                         value: value120,
@@ -1000,13 +1082,19 @@ impl Dispatch<WlPointer, ()> for State {
 impl Dispatch<WlKeyboard, ()> for State {
     fn event(
         app: &mut Self,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let window = &app.focused;
+        if !app
+            .keyboard
+            .as_ref()
+            .is_some_and(|current| current == keyboard)
+        {
+            return;
+        }
         match event {
             wl_keyboard::Event::Key {
                 serial: _,
@@ -1014,9 +1102,9 @@ impl Dispatch<WlKeyboard, ()> for State {
                 key,
                 state,
             } => {
-                if let Some(window) = window {
+                if let Some(source) = app.focused_source {
                     app.pending_events.push_back((
-                        window.pos,
+                        source,
                         CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                             time,
                             key,
@@ -1032,9 +1120,9 @@ impl Dispatch<WlKeyboard, ()> for State {
                 mods_locked,
                 group,
             } => {
-                if let Some(window) = window {
+                if let Some(source) = app.focused_source {
                     app.pending_events.push_back((
-                        window.pos,
+                        source,
                         CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
                             depressed: mods_depressed,
                             latched: mods_latched,
@@ -1052,12 +1140,19 @@ impl Dispatch<WlKeyboard, ()> for State {
 impl Dispatch<ZwpRelativePointerV1, ()> for State {
     fn event(
         app: &mut Self,
-        _: &ZwpRelativePointerV1,
+        pointer: &ZwpRelativePointerV1,
         event: <ZwpRelativePointerV1 as wayland_client::Proxy>::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !app
+            .rel_pointer
+            .as_ref()
+            .is_some_and(|current| current == pointer)
+        {
+            return;
+        }
         if let zwp_relative_pointer_v1::Event::RelativeMotion {
             utime_hi,
             utime_lo,
@@ -1066,10 +1161,10 @@ impl Dispatch<ZwpRelativePointerV1, ()> for State {
             ..
         } = event
         {
-            if let Some(window) = &app.focused {
+            if let Some(source) = app.focused_source {
                 let time = ((((utime_hi as u64) << 32) | utime_lo as u64) / 1000) as u32;
                 app.pending_events.push_back((
-                    window.pos,
+                    source,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })),
                 ));
             }
@@ -1102,15 +1197,15 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
         match event {
             zwp_locked_pointer_v1::Event::Locked => app.pointer_locked(),
             zwp_locked_pointer_v1::Event::Unlocked => {
-                let lost_pos = app.focused.as_ref().map(|window| window.pos);
+                let lost_source = app.focused_source;
                 log::warn!("Wayland pointer lock was lost");
                 app.ungrab();
-                if let Some(pos) = lost_pos {
-                    app.pending_events.retain(|(queued_pos, event)| {
-                        *queued_pos != pos || *event != CaptureEvent::Begin
+                if let Some(source) = lost_source {
+                    app.pending_events.retain(|(queued_source, event)| {
+                        *queued_source != source || *event != CaptureEvent::Begin
                     });
                     app.pending_events
-                        .push_back((pos, CaptureEvent::EdgeRetreated));
+                        .push_back((source, CaptureEvent::EdgeRetreated));
                 }
             }
             _ => {}
@@ -1263,12 +1358,13 @@ mod tests {
     #[test]
     fn capture_begin_waits_for_pointer_lock_confirmation() {
         let mut state = PointerLockState::Pending;
-        let mut pending_begin = Some(Position::Right);
+        let source = CaptureContext::default().source(Position::Right, 1);
+        let mut pending_begin = Some(source);
 
         let confirmed = confirm_pointer_lock(&mut state, &mut pending_begin);
 
         assert_eq!(state, PointerLockState::Locked);
-        assert_eq!(confirmed, Some(Position::Right));
+        assert_eq!(confirmed, Some(source));
         assert_eq!(pending_begin, None);
     }
 
@@ -1280,14 +1376,15 @@ mod tests {
             locked: 16,
             group: 0,
         }));
-        let mut pending_events = VecDeque::from([(Position::Left, modifiers)]);
+        let source = CaptureContext::default().source(Position::Left, 1);
+        let mut pending_events = VecDeque::from([(source, modifiers)]);
 
-        queue_confirmed_begin(&mut pending_events, Position::Left);
+        queue_confirmed_begin(&mut pending_events, source);
 
         assert_eq!(
             pending_events.pop_front(),
-            Some((Position::Left, CaptureEvent::Begin))
+            Some((source, CaptureEvent::Begin))
         );
-        assert_eq!(pending_events.pop_front(), Some((Position::Left, modifiers)));
+        assert_eq!(pending_events.pop_front(), Some((source, modifiers)));
     }
 }

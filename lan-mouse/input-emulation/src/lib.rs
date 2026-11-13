@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
@@ -32,6 +31,15 @@ mod dummy;
 mod error;
 
 pub type EmulationHandle = u64;
+
+/// Input whose release has not yet been accepted by a native backend.
+/// Retained across backend recreation before another ownership visit is enabled.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingInputRelease {
+    pub handle: EmulationHandle,
+    pub keys: HashSet<u32>,
+    pub buttons: HashSet<u32>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
@@ -72,7 +80,7 @@ impl Display for Backend {
 
 pub struct InputEmulation {
     backend: Backend,
-    emulation: Box<dyn Emulation>,
+    emulation: EmulationBackend,
     handles: HashSet<EmulationHandle>,
     pressed_buttons: HashMap<EmulationHandle, HashSet<u32>>,
     pressed_keys: HashMap<EmulationHandle, HashSet<u32>>,
@@ -83,22 +91,32 @@ impl InputEmulation {
         backend: Backend,
         display_selector: Option<&str>,
     ) -> Result<InputEmulation, EmulationCreationError> {
-        let emulation: Box<dyn Emulation> = match backend {
+        let emulation = match backend {
             #[cfg(wlroots)]
-            Backend::Wlroots => Box::new(wlroots::WlrootsEmulation::new(display_selector)?),
+            Backend::Wlroots => EmulationBackend::Wlroots(Box::new(
+                wlroots::WlrootsEmulation::new(display_selector)?,
+            )),
             #[cfg(libei)]
-            Backend::Libei => Box::new(libei::LibeiEmulation::new(display_selector).await?),
+            Backend::Libei => EmulationBackend::Libei(Box::new(
+                libei::LibeiEmulation::new(display_selector).await?,
+            )),
             #[cfg(x11)]
-            Backend::X11 => Box::new(x11::X11Emulation::new(display_selector)?),
-            #[cfg(rdp)]
-            Backend::Xdp => {
-                Box::new(xdg_desktop_portal::DesktopPortalEmulation::new(display_selector).await?)
+            Backend::X11 => {
+                EmulationBackend::X11(Box::new(x11::X11Emulation::new(display_selector)?))
             }
+            #[cfg(rdp)]
+            Backend::Xdp => EmulationBackend::Xdp(Box::new(
+                xdg_desktop_portal::DesktopPortalEmulation::new(display_selector).await?,
+            )),
             #[cfg(windows)]
-            Backend::Windows => Box::new(windows::WindowsEmulation::new(display_selector)?),
+            Backend::Windows => EmulationBackend::Windows(Box::new(
+                windows::WindowsEmulation::new(display_selector)?,
+            )),
             #[cfg(target_os = "macos")]
-            Backend::MacOs => Box::new(macos::MacOSEmulation::new(display_selector)?),
-            Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
+            Backend::MacOs => {
+                EmulationBackend::MacOs(Box::new(macos::MacOSEmulation::new(display_selector)?))
+            }
+            Backend::Dummy => EmulationBackend::Dummy(Box::new(dummy::DummyEmulation::new())),
         };
         Ok(Self {
             backend,
@@ -162,14 +180,42 @@ impl InputEmulation {
         match event {
             Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
                 // prevent double pressed / released keys
-                if self.update_pressed_keys(handle, key, state) {
+                let Some(keys) = self.pressed_keys.get_mut(&handle) else {
+                    return Ok(());
+                };
+                let should_send = if state == 0 {
+                    keys.contains(&key)
+                } else {
+                    keys.insert(key)
+                };
+                if should_send {
                     self.emulation.consume(event, handle).await?;
+                    if state == 0 {
+                        self.pressed_keys
+                            .get_mut(&handle)
+                            .expect("registered handle")
+                            .remove(&key);
+                    }
                 }
                 Ok(())
             }
             Event::Pointer(PointerEvent::Button { button, state, .. }) => {
-                if self.update_pressed_button(handle, button, state) {
+                let Some(buttons) = self.pressed_buttons.get_mut(&handle) else {
+                    return Ok(());
+                };
+                let should_send = if state == 0 {
+                    buttons.contains(&button)
+                } else {
+                    buttons.insert(button)
+                };
+                if should_send {
                     self.emulation.consume(event, handle).await?;
+                    if state == 0 {
+                        self.pressed_buttons
+                            .get_mut(&handle)
+                            .expect("registered handle")
+                            .remove(&button);
+                    }
                 }
                 Ok(())
             }
@@ -196,26 +242,68 @@ impl InputEmulation {
         }
     }
 
-    pub async fn destroy(&mut self, handle: EmulationHandle) {
-        let _ = self.release_inputs(handle).await;
+    pub async fn destroy(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
+        self.release_inputs(handle).await?;
         if self.handles.remove(&handle) {
             self.pressed_buttons.remove(&handle);
             self.pressed_keys.remove(&handle);
-            self.emulation.destroy(handle).await
+            self.emulation.destroy(handle).await;
         }
+        Ok(())
     }
 
-    pub async fn terminate(&mut self) {
+    pub async fn terminate(&mut self) -> Result<(), EmulationError> {
+        let mut first_error = None;
         for handle in self.handles.iter().cloned().collect::<Vec<_>>() {
-            self.destroy(handle).await
+            if let Err(error) = self.destroy(handle).await {
+                first_error.get_or_insert(error);
+            }
         }
-        self.emulation.terminate().await
+        self.emulation.terminate().await;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub fn pending_releases(&self) -> Vec<PendingInputRelease> {
+        self.handles
+            .iter()
+            .map(|&handle| PendingInputRelease {
+                handle,
+                keys: self.pressed_keys.get(&handle).cloned().unwrap_or_default(),
+                buttons: self
+                    .pressed_buttons
+                    .get(&handle)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    pub async fn recover_releases(
+        &mut self,
+        pending: &[PendingInputRelease],
+    ) -> Result<(), EmulationError> {
+        for state in pending {
+            self.create(state.handle).await;
+            self.pressed_keys.insert(state.handle, state.keys.clone());
+            self.pressed_buttons
+                .insert(state.handle, state.buttons.clone());
+        }
+        let mut first_error = None;
+        for state in pending {
+            if let Err(error) = self.destroy(state.handle).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     pub async fn release_inputs(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
+        if !self.handles.contains(&handle) {
+            return Ok(());
+        }
         let mut first_error = None;
         if let Some(keys) = self.pressed_keys.get_mut(&handle) {
-            let keys = keys.drain().collect::<Vec<_>>();
+            let keys = keys.iter().copied().collect::<Vec<_>>();
             for key in keys {
                 let event = Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
@@ -224,6 +312,11 @@ impl InputEmulation {
                 });
                 if let Err(error) = self.emulation.consume(event, handle).await {
                     first_error.get_or_insert(error);
+                } else {
+                    self.pressed_keys
+                        .get_mut(&handle)
+                        .expect("registered handle")
+                        .remove(&key);
                 }
                 if let Ok(key) = input_event::scancode::Linux::try_from(key) {
                     log::warn!("releasing stuck key: {key:?}");
@@ -232,7 +325,7 @@ impl InputEmulation {
         }
 
         if let Some(buttons) = self.pressed_buttons.get_mut(&handle) {
-            let buttons = buttons.drain().collect::<Vec<_>>();
+            let buttons = buttons.iter().copied().collect::<Vec<_>>();
             for button in buttons {
                 let event = Event::Pointer(PointerEvent::Button {
                     time: 0,
@@ -241,6 +334,11 @@ impl InputEmulation {
                 });
                 if let Err(error) = self.emulation.consume(event, handle).await {
                     first_error.get_or_insert(error);
+                } else {
+                    self.pressed_buttons
+                        .get_mut(&handle)
+                        .expect("registered handle")
+                        .remove(&button);
                 }
                 log::warn!("releasing stuck pointer button: {button:#x}");
             }
@@ -260,37 +358,8 @@ impl InputEmulation {
             None => Ok(()),
         }
     }
-
-    fn update_pressed_button(&mut self, handle: EmulationHandle, button: u32, state: u32) -> bool {
-        let Some(pressed_buttons) = self.pressed_buttons.get_mut(&handle) else {
-            return false;
-        };
-
-        if state == 0 {
-            pressed_buttons.remove(&button)
-        } else {
-            pressed_buttons.insert(button)
-        }
-    }
-
-    /// update the pressed_keys for the given handle
-    /// returns whether the event should be processed
-    fn update_pressed_keys(&mut self, handle: EmulationHandle, key: u32, state: u8) -> bool {
-        let Some(pressed_keys) = self.pressed_keys.get_mut(&handle) else {
-            return false;
-        };
-
-        if state == 0 {
-            // currently pressed => can release
-            pressed_keys.remove(&key)
-        } else {
-            // currently not pressed => can press
-            pressed_keys.insert(key)
-        }
-    }
 }
 
-#[async_trait]
 trait Emulation: Send {
     async fn consume(
         &mut self,
@@ -310,10 +379,276 @@ trait Emulation: Send {
     }
 }
 
+enum EmulationBackend {
+    #[cfg(test)]
+    Faulty(Box<tests::FaultyEmulation>),
+    #[cfg(wlroots)]
+    Wlroots(Box<wlroots::WlrootsEmulation>),
+    #[cfg(libei)]
+    Libei(Box<libei::LibeiEmulation>),
+    #[cfg(x11)]
+    X11(Box<x11::X11Emulation>),
+    #[cfg(rdp)]
+    Xdp(Box<xdg_desktop_portal::DesktopPortalEmulation>),
+    #[cfg(windows)]
+    Windows(Box<windows::WindowsEmulation>),
+    #[cfg(target_os = "macos")]
+    MacOs(Box<macos::MacOSEmulation>),
+    Dummy(Box<dummy::DummyEmulation>),
+}
+
+macro_rules! dispatch_emulation {
+    ($emulation:expr, $method:ident $(, $arg:expr)*) => {
+        match $emulation {
+            #[cfg(test)]
+            EmulationBackend::Faulty(backend) => backend.$method($($arg),*),
+            #[cfg(wlroots)]
+            EmulationBackend::Wlroots(backend) => backend.$method($($arg),*),
+            #[cfg(libei)]
+            EmulationBackend::Libei(backend) => backend.$method($($arg),*),
+            #[cfg(x11)]
+            EmulationBackend::X11(backend) => backend.$method($($arg),*),
+            #[cfg(rdp)]
+            EmulationBackend::Xdp(backend) => backend.$method($($arg),*),
+            #[cfg(windows)]
+            EmulationBackend::Windows(backend) => backend.$method($($arg),*),
+            #[cfg(target_os = "macos")]
+            EmulationBackend::MacOs(backend) => backend.$method($($arg),*),
+            EmulationBackend::Dummy(backend) => backend.$method($($arg),*),
+        }
+    };
+}
+
+macro_rules! dispatch_emulation_async {
+    ($emulation:expr, $method:ident $(, $arg:expr)*) => {
+        match $emulation {
+            #[cfg(test)]
+            EmulationBackend::Faulty(backend) => backend.$method($($arg),*).await,
+            #[cfg(wlroots)]
+            EmulationBackend::Wlroots(backend) => backend.$method($($arg),*).await,
+            #[cfg(libei)]
+            EmulationBackend::Libei(backend) => backend.$method($($arg),*).await,
+            #[cfg(x11)]
+            EmulationBackend::X11(backend) => backend.$method($($arg),*).await,
+            #[cfg(rdp)]
+            EmulationBackend::Xdp(backend) => backend.$method($($arg),*).await,
+            #[cfg(windows)]
+            EmulationBackend::Windows(backend) => backend.$method($($arg),*).await,
+            #[cfg(target_os = "macos")]
+            EmulationBackend::MacOs(backend) => backend.$method($($arg),*).await,
+            EmulationBackend::Dummy(backend) => backend.$method($($arg),*).await,
+        }
+    };
+}
+
+impl Emulation for EmulationBackend {
+    async fn consume(
+        &mut self,
+        event: Event,
+        handle: EmulationHandle,
+    ) -> Result<(), EmulationError> {
+        dispatch_emulation_async!(self, consume, event, handle)
+    }
+    async fn create(&mut self, handle: EmulationHandle) {
+        dispatch_emulation_async!(self, create, handle)
+    }
+    async fn destroy(&mut self, handle: EmulationHandle) {
+        dispatch_emulation_async!(self, destroy, handle)
+    }
+    async fn terminate(&mut self) {
+        dispatch_emulation_async!(self, terminate)
+    }
+    fn center_pointer(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
+        dispatch_emulation!(self, center_pointer, handle)
+    }
+    fn poll_error(&mut self, cx: &mut Context<'_>) -> Poll<EmulationError> {
+        dispatch_emulation!(self, poll_error, cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use input_event::BTN_LEFT;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct NativeState {
+        keys: HashSet<u32>,
+        buttons: HashSet<u32>,
+        failed_key: Option<u32>,
+        failed_button: Option<u32>,
+        fail_after_down: bool,
+        destroyed: HashSet<EmulationHandle>,
+    }
+
+    pub(super) struct FaultyEmulation(Arc<Mutex<NativeState>>);
+
+    impl Emulation for FaultyEmulation {
+        async fn consume(
+            &mut self,
+            event: Event,
+            _: EmulationHandle,
+        ) -> Result<(), EmulationError> {
+            let mut native = self.0.lock().unwrap();
+            match event {
+                Event::Keyboard(KeyboardEvent::Key { key, state: 0, .. }) => {
+                    if native.failed_key == Some(key) {
+                        return Err(std::io::Error::other("key-up rejected").into());
+                    }
+                    native.keys.remove(&key);
+                }
+                Event::Keyboard(KeyboardEvent::Key { key, .. }) => {
+                    native.keys.insert(key);
+                    if native.fail_after_down {
+                        return Err(std::io::Error::other("key-down outcome uncertain").into());
+                    }
+                }
+                Event::Pointer(PointerEvent::Button {
+                    button, state: 0, ..
+                }) => {
+                    if native.failed_button == Some(button) {
+                        return Err(std::io::Error::other("button-up rejected").into());
+                    }
+                    native.buttons.remove(&button);
+                }
+                Event::Pointer(PointerEvent::Button { button, .. }) => {
+                    native.buttons.insert(button);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        async fn create(&mut self, _: EmulationHandle) {}
+        async fn destroy(&mut self, handle: EmulationHandle) {
+            self.0.lock().unwrap().destroyed.insert(handle);
+        }
+        async fn terminate(&mut self) {}
+    }
+
+    async fn faulty_emulation(native: &Arc<Mutex<NativeState>>) -> InputEmulation {
+        let mut emulation = InputEmulation::with_backend(Backend::Dummy, None)
+            .await
+            .unwrap();
+        emulation.emulation = EmulationBackend::Faulty(Box::new(FaultyEmulation(native.clone())));
+        emulation
+    }
+
+    #[tokio::test]
+    async fn failed_releases_survive_destroy_and_backend_recreation() {
+        let native = Arc::new(Mutex::new(NativeState::default()));
+        let mut emulation = faulty_emulation(&native).await;
+        emulation.create(7).await;
+        for key in [28, 30] {
+            emulation
+                .consume(
+                    Event::Keyboard(KeyboardEvent::Key {
+                        time: 0,
+                        key,
+                        state: 1,
+                    }),
+                    7,
+                )
+                .await
+                .unwrap();
+        }
+        emulation
+            .consume(
+                Event::Pointer(PointerEvent::Button {
+                    time: 0,
+                    button: BTN_LEFT,
+                    state: 1,
+                }),
+                7,
+            )
+            .await
+            .unwrap();
+        {
+            let mut native = native.lock().unwrap();
+            native.failed_key = Some(28);
+            native.failed_button = Some(BTN_LEFT);
+        }
+        assert!(
+            emulation
+                .consume(
+                    Event::Keyboard(KeyboardEvent::Key {
+                        time: 0,
+                        key: 28,
+                        state: 0
+                    }),
+                    7
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            emulation
+                .consume(
+                    Event::Pointer(PointerEvent::Button {
+                        time: 0,
+                        button: BTN_LEFT,
+                        state: 0
+                    }),
+                    7
+                )
+                .await
+                .is_err()
+        );
+        assert!(emulation.destroy(7).await.is_err());
+        assert!(emulation.terminate().await.is_err());
+        let pending = emulation.pending_releases();
+        assert_eq!(
+            pending,
+            vec![PendingInputRelease {
+                handle: 7,
+                keys: HashSet::from([28]),
+                buttons: HashSet::from([BTN_LEFT])
+            }]
+        );
+        assert!(!native.lock().unwrap().destroyed.contains(&7));
+        assert_eq!(native.lock().unwrap().keys, HashSet::from([28]));
+        drop(emulation);
+        {
+            let mut native = native.lock().unwrap();
+            native.failed_key = None;
+            native.failed_button = None;
+        }
+        let mut recovered = faulty_emulation(&native).await;
+        recovered.recover_releases(&pending).await.unwrap();
+        assert!(recovered.pending_releases().is_empty());
+        let native = native.lock().unwrap();
+        assert!(native.keys.is_empty());
+        assert!(native.buttons.is_empty());
+        assert!(native.destroyed.contains(&7));
+    }
+
+    #[tokio::test]
+    async fn uncertain_key_down_is_retained_until_release_succeeds() {
+        let native = Arc::new(Mutex::new(NativeState {
+            fail_after_down: true,
+            ..Default::default()
+        }));
+        let mut emulation = faulty_emulation(&native).await;
+        emulation.create(4).await;
+        assert!(
+            emulation
+                .consume(
+                    Event::Keyboard(KeyboardEvent::Key {
+                        time: 0,
+                        key: 42,
+                        state: 1
+                    }),
+                    4
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(emulation.pressed_keys[&4], HashSet::from([42]));
+        assert_eq!(native.lock().unwrap().keys, HashSet::from([42]));
+        emulation.release_inputs(4).await.unwrap();
+        assert!(emulation.pressed_keys[&4].is_empty());
+        assert!(native.lock().unwrap().keys.is_empty());
+    }
 
     #[tokio::test]
     async fn release_drains_keyboard_and_pointer_state_together() {

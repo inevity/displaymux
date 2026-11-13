@@ -41,7 +41,7 @@ fn in_bounds(point: (i32, i32), displays: &[RECT], pos: Position) -> bool {
         .any(|d| is_within_dp_boundary(point, d, pos))
 }
 
-fn in_display_region(point: (i32, i32), displays: &[RECT]) -> bool {
+pub(crate) fn in_display_region(point: (i32, i32), displays: &[RECT]) -> bool {
     displays.iter().any(|d| is_within_dp_region(point, d))
 }
 

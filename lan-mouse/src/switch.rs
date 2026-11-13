@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-const PROTOCOL_VERSION: u16 = 2;
+const PROTOCOL_VERSION: u16 = 3;
 // Controller responses contain one state record. Capping them prevents a
 // broken or unauthenticated endpoint from turning control traffic into an
 // unbounded allocation.
@@ -537,6 +537,8 @@ pub(crate) struct PreparedGrant {
 pub(crate) enum SwitchClientError {
     #[error("switch request was cancelled")]
     Cancelled,
+    #[error("native capture release did not complete")]
+    NativeCaptureRelease,
     #[error("switch request deadline expired")]
     Timeout,
     #[error("controller response exceeded the protocol size limit")]
@@ -573,6 +575,7 @@ impl SwitchClientError {
             Self::Request(error) if error.is_timeout() => "controller_timeout",
             Self::Request(error) if error.is_connect() => "controller_unreachable",
             Self::Cancelled => "controller_cancelled",
+            Self::NativeCaptureRelease => "native_capture_release_failed",
             Self::ResponseTooLarge => "controller_response_too_large",
             Self::ProtocolVersion(_) => "controller_protocol_mismatch",
             Self::Denied { .. } => unreachable!("handled above"),
@@ -660,6 +663,50 @@ impl SwitchController {
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX)
+    }
+
+    pub(crate) async fn confirm_local_capture(
+        &self,
+        release: &crate::capture::CaptureReleaseHandle,
+        force: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError> {
+        if self.local_host() != self.server_host() {
+            return Ok(());
+        }
+        let response = self
+            .send(
+                self.http
+                    .get(self.endpoint(["internal", "capture"])?)
+                    .bearer_auth(&self.config.token),
+                cancellation,
+            )
+            .await?;
+        let status: ApiEnvelope<NativeCaptureStatus> = self.decode(response).await?;
+        if status.data.local && !force {
+            return Ok(());
+        }
+        let released = tokio::select! {
+            _ = cancellation.cancelled() => return Err(SwitchClientError::Cancelled),
+            released = release.release() => released,
+        };
+        if !released {
+            return Err(SwitchClientError::NativeCaptureRelease);
+        }
+        let response = self
+            .send(
+                self.http
+                    .post(self.endpoint(["internal", "capture", "released"])?)
+                    .bearer_auth(&self.config.token)
+                    .json(&status.data.fence),
+                cancellation,
+            )
+            .await?;
+        let confirmed: ApiEnvelope<NativeCaptureStatus> = self.decode(response).await?;
+        if !confirmed.data.local || confirmed.data.fence != status.data.fence {
+            return Err(SwitchClientError::StaleIdentity);
+        }
+        Ok(())
     }
 
     pub(crate) async fn prepare(
@@ -1079,6 +1126,18 @@ struct RenewRequest {
 #[derive(Serialize)]
 struct CancelRequest<'a> {
     reason: &'a str,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+struct NativeCaptureFence {
+    session_id: String,
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+struct NativeCaptureStatus {
+    fence: NativeCaptureFence,
+    local: bool,
 }
 
 #[derive(Serialize)]
@@ -1632,7 +1691,7 @@ mod tests {
     #[test]
     fn parses_versioned_grant_envelope() {
         let envelope: ApiEnvelope<RemoteEnterRequest> = serde_json::from_value(serde_json::json!({
-            "protocol_version": 2,
+            "protocol_version": PROTOCOL_VERSION,
             "server_now_ms": 1000,
             "data": {
                 "request_id": "request-1",
@@ -1663,7 +1722,7 @@ mod tests {
     async fn native_controller_runs_fenced_request_lifecycle() {
         let responses = vec![
             json!({
-                "protocol_version": 2,
+                "protocol_version": PROTOCOL_VERSION,
                 "server_now_ms": 1_000,
                 "data": {
                     "host": "left",
@@ -1678,7 +1737,7 @@ mod tests {
             enter_envelope("grant", 5_000, Some(4_000)),
             enter_envelope("committed", 6_000, Some(4_000)),
             json!({
-                "protocol_version": 2,
+                "protocol_version": PROTOCOL_VERSION,
                 "server_now_ms": 1_000,
                 "data": {
                     "renewed": true,
@@ -1773,7 +1832,7 @@ mod tests {
     #[tokio::test]
     async fn manual_recovery_uses_target_scoped_internal_endpoint() {
         let responses = vec![json!({
-            "protocol_version": 2,
+            "protocol_version": PROTOCOL_VERSION,
             "server_now_ms": 1_000,
             "data": {
                 "target": "left",
@@ -1814,7 +1873,7 @@ mod tests {
 
     fn enter_envelope(status: &str, lease_expires_at_ms: u64, grant: Option<u64>) -> Value {
         json!({
-            "protocol_version": 2,
+            "protocol_version": PROTOCOL_VERSION,
             "server_now_ms": 1_000,
             "data": {
                 "request_id": "request-1",

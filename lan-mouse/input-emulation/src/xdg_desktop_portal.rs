@@ -8,7 +8,6 @@ use ashpd::{
     },
     zbus::AsyncDrop,
 };
-use async_trait::async_trait;
 
 use futures::FutureExt;
 use input_event::{
@@ -60,7 +59,6 @@ impl DesktopPortalEmulation {
     }
 }
 
-#[async_trait]
 impl Emulation for DesktopPortalEmulation {
     async fn consume(
         &mut self,

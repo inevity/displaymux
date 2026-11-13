@@ -8,7 +8,6 @@ use ashpd::{
     },
     enumflags2::BitFlags,
 };
-use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use reis::{
     ei::{self, handshake::ContextType},
@@ -40,7 +39,7 @@ use futures_core::Stream;
 
 use input_event::Event;
 
-use crate::CaptureEvent;
+use crate::{CaptureContext, CaptureEvent, CaptureSource};
 
 use super::{
     Capture as LanMouseInputCapture, Position,
@@ -54,7 +53,7 @@ use super::{
 /// events that necessitate restarting the capture session
 #[derive(Clone, Copy, Debug)]
 enum LibeiNotifyEvent {
-    Create(Position),
+    Create(Position, u64),
     Destroy(Position),
 }
 
@@ -62,7 +61,7 @@ enum LibeiNotifyEvent {
 pub struct LibeiInputCapture {
     input_capture: Pin<Box<InputCapture>>,
     capture_task: JoinHandle<Result<(), CaptureError>>,
-    event_rx: Receiver<(Position, CaptureEvent)>,
+    event_rx: Receiver<(CaptureSource, CaptureEvent)>,
     notify_capture: Sender<LibeiNotifyEvent>,
     release_tx: Sender<oneshot::Sender<()>>,
     cancellation_token: CancellationToken,
@@ -105,13 +104,13 @@ impl From<ICBarrier> for Barrier {
 
 fn select_barriers(
     zones: &Zones,
-    clients: &[Position],
+    clients: &[(Position, u64)],
     next_barrier_id: &mut NonZeroU32,
 ) -> (Vec<ICBarrier>, HashMap<BarrierID, Position>) {
     let mut pos_for_barrier = HashMap::new();
     let mut barriers: Vec<ICBarrier> = vec![];
 
-    for pos in clients {
+    for (pos, _) in clients {
         let mut client_barriers = zones
             .regions()
             .iter()
@@ -133,7 +132,7 @@ fn select_barriers(
 async fn update_barriers(
     input_capture: &InputCapture,
     session: &Session<InputCapture>,
-    active_clients: &[Position],
+    active_clients: &[(Position, u64)],
     next_barrier_id: &mut NonZeroU32,
 ) -> Result<(Vec<ICBarrier>, HashMap<BarrierID, Position>), ashpd::Error> {
     let zones = input_capture
@@ -197,9 +196,9 @@ async fn connect_to_eis(
 async fn libei_event_handler(
     mut ei_event_stream: EiConvertEventStream,
     context: ei::Context,
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: Sender<(CaptureSource, CaptureEvent)>,
     release_session: Arc<Notify>,
-    current_pos: Rc<Cell<Option<Position>>>,
+    current_pos: Rc<Cell<Option<CaptureSource>>>,
 ) -> Result<(), CaptureError> {
     loop {
         let ei_event = ei_event_stream
@@ -213,7 +212,9 @@ async fn libei_event_handler(
 }
 
 impl LibeiInputCapture {
-    pub async fn new() -> std::result::Result<Self, LibeiCaptureCreationError> {
+    pub async fn new(
+        context: CaptureContext,
+    ) -> std::result::Result<Self, LibeiCaptureCreationError> {
         let input_capture = Box::pin(InputCapture::new().await?);
         let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
         let first_session = Some(create_session(unsafe { &*input_capture_ptr }).await?);
@@ -231,6 +232,7 @@ impl LibeiInputCapture {
             first_session,
             event_tx,
             cancellation_token.clone(),
+            context,
         );
         let capture_task = tokio::task::spawn_local(capture);
 
@@ -253,14 +255,15 @@ async fn do_capture(
     mut capture_event: Receiver<LibeiNotifyEvent>,
     mut release_rx: Receiver<oneshot::Sender<()>>,
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: Sender<(CaptureSource, CaptureEvent)>,
     cancellation_token: CancellationToken,
+    context: CaptureContext,
 ) -> Result<(), CaptureError> {
     let mut session = session.map(|s| s.0);
 
     /* safety: libei_task does not outlive Self */
     let input_capture = unsafe { &*input_capture };
-    let mut active_clients: Vec<Position> = vec![];
+    let mut active_clients: Vec<(Position, u64)> = vec![];
     let mut next_barrier_id = NonZeroU32::new(1).expect("id must be non-zero");
 
     let mut zones_changed = input_capture.receive_zones_changed().await?;
@@ -271,7 +274,6 @@ async fn do_capture(
         let cancel_update = CancellationToken::new();
 
         let mut capture_event_occured: Option<LibeiNotifyEvent> = None;
-        let mut zones_have_changed = false;
 
         // kill session if clients need to be updated
         let handle_session_update_request = async {
@@ -284,7 +286,7 @@ async fn do_capture(
                 }, /* session exited */
                 _ = zones_changed.next() => {
                     log::debug!("zones changed!");
-                    zones_have_changed = true
+                    context.invalidate();
                 }, /* zones have changed */
                 e = capture_event.recv() => if let Some(e) = e { /* clients changed */
                     log::debug!("capture event: {e:?}");
@@ -311,6 +313,8 @@ async fn do_capture(
                 &mut next_barrier_id,
                 &mut release_rx,
                 (cancel_session.clone(), cancel_update.clone()),
+                context.epoch(),
+                &context,
             );
 
             let (capture_result, ()) = tokio::join!(capture_session, handle_session_update_request);
@@ -328,14 +332,22 @@ async fn do_capture(
             // propagate error from capture session
             capture_result?;
         } else {
-            handle_session_update_request.await;
+            tokio::select! {
+                _ = handle_session_update_request => {},
+                completion = release_rx.recv() => {
+                    if let Some(completion) = completion { let _ = completion.send(()); }
+                }
+            }
         }
 
         // update clients if requested
         if let Some(event) = capture_event_occured.take() {
             match event {
-                LibeiNotifyEvent::Create(p) => active_clients.push(p),
-                LibeiNotifyEvent::Destroy(p) => active_clients.retain(|&pos| pos != p),
+                LibeiNotifyEvent::Create(p, registration) => {
+                    active_clients.retain(|&(pos, _)| pos != p);
+                    active_clients.push((p, registration));
+                }
+                LibeiNotifyEvent::Destroy(p) => active_clients.retain(|&(pos, _)| pos != p),
             }
         }
 
@@ -349,11 +361,13 @@ async fn do_capture(
 async fn do_capture_session(
     input_capture: &InputCapture,
     session: &mut Session<InputCapture>,
-    event_tx: &Sender<(Position, CaptureEvent)>,
-    active_clients: &[Position],
+    event_tx: &Sender<(CaptureSource, CaptureEvent)>,
+    active_clients: &[(Position, u64)],
     next_barrier_id: &mut NonZeroU32,
     release_rx: &mut Receiver<oneshot::Sender<()>>,
     cancel: (CancellationToken, CancellationToken),
+    context_epoch: u64,
+    capture_context: &CaptureContext,
 ) -> Result<(), CaptureError> {
     let (cancel_session, cancel_update) = cancel;
     // current client
@@ -423,10 +437,15 @@ async fn do_capture_session(
                             pos
                         },
                     };
-                    current_pos.replace(Some(pos));
+                    let registration = active_clients.iter().find(|(position, _)| *position == pos).expect("registered barrier").1;
+                    let source = CaptureSource { context_epoch, ..capture_context.source(pos, registration) };
+                    current_pos.replace(Some(source));
 
                     // client entered => send event
-                    event_tx.send((pos, CaptureEvent::Begin)).await.expect("no channel");
+                    tokio::select! {
+                        sent = event_tx.send((source, CaptureEvent::Begin)) => { sent.map_err(|_| CaptureError::EndOfStream)?; }
+                        _ = cancel_session.cancelled() => break,
+                    }
 
                     let release_completion = tokio::select! {
                         completion = release_rx.recv() => { /* capture release */
@@ -445,6 +464,8 @@ async fn do_capture_session(
                     };
 
                     release_capture(input_capture, session, activated, pos).await?;
+                    current_pos.set(None);
+                    capture_context.release_delivery();
                     if let Some(completion) = release_completion {
                         let _ = completion.send(());
                     }
@@ -452,6 +473,7 @@ async fn do_capture_session(
                 }
                 completion = release_rx.recv() => { /* capture release -> already local */
                     log::debug!("release session requested");
+                    capture_context.release_delivery();
                     if let Some(completion) = completion {
                         let _ = completion.send(());
                     }
@@ -547,9 +569,9 @@ fn distance_to_line(line: ((f32, f32), (f32, f32)), p: (f32, f32)) -> f32 {
 
 async fn handle_ei_event(
     ei_event: EiEvent,
-    current_client: Option<Position>,
+    current_client: Option<CaptureSource>,
     context: &ei::Context,
-    event_tx: &Sender<(Position, CaptureEvent)>,
+    event_tx: &Sender<(CaptureSource, CaptureEvent)>,
     release_session: &Notify,
 ) -> Result<(), CaptureError> {
     let all_capabilities = DeviceCapability::Pointer
@@ -584,21 +606,20 @@ async fn handle_ei_event(
     Ok(())
 }
 
-#[async_trait]
 impl LanMouseInputCapture for LibeiInputCapture {
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let _ = self
-            .notify_capture
-            .send(LibeiNotifyEvent::Create(pos))
-            .await;
+    async fn create(&mut self, pos: Position, registration: u64) -> Result<(), CaptureError> {
+        self.notify_capture
+            .send(LibeiNotifyEvent::Create(pos, registration))
+            .await
+            .map_err(|_| CaptureError::EndOfStream)?;
         Ok(())
     }
 
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let _ = self
-            .notify_capture
+        self.notify_capture
             .send(LibeiNotifyEvent::Destroy(pos))
-            .await;
+            .await
+            .map_err(|_| CaptureError::EndOfStream)?;
         Ok(())
     }
 
@@ -613,7 +634,11 @@ impl LanMouseInputCapture for LibeiInputCapture {
             .map_err(|_| CaptureError::ReleaseIncomplete)
     }
 
-    async fn resume_if_focused(&mut self, _pos: Position) -> Result<bool, CaptureError> {
+    async fn resume_if_focused(
+        &mut self,
+        _pos: Position,
+        _context_epoch: u64,
+    ) -> Result<bool, CaptureError> {
         Ok(false)
     }
 
@@ -642,7 +667,7 @@ impl Drop for LibeiInputCapture {
 }
 
 impl Stream for LibeiInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(CaptureSource, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
         match self.capture_task.poll_unpin(cx) {

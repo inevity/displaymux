@@ -3,22 +3,25 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures_core::Stream;
 use input_event::PointerEvent;
 use tokio::time::{self, Instant, Interval};
 
-use super::{Capture, CaptureError, CaptureEvent, Position};
+use super::{Capture, CaptureContext, CaptureError, CaptureEvent, CaptureSource, Position};
 
 pub struct DummyInputCapture {
+    context: CaptureContext,
+    registration: u64,
     start: Option<Instant>,
     interval: Interval,
     offset: (i32, i32),
 }
 
 impl DummyInputCapture {
-    pub fn new() -> Self {
+    pub fn new(context: CaptureContext) -> Self {
         Self {
+            context,
+            registration: 0,
             start: None,
             interval: time::interval(Duration::from_millis(1)),
             offset: (0, 0),
@@ -28,13 +31,15 @@ impl DummyInputCapture {
 
 impl Default for DummyInputCapture {
     fn default() -> Self {
-        Self::new()
+        Self::new(CaptureContext::default())
     }
 }
 
-#[async_trait]
 impl Capture for DummyInputCapture {
-    async fn create(&mut self, _pos: Position) -> Result<(), CaptureError> {
+    async fn create(&mut self, pos: Position, registration: u64) -> Result<(), CaptureError> {
+        if pos == Position::Left {
+            self.registration = registration;
+        }
         Ok(())
     }
 
@@ -43,10 +48,15 @@ impl Capture for DummyInputCapture {
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
+        self.context.release_delivery();
         Ok(())
     }
 
-    async fn resume_if_focused(&mut self, _pos: Position) -> Result<bool, CaptureError> {
+    async fn resume_if_focused(
+        &mut self,
+        _pos: Position,
+        _context_epoch: u64,
+    ) -> Result<bool, CaptureError> {
         Ok(false)
     }
 
@@ -59,7 +69,7 @@ const FREQUENCY_HZ: f64 = 1.0;
 const RADIUS: f64 = 100.0;
 
 impl Stream for DummyInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(CaptureSource, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let current = ready!(self.interval.poll_tick(cx));
@@ -85,6 +95,9 @@ impl Stream for DummyInputCapture {
                 }))
             }
         };
-        Poll::Ready(Some(Ok((Position::Left, event))))
+        Poll::Ready(Some(Ok((
+            self.context.source(Position::Left, self.registration),
+            event,
+        ))))
     }
 }

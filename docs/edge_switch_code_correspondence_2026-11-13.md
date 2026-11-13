@@ -1,6 +1,8 @@
 # Edge-switch implementation correspondence and correction
 
-Status: implementation in progress. The controlling outcome remains normal
+Status: source correction and local qualification in progress; native host
+verification and deployment are blocked on explicit source-transfer approval.
+The controlling outcome remains normal
 Linux → macOS/Windows → Linux operation, with contact → inward retreat → second
 contact in both remote return roles, retained idle return authority, released
 input on failure, and bounded transport cleanup. This record accompanies the
@@ -32,12 +34,31 @@ only at Enter is insufficient because topology can change later; the
 changes. An observed bounds value alone cannot detect an unobserved equal-value
 layout change. Platform notification and snapshot assumptions must remain explicit.
 
+The correction queries the full active-display identity/rectangle set on each
+eligible motion, rejects unavailable/non-finite geometry, and requires an
+outward delta from inside the current bounds. It subscribes before exposing
+the final initial snapshot. Quartz's begin/end callbacks invalidate the shared
+context immediately; all four edges use orientation-aware predicates. Changed
+geometry discards the current sample and resets the two-contact gate.
+
+The event tap retains the context epoch sampled before interpreting the event.
+It must not read a replacement epoch when publishing: the display callback can
+invalidate context from another thread even while the tap owns its state mutex.
+`CaptureGeometryEpoch-queue-time-identity-mutant` reproduces that race. The
+corrected model checks observation, publication and consumption separately.
+
 Native event routing is a second boundary. The audited backend queues
 `(Position, CaptureEvent)`; `InputCapture::poll_next` then looks up the current
 `position_map`. Thus an old position event can acquire a new incoming handle
 after Leave/re-entry. Removing only already-mapped entries from `pending` in
 `destroy` does not remove that backend event. This is the source correspondence
-for `NoStaleNativeMapping`.
+for `NoStaleNativeMapping`. Native events now retain their position registration,
+context epoch and release-delivery epoch through both queues. The wrapper
+rejects obsolete producers before looking up current handles. Mac and Windows
+native create/destroy/release operations wait for their native worker's result.
+Libei and layer-shell focus events retain their producer context too. Service
+notifications, pending preparation, capture permits and commit authorization
+carry/check the same context; a geometry change cancels an old preparation.
 
 ### Native capture and release
 
@@ -50,8 +71,12 @@ Source tracing also found a distinct ordering gap: the callback queues
 `ProducerEvent::Grab` separately from publishing Begin. A Release already in
 the producer queue can complete before that Grab runs. The correction must
 complete the native grab before publishing Begin, propagate a failed grab,
-and release the mutex before waiting on the data queue. These draft native
-changes are not yet qualified by a Mac build or physical execution.
+and release the mutex before waiting on the data queue. These changes are
+implemented. A release advances the delivery epoch before its completion
+receipt, so a previously produced Begin cannot reactivate capture afterward.
+Termination closes the data receiver before awaiting release, waking a blocked
+sender. Failed cursor-show state survives backend recreation for another
+attempt. Native builds and physical execution remain unverified.
 
 ### Ownership across service, wire, and emulation queues
 
@@ -73,6 +98,9 @@ The correction connects these boundaries:
 2. `ListenTask` accepts only the current receiver epoch and matching build.
    Its per-connection high-water record rejects ended or older visits. A newer
    visit on the same address retires the previous visit before preparation.
+   Leave records an ended identity even when it overtakes Enter; an old Leave
+   cannot lower that high-water record. This reordering is exercised through
+   the real DTLS idle/Leave/re-entry test.
 3. `EmulationEvent::Entered`, `Incoming`, `EmulationRequest::Release`, pending
    releases and both release packets retain the exact ownership identity.
 4. `EmulationProxy` and `EmulationTask` check that identity again when queued
@@ -113,37 +141,77 @@ no third-party source or build configuration has been changed.
 
 ### Input release and controller completion
 
-Remaining source corrections are distinct from the completed ownership wiring:
+The source corrections now extend beyond ownership wiring:
 
-- `input-emulation/src/lib.rs::consume` updates pressed bookkeeping before
-  awaiting injection; `release_inputs` drains identities before attempts;
-  `destroy` discards the release result. A failed release can therefore vanish
-  from later cleanup. Mac event creation also has swallowed errors and a
-  fallible location read followed by `unwrap`.
-- Mac `center_pointer` posts a Quartz event and returns. Its return proves
-  posting, not processing; a queued event may outlive the requester.
-- `tv-multiview/src/protocol.rs::Event::Renew` sends an invalid old identity
-  through active-session failure fallback. Its stale-identity branch must not
-  revoke a different current visit.
-- The controller's `release_to_server` changes its logical owner fields; it
-  does not execute Lan Mouse native release. Autonomous TV fallback can finish
-  while native release remains pending. `LocalBeforeFallbackCompletes` remains
-  failed until an actual release-completion contract is implemented or an
-  explicitly approved different contract is adopted.
+- `input-emulation/src/lib.rs::consume` records possible downs before awaiting,
+  but removes ups only after the backend accepts them. Cleanup attempts every
+  saved key/button and retains exact failures. `destroy` propagates failure;
+  backend recreation retries pending releases before publishing readiness.
+  Wlroots propagates failed critical-input flushes instead of reporting a
+  discarded key/button event as successful.
+- Mac construction/posting errors are reported; missing button location is an
+  error rather than a panic. Repeat cancellation is owned by handle/key and
+  stops repetition only; the exact requested key-up is submitted independently.
+  Mac button/modifier bookkeeping is scoped by handle. Windows also cancels
+  only the matching handle/key repeat task.
+- Mac `center_pointer` now uses the non-event-posting cursor warp, followed by
+  cursor-position and display-identity readback. Failed verification prevents
+  Enter acknowledgment. There is no posted centering event remaining after the
+  synchronous call. This follows the documented
+  [Quartz warp contract](https://developer.apple.com/documentation/coregraphics/cgwarpmousecursorposition(_:)).
+- `Event::Renew` rejects an old identity without revoking another current visit.
+  A matching visit that loses readiness still follows failure fallback.
+- `release_to_server` revokes logical authorization. The new native release
+  receipt, described below, separately controls fallback completion.
+
+API acceptance remains distinct from physical OS delivery. The old proposed
+`InputReleaseLifecycle` clean-state checks assumed a hypothetical trusted
+observer; that observer has not been added to production. The implemented
+accounting check is `InputReleaseLifecycleConsume-implemented`, while
+`InputReleaseLifecycleConsume-native-delivery-boundary` intentionally retains
+the counterexample to treating accepted injection as observed OS release.
 
 ## Verification and remaining work
+
+The native-completion correction uses two independent observations: verified TV
+state and completed local capture release. Startup, an autonomous TV fallback,
+an HTTP cancellation, and a controller restart can all finish TV work before
+the capture process reports its native result. Delayed reports must also be
+unable to clear a later grant. The selected contract therefore adds a controller
+process identity and a monotonically increasing capture generation. Granting
+remote capture invalidates local confirmation; controller startup begins
+unconfirmed. The controller may restore the display immediately, but remains
+in `fallback_input_pending` until the matching capture generation is confirmed
+local. Logical owner fields describe revoked authorization and are not a native
+completion receipt.
+
+The server-role Lan Mouse process reads that generation, revokes its local
+permit, awaits native release, and only then reports completion over the
+authenticated controller API. A changed controller process or grant generation
+rejects the old report. Startup reconciliation and reconciliation before a new
+preparation recover lost reports and process restarts; failed native release
+never produces a positive receipt. This contract is wired through server-role
+startup/idle reconciliation, preparation, cancellation and shutdown. Controller
+API version 3 adds authenticated `GET /internal/capture` and
+`POST /internal/capture/released`. Reconciliation uses the existing renew
+interval and switch-task serialization. A new transaction advances the fence
+before its pre-grant work, so an old duplicate receipt cannot cancel a new
+preparation either. The receipt is a separate action in the handoff model;
+`NativeCaptureReceipt` separately checks GET → native release → POST, failures,
+packet duplication/loss and controller restart.
 
 | Correction | State |
 |---|---|
 | Ownership through capture/service/wire/emulation; exact packet lengths | Implemented; Linux check and 99 affected tests pass. Native build matrix remains pending. |
 | Incoming application registry/reader ownership and replacement fencing | Implemented with the ownership change; application cleanup only, dependency limits above remain. |
-| Mac grab publication and queue mutex ordering | Draft implementation; native verification and added ordering model still pending. |
-| Fresh geometry, geometry-bound intent and producer-bound event routing | Pending implementation and source-faithful TLC checking. |
-| Input-release error accounting and Mac native-effect errors | Pending implementation and verification. |
-| Controller stale renewal and native-release completion | Pending implementation and verification. |
-| Native builds, combined verification, usage documentation and coordinated deployment | Pending predecessor corrections. No new deployment has occurred. |
+| Mac grab publication and queue mutex ordering | Implemented; ordering and queue component checks pass. Native build/execution blocked on approval. |
+| Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native build/execution blocked on approval. |
+| Input-release error accounting and Mac native-effect errors | Implemented; local error-injection regressions and API-accounting model pass. OS delivery is a separate unverified boundary. |
+| Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Integrated handoff qualification continues below. |
+| Native builds and coordinated deployment | Blocked: automatic approval review rejected source transfer to the Mac build host. Windows/native/live acceptance depends on the same requested approval. No new deployment has occurred. |
+| Combined Linux verification and usage documentation | Full workspace check/tests and clippy passed; affected tests rerun after the final controller/release-port change. Usage guide added. |
 
-Linux verification uses the existing offline dependency cache, without modifying
+The ownership-only verification used the existing offline dependency cache, without modifying
 it. `cargo check` passed with the existing `start_service` warning. The initial
 test invocation was blocked at socket bind by sandbox `EPERM`; the same suite
 passed with localhost socket access. Workspace all-target/all-feature clippy
@@ -151,7 +219,7 @@ also completed; remaining warnings are outside this correction. Canonical logs a
 `tempary/edge-formal-20261113/ownership-cargo-check-final.log` and
 `ownership-cargo-test-final.log` in that directory.
 
-SANY accepted the unchanged `EdgeHandoff` model. The bundled `tla-check` runner
+Before the native correction, SANY accepted the then-unchanged `EdgeHandoff` model. The bundled `tla-check` runner
 completed the twelve `corrected-{service,wire,input,leave,ack,lost-leave}-
 {mac,windows}-witness` configurations without violations. Their inputs and
 machine-readable results are under `ownership-check-inputs/` and
@@ -160,6 +228,85 @@ two visits, two backend sessions, two wire messages, and TTL two, as specified
 in the audit. These are selected schedules, not exhaustive all-interleaving
 implementation checks. They do not discharge geometry, native centering,
 controller fallback ordering or dependency resource reclamation.
+
+### Current local qualification
+
+The full Linux workspace/all-feature run completed with 252 passing tests and
+two pre-existing ignored clipboard desktop tests. After adding the two release
+receipt-port regressions, the affected Lan Mouse/controller run passed 84
+library tests, three binary tests and 75 controller tests. The real DTLS test
+was then extended for Leave-before-Enter; all 87 Lan Mouse tests passed again.
+The capture/emulation suites contributed nine/four passing tests to the full
+workspace run. These runs do not compile the Mac/Windows conditional modules.
+
+`cargo check --offline --locked --workspace --all-features` and workspace
+all-target/all-feature clippy completed using the existing offline cache
+overrides. Clippy reports warnings, including the extended libei function's
+argument count; it is not a warning-free result. The canonical local logs are
+`combined-workspace-tests.log`, `combined-final-check.log`,
+`combined-final-clippy.log`, `combined-final-affected-tests.log`, and
+`leave-before-enter-{check,test}.log` under
+`tempary/edge-formal-20261113/`.
+
+The added source-correspondence models use the same installed Java/TLC identity
+recorded in the audit. SANY accepted the modified/new modules. No new
+configuration uses a state/action constraint or symmetry. Deadlock checking is
+enabled; models with an explicit idle self-loop establish only relation
+totality by that check. Native OS scheduling/permission recovery is never
+silently forced by the safety specs.
+
+| Model/configuration | Checked scope and result | Generated / distinct / depth |
+|---|---|---|
+| `NativeCaptureOrdering` | Two contacts/releases, queues of two; no delayed grab or stale raw Begin; finite queues eventually settle under worker fairness | 331 / 147 / 11 |
+| `NativeCaptureReceipt` | Two controller sessions, two generations per session, two pending packets; idle/confirmation requires local native state and stale receipts cannot revoke a visit | 60,068 / 8,917 / 34 |
+| `NativeCaptureReceipt-recovery` | Quiescent recovery with successful native completion and returning/delivered HTTP work | 149 / 45 / 14 |
+| `CaptureGeometryEpoch` | Two visits/changes, separate observation and publication; context fencing and queue settlement | 46,893 / 9,791 / 27 |
+| `CaptureGeometryEpoch-expanded` | Three visits/changes with the same properties | 265,828 / 51,116 / 29 |
+| `InputReleaseLifecycleConsume-implemented` | Held/unheld × down/up × key/button and failure/cleanup accounting | 542 / 294 / 8 |
+| `EdgeHandoff-implemented-*` selected schedules | Both peers, stale native/service/wire work, lost Leave, synchronous centering and recovery | 24 passes; four deliberately false reachability invariants violated as intended |
+
+The geometry passes assume a coherent motion/geometry sample and Quartz's
+documented [before/after reconfiguration callbacks](https://developer.apple.com/documentation/coregraphics/cgdisplayreconfigurationcallback).
+Missing notifications remain an explicit failing configuration, including
+equal-value changes that a snapshot alone cannot detect. The queue-time epoch
+mutant, removed event-fence mutant, asynchronous-grab mutant and unfenced
+receipt mutant all fail their intended invariants. Positive witness runs reach
+return after idle, a remote grant, an unconfirmed fallback, failed release
+followed by successful confirmation, and an old receipt crossing restart.
+The native-delivery boundary configuration also fails as intended: successful
+injection API return is not proof of OS processing. Raw logs retain the exact
+counterexamples; these are not production passes.
+
+The new integrated handoff configuration includes the receipt as an independent
+action, successful reconciliation when failure preceded the native grab,
+one-shot grab permits, supersession before preparing a newer incoming visit,
+and synchronous native centering. Its implemented wire has no Leave-ack packet;
+historical witness driver drain steps become stuttering in that mode.
+The safety-only `SafetyView` omits six diagnostic fields, quotients the two
+readiness flags by their only observed conjunction, and ignores serial values
+only while their associated command/retry is absent. Every transition that
+makes such a command live assigns its serial afresh. These fields do not
+affect enabledness or the configured safety predicates. Witness and temporal
+checks do not use this view. This is a manually justified state quotient,
+not a mechanized refinement proof.
+
+The 28 selected handoff configuration results are retained as
+`EdgeHandoff-implemented-*-qualification.log`. They include successful recovery
+when the grant expired before native grab (22 generated / 9 distinct / depth 5).
+The unrestricted projected safety check is still running in
+`handoff-implementation-qualification.log`; it has no completed verdict and
+must not be reported as a pass. Superseded/interrupted exploratory runs are also
+not passes. The exact config bounds remain two peers, two visits, two receiver
+sessions, four release serials per peer, two wire/service messages and TTL two.
+
+Native verification is blocked by automatic approval review of
+`ansible -i deploy/inventory.ini mac_desktop -m ansible.builtin.copy`: it rejected
+the tracked-source patch to the existing Mac build checkout because destination
+and payload authorization were not explicit enough. No workaround or remote
+installation was used. The pending request covers this source patch to the
+existing Mac/Windows build checkouts for native checks before coordinated
+deployment. The [usage guide](usage-guide.md) records the normal operational
+and acceptance steps.
 
 The full runtime correction remains **Implementation incomplete** and continues
 through the remaining rows. A passing component check is not a rollout gate.

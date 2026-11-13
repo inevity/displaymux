@@ -12,6 +12,14 @@ Episodes == 0..MaxEpisodes
 Sessions == 1..2
 ASSUME /\ Strict \in BOOLEAN /\ MaxEpisodes >= 2 /\ MaxMessages >= 2 /\ TTL >= 2
 
+\* Historical configurations retain their original contract. The implementation
+\* configurations enable the explicit completion receipt and synchronous Mac
+\* warp. Receipt identity/restart/HTTP races are checked in NativeCaptureReceipt.
+ReceiptProtocol == FALSE
+EnabledReceiptProtocol == TRUE
+SynchronousMacCenter == FALSE
+EnabledSynchronousMacCenter == TRUE
+
 Empty == [peer |-> "linux", epoch |-> 0, session |-> 1]
 Serials == 0..(2 * MaxEpisodes)
 Packet(kind, p, e, g) == [kind |-> kind, peer |-> p, epoch |-> e, session |-> g, serial |-> 0]
@@ -31,6 +39,7 @@ InitialRecord == [
     tvAvailable |-> TRUE, tvActual |-> "linux", tvObserved |-> "linux",
     verifiedEpoch |-> 0, grantEpoch |-> 0, daemonOwner |-> "linux",
     nativeOwner |-> "linux", forwarding |-> FALSE, releasing |-> FALSE,
+    nativeConfirmed |-> TRUE, releaseReceipt |-> 0, grabConsumed |-> FALSE,
     capturePC |-> "idle", httpPending |-> FALSE, releaseNotice |-> FALSE,
     nativeReleaseAvailable |-> TRUE, fallback |-> FALSE, timer |-> 0,
     hubIntent |-> "none", hubIntentPeer |-> "linux", hubIntentTimer |-> 0,
@@ -65,10 +74,12 @@ TypeOK ==
     /\ pc \in 0..64
     /\ s.epoch \in Episodes /\ s.target \in Hosts
     /\ s.phase \in {"idle", "waking", "command", "verify", "grant", "active",
-                     "fallback_command", "fallback_verify", "deferred"}
+                     "fallback_command", "fallback_verify", "fallback_input", "deferred"}
     /\ s.nativeOwner \in Hosts /\ s.daemonOwner \in Hosts
     /\ s.capturePC \in {"idle", "authorizing", "authorized", "sending"}
     /\ s.httpPending \in BOOLEAN /\ s.releaseNotice \in BOOLEAN
+    /\ s.nativeConfirmed \in BOOLEAN /\ s.releaseReceipt \in Episodes
+    /\ s.grabConsumed \in BOOLEAN
     /\ s.tvActual \in Hosts /\ s.tvObserved \in Hosts
     /\ s.verifiedEpoch \in Episodes /\ s.grantEpoch \in Episodes
     /\ s.leaseSession \in Sessions /\ s.sessions \in [Peers -> Sessions]
@@ -142,10 +153,12 @@ Grant == /\ s.phase = "verify" /\ s.verifiedEpoch = s.epoch
          /\ s.tvObserved = s.target /\ Ready(s.target) /\ s.timer > 0
          /\ s.sessions[s.target] = s.leaseSession
          /\ s' = [s EXCEPT !.phase = "grant", !.grantEpoch = s.epoch,
-                            !.timer = TTL]
+                            !.timer = TTL, !.nativeConfirmed = FALSE, !.grabConsumed = FALSE]
 NativeGrab ==
     /\ s.phase = "grant" /\ s.nativeOwner = "linux" /\ s.capturePC = "idle"
-    /\ s' = [s EXCEPT !.nativeOwner = s.target, !.capturePC = "authorizing"]
+    /\ ~ReceiptProtocol \/ ~s.grabConsumed
+    /\ s' = [s EXCEPT !.nativeOwner = s.target, !.capturePC = "authorizing",
+                      !.grabConsumed = TRUE]
 HubCommit ==
     /\ s.phase = "grant" /\ s.grantEpoch = s.epoch /\ s.timer > 0
     /\ Ready(s.target) /\ s.sessions[s.target] = s.leaseSession
@@ -180,15 +193,23 @@ ReceiveEnter(i) ==
                          /\ m.epoch >= s.known[m.peer] /\ m.epoch > s.cancelled[m.peer])
            duplicate == s.entered[m.peer] # 0
                          /\ (~Strict \/ s.entered[m.peer] = m.epoch)
-           start == admissible /\ ~duplicate /\ s.pendingEnter[m.peer] = Empty
+           start == admissible /\ ~duplicate
+                    /\ (s.pendingEnter[m.peer] = Empty
+                        \/ (ReceiptProtocol /\ s.pendingEnter[m.peer] # token))
+           retire == ReceiptProtocol /\ start /\ s.entered[m.peer] # 0
            ack == admissible /\ duplicate
        IN /\ (~ack \/ Len(s.network) <= MaxMessages)
+          /\ (~retire \/ Len(s.notifications[m.peer]) < MaxMessages)
           /\ s' = [s EXCEPT !.network = IF ack
                  THEN Append(Remove(@, i), Packet("Ack", m.peer, s.entered[m.peer], m.session))
                  ELSE Remove(@, i),
              !.pendingEnter[m.peer] = IF start THEN token ELSE @,
              !.enterPC[m.peer] = IF start THEN "releasing" ELSE @,
              !.known[m.peer] = IF start THEN m.epoch ELSE @,
+             !.entered[m.peer] = IF retire THEN 0 ELSE @,
+             !.retry[m.peer] = IF ReceiptProtocol /\ start THEN 0 ELSE @,
+             !.notifications[m.peer] = IF retire
+                 THEN Append(@, Packet("Left", m.peer, s.entered[m.peer], m.session)) ELSE @,
              !.badCenter = s.badCenter \/ (ack /\ s.centered[m.peer] # s.entered[m.peer])]
 ReceiverReleased(p) ==
     /\ p \in Peers /\ s.pendingEnter[p] # Empty /\ s.enterPC[p] = "releasing"
@@ -197,19 +218,23 @@ CenterPosted(p) ==
     /\ p \in Peers /\ s.pendingEnter[p] # Empty /\ s.enterPC[p] = "centering"
     /\ s.centerRequest[p] = Empty
     /\ (~Strict \/ ReceiverCurrent(s.pendingEnter[p]))
-    /\ s' = [s EXCEPT !.centerRequest[p] = s.pendingEnter[p],
+    /\ s' = [s EXCEPT !.centerRequest[p] = IF SynchronousMacCenter THEN Empty ELSE s.pendingEnter[p],
        \* SetCursorPos returns after its API effect; CGEvent::post does not.
-       !.centered[p] = IF p = "windows" THEN s.pendingEnter[p].epoch ELSE @,
-       !.enterPC[p] = IF Strict /\ p = "mac" THEN "centering" ELSE "acknowledging"]
+       !.centered[p] = IF p = "windows" \/ SynchronousMacCenter
+                      THEN s.pendingEnter[p].epoch ELSE @,
+       !.enterPC[p] = IF Strict /\ p = "mac" /\ ~SynchronousMacCenter
+                     THEN "centering" ELSE "acknowledging"]
 NativeCenterCompleted(p) ==
-    /\ p \in Peers /\ s.centerRequest[p] # Empty
-    /\ LET c == s.centerRequest[p]
-           accept == ~Strict \/ (ReceiverCurrent(c) /\ s.pendingEnter[p] = c)
-       IN s' = [s EXCEPT !.centerRequest[p] = Empty,
-          !.centered[p] = IF accept THEN c.epoch ELSE @,
-          !.enterPC[p] = IF accept /\ s.pendingEnter[p] = c THEN "acknowledging" ELSE @,
-          !.badLateCenter = s.badLateCenter \/
-              (p = "mac" /\ accept /\ (~ReceiverCurrent(c) \/ s.pendingEnter[p] # c))]
+    /\ p \in Peers
+    /\ IF SynchronousMacCenter THEN UNCHANGED s
+       ELSE /\ s.centerRequest[p] # Empty
+            /\ LET c == s.centerRequest[p]
+                   accept == ~Strict \/ (ReceiverCurrent(c) /\ s.pendingEnter[p] = c)
+               IN s' = [s EXCEPT !.centerRequest[p] = Empty,
+                  !.centered[p] = IF accept THEN c.epoch ELSE @,
+                  !.enterPC[p] = IF accept /\ s.pendingEnter[p] = c THEN "acknowledging" ELSE @,
+                  !.badLateCenter = s.badLateCenter \/
+                      (p = "mac" /\ accept /\ (~ReceiverCurrent(c) \/ s.pendingEnter[p] # c))]
 EnterAckSent(p) ==
     /\ p \in Peers /\ s.pendingEnter[p] # Empty /\ s.enterPC[p] = "acknowledging"
     /\ Len(s.network) < MaxMessages
@@ -322,7 +347,30 @@ NativeRelease ==
     /\ LET p == s.nativeOwner
        IN s' = [s EXCEPT !.nativeOwner = "linux", !.forwarding = FALSE,
           !.releasing = FALSE, !.capturePC = "idle",
+          !.releaseReceipt = IF ReceiptProtocol THEN s.epoch ELSE @,
           !.pendingLeave = [peer |-> p, epoch |-> s.epoch, session |-> s.leaseSession]]
+\* Receipt is delivered independently of the native effect, Leave and TV work.
+\* The consumer compares identities; it does not read nativeOwner. A rejected
+\* receipt is consumed, and cannot clear a later grant's unconfirmed state.
+NativeCaptureReported ==
+    /\ ReceiptProtocol /\ s.releaseReceipt # 0
+    /\ LET current == s.releaseReceipt = s.epoch
+           cancels == current /\ s.phase \in {"waking", "command", "verify", "grant", "active"}
+       IN s' = [s EXCEPT !.releaseReceipt = 0,
+          !.nativeConfirmed = IF current THEN TRUE ELSE @,
+          !.httpPending = IF cancels THEN FALSE ELSE @,
+          !.fallback = s.fallback \/ cancels,
+          !.daemonOwner = IF cancels THEN "linux" ELSE @,
+          !.phase = IF cancels THEN (IF s.tvAvailable THEN "fallback_command" ELSE "deferred")
+                    ELSE IF current /\ s.phase = "fallback_input" THEN "idle" ELSE @]
+\* Grant failure can occur before any native grab. Reconciliation still awaits
+\* a native release call; its successful result can confirm that local state.
+ConfirmAlreadyLocal ==
+    /\ ReceiptProtocol /\ s.nativeOwner = "linux" /\ ~s.nativeConfirmed
+    /\ s.nativeReleaseAvailable
+    /\ s.releaseReceipt = 0
+    /\ s.phase \in {"fallback_command", "fallback_verify", "fallback_input", "deferred"}
+    /\ s' = [s EXCEPT !.releaseReceipt = s.epoch]
 \* Best-effort wire cleanup cannot prevent the native release action above.
 SendLeave ==
     /\ s.pendingLeave # Empty /\ Len(s.network) < MaxMessages
@@ -357,11 +405,12 @@ ReceiveLeave(i) ==
            cancelPending == s.pendingEnter[m.peer] # Empty /\ accept
            notify == accept /\ s.entered[m.peer] # 0
        IN /\ (~notify \/ Len(s.notifications[m.peer]) < MaxMessages)
-          /\ (s' = [s EXCEPT !.network = Append(Remove(@, i),
-                    Packet(IF Strict THEN "LeaveAck" ELSE "Ack", m.peer, m.epoch, m.session)),
+          /\ (s' = [s EXCEPT !.network = IF ReceiptProtocol THEN Remove(@, i)
+                    ELSE Append(Remove(@, i), Packet(IF Strict THEN "LeaveAck" ELSE "Ack", m.peer, m.epoch, m.session)),
                !.entered[m.peer] = IF accept THEN 0 ELSE @,
                !.notifications[m.peer] = IF notify
-                   THEN Append(@, Packet("Left", m.peer, m.epoch, m.session)) ELSE @,
+                   THEN Append(@, Packet("Left", m.peer,
+                       IF ReceiptProtocol THEN s.entered[m.peer] ELSE m.epoch, m.session)) ELSE @,
                !.cancelled[m.peer] = IF Strict /\ accept /\ m.epoch > @ THEN m.epoch ELSE @,
                !.pendingEnter[m.peer] = IF cancelPending THEN Empty ELSE @,
                !.enterPC[m.peer] = IF cancelPending THEN "none" ELSE @,
@@ -403,7 +452,9 @@ FallbackAck == /\ s.phase = "fallback_command" /\ s.tvAvailable
 FallbackObserved ==
     /\ s.phase = "fallback_verify" /\ s.tvAvailable /\ s.tvActual = "linux"
     \* TV observation cannot read or wait on the native capture task implicitly.
-    /\ s' = [s EXCEPT !.phase = "idle", !.fallback = FALSE,
+    /\ s' = [s EXCEPT
+       !.phase = IF ReceiptProtocol /\ ~s.nativeConfirmed THEN "fallback_input" ELSE "idle",
+       !.fallback = FALSE,
        !.tvObserved = "linux", !.target = IF s.nativeOwner = "linux" THEN "linux" ELSE @,
        !.grantEpoch = 0, !.timer = 0]
 TVReconnect == /\ ~s.tvAvailable
@@ -485,7 +536,8 @@ SystemNext ==
                                \/ Drop(i) \/ Duplicate(i))
     \/ (\E h \in Hosts : ManualTV(h)) \/ ObserveManualTV
     \/ WakeReady \/ CommandAck \/ Grant \/ NativeGrab \/ HubCommit \/ SendEnter \/ RetryEnter \/ DaemonCommit
-    \/ NativeRelease \/ SendLeave \/ LeaveSendFailed \/ ServiceReleased
+    \/ NativeRelease \/ NativeCaptureReported \/ ConfirmAlreadyLocal
+    \/ SendLeave \/ LeaveSendFailed \/ ServiceReleased
     \/ SendReleaseAck
     \/ QueueRenew \/ QueueInput \/ FallbackAck \/ FallbackObserved \/ TVReconnect \/ TVDisconnect
     \/ Failure \/ Tick \/ Expire \/ UNCHANGED s
@@ -510,13 +562,34 @@ NoReturnWitness == ~s.sawReturn
 NoReentryWitness == ~s.sawReentry
 NoOtherPeerWitness == ~s.sawOtherPeer
 
+\* Safety-only quotient. These six fields feed only themselves or witness
+\* diagnostics, never an enabledness guard or a configured safety obligation.
+\* Keyboard/pointer readiness is read only as their conjunction by Ready;
+\* Readiness assigns both flags independently in one action, and BackendRestart
+\* sets both false. Thus every member has the same projected successors.
+\* Release serials are hidden only while their associated command/retry is
+\* absent. Every action making that command live assigns its serial afresh;
+\* an Ack for an absent retry leaves retry=0 regardless of the old serial.
+\* Do NOT use this view with the witness predicates or liveness configurations.
+SafetyView == <<pc,
+    [field \in DOMAIN s \ {"daemonOwner", "returnEpoch", "previousTarget",
+                            "sawReturn", "sawReentry", "sawOtherPeer"} |->
+       CASE field = "readiness" ->
+              [p \in Peers |-> s.readiness[p].keyboard /\ s.readiness[p].pointer]
+         [] field = "serviceSerial" ->
+              [p \in Peers |-> IF s.serviceReturn[p] = Empty THEN 0 ELSE s.serviceSerial[p]]
+         [] field = "retrySerial" ->
+              [p \in Peers |-> IF s.retry[p] = 0 THEN 0 ELSE s.retrySerial[p]]
+         [] field = "pendingAckSerial" -> IF s.pendingReleaseAck = Empty THEN 0 ELSE s.pendingAckSerial
+         [] OTHER -> s[field]]>>
+
 \* Witnesses are explicit source-action schedules from Init, never invented
 \* boundary states. They check reachability/property wiring, NOT all SystemNext
 \* interleavings. pc is a driver only and stays zero in the unrestricted Spec.
 WitnessPeer == "mac"
 WindowsWitnessPeer == "windows"
 OtherWitnessPeer == CHOOSE p \in Peers : p # WitnessPeer
-Drive(A) == A /\ pc' = pc + 1
+Drive(A) == (A /\ pc' = pc + 1) \/ (NativeCaptureReported /\ UNCHANGED pc)
 EpisodeSteps(n, p, e, i) ==
     CASE pc = n      -> HubContact(p)
       [] pc = n + 1  -> HubRetreat(p)
@@ -548,6 +621,9 @@ ReturnIntentSteps(n) ==
       [] pc = n + 7 -> MapNativeContact(WitnessPeer)
       [] pc = n + 8 -> ConsumeContact(WitnessPeer)
       [] OTHER -> FALSE
+\* The implemented wire has no Leave acknowledgment. Preserve the old driver
+\* step as stuttering for that mode, without inventing a production packet.
+DiscardLeaveReply(i) == IF ReceiptProtocol THEN UNCHANGED s ELSE Drop(i)
 CleanupSteps(n, i) ==
     CASE pc = n     -> Failure
       [] pc = n + 1 -> NativeRelease
@@ -555,7 +631,7 @@ CleanupSteps(n, i) ==
       [] pc = n + 3 -> ServiceReleased
       [] pc = n + 4 -> ReceiveLeave(i)
       [] pc = n + 5 -> RegisterReturn(WitnessPeer)
-      [] pc = n + 6 -> Drop(i)
+      [] pc = n + 6 -> DiscardLeaveReply(i)
       [] pc = n + 7 -> FallbackAck
       [] pc = n + 8 -> FallbackObserved
       [] OTHER -> FALSE
@@ -586,7 +662,7 @@ LeaveWitnessNext ==
           \/ (pc = 18 /\ Failure) \/ (pc = 19 /\ NativeRelease)
           \/ (pc = 20 /\ SendLeave) \/ (pc = 21 /\ ServiceReleased)
           \/ (pc = 22 /\ Duplicate(1)) \/ (pc = 23 /\ ReceiveLeave(2))
-          \/ (pc = 24 /\ Drop(2)) \/ (pc = 25 /\ RegisterReturn(WitnessPeer))
+          \/ (pc = 24 /\ DiscardLeaveReply(2)) \/ (pc = 25 /\ RegisterReturn(WitnessPeer))
           \/ (pc = 26 /\ FallbackAck) \/ (pc = 27 /\ FallbackObserved)
           \/ EpisodeSteps(28, WitnessPeer, 2, 2) \/ (pc = 46 /\ ReceiveLeave(1)))
     \/ (pc = 47 /\ UNCHANGED vars)
@@ -640,7 +716,7 @@ ReturnWitnessNext ==
         \/ (pc = 27 /\ SendReturn(WitnessPeer)) \/ (pc = 28 /\ ReceiveReturn(1))
         \/ (pc = 29 /\ NativeRelease) \/ (pc = 30 /\ SendLeave)
         \/ (pc = 31 /\ ServiceReleased) \/ (pc = 32 /\ ReceiveLeave(1))
-        \/ (pc = 33 /\ RegisterReturn(WitnessPeer)) \/ (pc = 34 /\ Drop(1))
+        \/ (pc = 33 /\ RegisterReturn(WitnessPeer)) \/ (pc = 34 /\ DiscardLeaveReply(1))
         \/ (pc = 35 /\ SendReleaseAck) \/ (pc = 36 /\ ReceiveReleaseAck(1))
         \/ (pc = 37 /\ FallbackAck) \/ (pc = 38 /\ FallbackObserved))
     \/ (pc = 39 /\ UNCHANGED vars)
@@ -661,18 +737,26 @@ RecoveryInit ==
     /\ pc = 0
     /\ \E p \in Peers, tv \in BOOLEAN, native \in BOOLEAN :
        s = [InitialRecord EXCEPT !.epoch = 1, !.target = p, !.phase = "deferred",
+            !.nativeConfirmed = FALSE,
             !.nativeOwner = p, !.daemonOwner = "linux", !.releasing = TRUE,
             !.fallback = TRUE, !.tvAvailable = tv, !.nativeReleaseAvailable = native,
             !.tvActual = p, !.tvObserved = p, !.previousTarget = p]
+UngrabbedRecoveryInit ==
+    /\ pc = 0
+    /\ s = [InitialRecord EXCEPT !.epoch = 1, !.target = "mac", !.phase = "fallback_command",
+             !.nativeConfirmed = FALSE, !.fallback = TRUE, !.tvActual = "mac", !.tvObserved = "mac"]
 NativeRecovers == /\ ~s.nativeReleaseAvailable
                   /\ s' = [s EXCEPT !.nativeReleaseAvailable = TRUE]
 RecoveryNext ==
-    /\ NativeRelease \/ SendLeave \/ LeaveSendFailed \/ ServiceReleased \/ FallbackAck \/ FallbackObserved
+    /\ NativeRelease \/ NativeCaptureReported \/ ConfirmAlreadyLocal
+         \/ SendLeave \/ LeaveSendFailed \/ ServiceReleased \/ FallbackAck \/ FallbackObserved
          \/ TVReconnect \/ NativeRecovers \/ UNCHANGED s
     /\ UNCHANGED pc
 RecoverySpec == RecoveryInit /\ [][RecoveryNext]_vars
     /\ WF_vars(NativeRecovers /\ UNCHANGED pc)
     /\ WF_vars(NativeRelease /\ UNCHANGED pc)
+    /\ WF_vars(NativeCaptureReported /\ UNCHANGED pc)
+    /\ WF_vars(ConfirmAlreadyLocal /\ UNCHANGED pc)
     /\ WF_vars(TVReconnect /\ UNCHANGED pc)
     /\ WF_vars((SendLeave \/ LeaveSendFailed) /\ UNCHANGED pc)
     /\ WF_vars(ServiceReleased /\ UNCHANGED pc)

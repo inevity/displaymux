@@ -1,6 +1,6 @@
 use crate::domain::{
-    ActiveSession, EnterRequest, GrantIdentity, Host, LeaseIdentity, PeerReadiness, ProtocolPhase,
-    ProtocolState, RequestStatus, SignalObservation, TvMode, WsState,
+    ActiveSession, EnterRequest, GrantIdentity, Host, LeaseIdentity, NativeCaptureFence,
+    PeerReadiness, ProtocolPhase, ProtocolState, RequestStatus, SignalObservation, TvMode, WsState,
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -72,6 +72,9 @@ pub enum Event {
         lease_epoch: u64,
         peer_session_epoch: u64,
     },
+    NativeCaptureReleased {
+        fence: NativeCaptureFence,
+    },
     MultiViewRequested {
         enabled: bool,
     },
@@ -104,6 +107,7 @@ impl Event {
             Self::Commit { .. } => "commit",
             Self::Cancel { .. } => "cancel",
             Self::Renew { .. } => "renew",
+            Self::NativeCaptureReleased { .. } => "native_capture_released",
             Self::MultiViewRequested { .. } => "multiview_requested",
             Self::MultiViewAcknowledged { .. } => "multiview_acknowledged",
             Self::SubscriptionObserved { .. } => "subscription_observed",
@@ -311,6 +315,13 @@ pub fn apply(
 
             next.manual_recovery_target = None;
             next.request_epoch = next.request_epoch.saturating_add(1);
+            // Fence receipts as soon as a new transaction is accepted, including
+            // its pre-grant stages, so an old duplicate cannot cancel it.
+            next.native_capture_fence.generation = next
+                .native_capture_fence
+                .generation
+                .checked_add(1)
+                .expect("native capture generation exhausted");
             let request_epoch = next.request_epoch;
             let mut request = EnterRequest {
                 request_id,
@@ -524,7 +535,7 @@ pub fn apply(
                 next.observation_in_flight = None;
                 if target == next.server_host {
                     next.active_session = None;
-                    next.phase = ProtocolPhase::Idle;
+                    next.phase = local_idle_phase(&next);
                     next.next_signal_poll_ms = None;
                 } else {
                     next.active_session = Some(ActiveSession {
@@ -583,7 +594,7 @@ pub fn apply(
                 if tv_may_have_changed {
                     begin_fallback(&mut next, &mut effects, now_ms, timing, &reason);
                 } else {
-                    next.phase = ProtocolPhase::Idle;
+                    next.phase = local_idle_phase(&next);
                     next.phase_deadline_ms = None;
                 }
             }
@@ -594,17 +605,21 @@ pub fn apply(
             lease_epoch,
             peer_session_epoch,
         } => {
-            let valid = next.active_session.as_ref().is_some_and(|session| {
+            let identity_matches = next.active_session.as_ref().is_some_and(|session| {
                 session.request_id == request_id
                     && session.lease.lease_id == lease_id
                     && session.lease.lease_epoch == lease_epoch
                     && session.lease.peer_session_epoch == peer_session_epoch
-                    && next
-                        .peers
-                        .get(&session.target)
-                        .is_some_and(|peer| peer.bundle_ready(peer_session_epoch))
             });
-            if !valid {
+            if !identity_matches {
+                return Err(ProtocolError::StaleIdentity);
+            }
+            let session = next.active_session.as_ref().expect("matched identity");
+            if !next
+                .peers
+                .get(&session.target)
+                .is_some_and(|peer| peer.bundle_ready(peer_session_epoch))
+            {
                 begin_active_session_failure_fallback(
                     &mut next,
                     &mut effects,
@@ -618,6 +633,24 @@ pub fn apply(
             let expires = now_ms.saturating_add(timing.lease_ms);
             session.renewed_until_ms = expires;
             session.lease.expires_at_ms = expires;
+        }
+        Event::NativeCaptureReleased { fence } => {
+            if fence != next.native_capture_fence {
+                return Err(ProtocolError::StaleIdentity);
+            }
+            next.native_capture_local = true;
+            if next.active_session.is_some() || next.active_request.is_some() {
+                begin_fallback(
+                    &mut next,
+                    &mut effects,
+                    now_ms,
+                    timing,
+                    "native_capture_released",
+                );
+            } else if next.phase == ProtocolPhase::FallbackInputPending {
+                next.phase = ProtocolPhase::Idle;
+                next.fallback_reason = None;
+            }
         }
         Event::MultiViewRequested { enabled } => {
             if !next.ready() {
@@ -743,7 +776,7 @@ pub fn apply(
                     request.reason = Some("request_deadline".to_string());
                     next.archive_request(request);
                     if waking {
-                        next.phase = ProtocolPhase::Idle;
+                        next.phase = local_idle_phase(&next);
                         next.phase_deadline_ms = None;
                     } else {
                         begin_fallback_with_restore(
@@ -899,6 +932,9 @@ fn issue_grant(state: &mut ProtocolState, now_ms: u64, timing: ProtocolTiming) {
     state.grant_epoch = state.grant_epoch.saturating_add(1);
     let request = state.active_request.as_mut().expect("active request");
     let target = request.target;
+    if target != state.server_host {
+        state.native_capture_local = false;
+    }
     let switch_epoch = request.switch_epoch.expect("switch epoch");
     let expires_at_ms = now_ms
         .saturating_add(timing.grant_ms)
@@ -974,7 +1010,7 @@ fn begin_fallback_with_restore(
         state.phase_deadline_ms = None;
     } else {
         state.fallback_reason = None;
-        state.phase = ProtocolPhase::Idle;
+        state.phase = local_idle_phase(state);
         state.phase_deadline_ms = None;
     }
 }
@@ -1018,7 +1054,7 @@ fn finish_fallback(state: &mut ProtocolState) {
     release_to_server(state);
     state.fallback_required = false;
     state.fallback_reason = None;
-    state.phase = ProtocolPhase::Idle;
+    state.phase = local_idle_phase(state);
     state.phase_deadline_ms = None;
     state.observation_in_flight = None;
     state.next_signal_poll_ms = None;
@@ -1041,7 +1077,7 @@ fn accept_manual_display(state: &mut ProtocolState) {
     state.fallback_required = false;
     state.fallback_reason = None;
     state.pending_multiview = None;
-    state.phase = ProtocolPhase::Idle;
+    state.phase = local_idle_phase(state);
     state.phase_deadline_ms = None;
     state.observation_in_flight = None;
     state.next_signal_poll_ms = None;
@@ -1071,9 +1107,18 @@ fn record_verified_switch(state: &mut ProtocolState, target: Host) {
 }
 
 fn release_to_server(state: &mut ProtocolState) {
+    // Revoke remote authorization. Native completion is a separate receipt.
     state.keyboard_owner = state.server_host;
     state.pointer_owner = state.server_host;
     state.active_session = None;
+}
+
+fn local_idle_phase(state: &ProtocolState) -> ProtocolPhase {
+    if state.native_capture_local {
+        ProtocolPhase::Idle
+    } else {
+        ProtocolPhase::FallbackInputPending
+    }
 }
 
 fn store_observation(
@@ -1176,7 +1221,7 @@ fn complete_multiview_observation(
     }
     if enabled {
         state.pending_multiview = None;
-        state.phase = ProtocolPhase::Idle;
+        state.phase = local_idle_phase(state);
         state.phase_deadline_ms = None;
     } else {
         begin_fallback(
@@ -1225,6 +1270,7 @@ mod tests {
 
     fn synchronized_with_limit(retained_request_limit: usize) -> ProtocolState {
         let state = ProtocolState::new(Host::Controller, retained_request_limit);
+        let state = confirm_native_release(state, 0);
         apply(
             &state,
             Event::TransportSynchronized {
@@ -1245,6 +1291,7 @@ mod tests {
             32,
             [Host::Controller, Host::Right],
         );
+        let state = confirm_native_release(state, 0);
         apply(
             &state,
             Event::TransportSynchronized {
@@ -1253,6 +1300,18 @@ mod tests {
                 signals: signals(Host::Controller),
             },
             1,
+            TIMING,
+        )
+        .unwrap()
+        .next
+    }
+
+    fn confirm_native_release(state: ProtocolState, now_ms: u64) -> ProtocolState {
+        let fence = state.native_capture_fence.clone();
+        apply(
+            &state,
+            Event::NativeCaptureReleased { fence },
+            now_ms,
             TIMING,
         )
         .unwrap()
@@ -1381,6 +1440,97 @@ mod tests {
         assert_eq!(state.pointer_owner, Host::Controller);
         assert!(state.fallback_required);
         assert!(!state.ready());
+        let displayed = apply(
+            &state,
+            Event::TransportSynchronized {
+                mode: TvMode::Fullscreen,
+                input: Some(Host::Controller),
+                signals: signals(Host::Controller),
+            },
+            1,
+            TIMING,
+        )
+        .unwrap()
+        .next;
+        assert_eq!(displayed.phase, ProtocolPhase::FallbackInputPending);
+        assert!(!displayed.native_capture_local);
+        assert!(!displayed.ready());
+        assert!(confirm_native_release(displayed, 2).ready());
+    }
+
+    #[test]
+    fn old_release_receipts_cannot_cancel_a_new_transaction_or_a_restarted_controller() {
+        let state = ready_peer(&synchronized(), Host::Right, 11);
+        let old_fence = state.native_capture_fence.clone();
+        let preparing = create_mac(&state).unwrap().next;
+        assert!(matches!(
+            apply(
+                &preparing,
+                Event::NativeCaptureReleased {
+                    fence: old_fence.clone()
+                },
+                11,
+                TIMING
+            ),
+            Err(ProtocolError::StaleIdentity)
+        ));
+        let mut restarted = ProtocolState::new(Host::Controller, 32);
+        restarted.native_capture_fence.session_id = format!("{}-restarted", old_fence.session_id);
+        assert!(matches!(
+            apply(
+                &restarted,
+                Event::NativeCaptureReleased { fence: old_fence },
+                11,
+                TIMING
+            ),
+            Err(ProtocolError::StaleIdentity)
+        ));
+    }
+
+    #[test]
+    fn fallback_display_confirmation_precedes_and_waits_for_native_release() {
+        let remote = remote_owned();
+        let fallback = apply(
+            &remote,
+            Event::Cancel {
+                request_id: remote.active_session.as_ref().unwrap().request_id.clone(),
+                reason: "return".to_string(),
+            },
+            40,
+            TIMING,
+        )
+        .unwrap()
+        .next;
+        let verifying = acknowledge_switch(&fallback, 41);
+        let displayed = apply(
+            &verifying,
+            Event::Observation {
+                switch_epoch: verifying.switch_epoch,
+                mode: TvMode::Fullscreen,
+                input: Some(Host::Controller),
+                signals: signals(Host::Controller),
+            },
+            42,
+            TIMING,
+        )
+        .unwrap()
+        .next;
+        assert_eq!(displayed.phase, ProtocolPhase::FallbackInputPending);
+        assert!(!displayed.ready());
+        let local = confirm_native_release(displayed, 43);
+        assert_eq!(local.phase, ProtocolPhase::Idle);
+        assert!(local.ready());
+        let duplicate = apply(
+            &local,
+            Event::NativeCaptureReleased {
+                fence: local.native_capture_fence.clone(),
+            },
+            44,
+            TIMING,
+        )
+        .unwrap();
+        assert_eq!(duplicate.next, local);
+        assert!(duplicate.effects.is_empty());
     }
 
     #[test]
@@ -1457,8 +1607,13 @@ mod tests {
         assert!(released.effects.is_empty());
         assert_eq!(released.next.keyboard_owner, Host::Controller);
         assert_eq!(released.next.pointer_owner, Host::Controller);
-        assert_eq!(released.next.phase, ProtocolPhase::Idle);
+        assert_eq!(released.next.phase, ProtocolPhase::FallbackInputPending);
+        assert!(!released.next.ready());
         assert!(!released.next.fallback_required);
+        assert_eq!(
+            confirm_native_release(released.next, 31).phase,
+            ProtocolPhase::Idle
+        );
     }
 
     #[test]
@@ -1516,6 +1671,7 @@ mod tests {
     #[test]
     fn synchronized_manual_display_choice_is_not_overridden() {
         let state = ProtocolState::new(Host::Controller, 32);
+        let state = confirm_native_release(state, 0);
         let transition = apply(
             &state,
             Event::TransportSynchronized {
@@ -2378,7 +2534,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_renewal_and_active_readiness_loss_fail_local() {
+    fn stale_renewal_preserves_current_visit_and_readiness_loss_revokes_it() {
         let remote = remote_owned();
         let session = remote.active_session.as_ref().unwrap();
         let invalid_renewal = apply(
@@ -2391,13 +2547,8 @@ mod tests {
             },
             40,
             TIMING,
-        )
-        .unwrap();
-        assert_eq!(invalid_renewal.next.keyboard_owner, Host::Controller);
-        assert_eq!(
-            invalid_renewal.next.fallback_reason.as_deref(),
-            Some("lease_renewal_rejected")
         );
+        assert!(matches!(invalid_renewal, Err(ProtocolError::StaleIdentity)));
 
         let readiness_lost = apply(
             &remote,
@@ -2453,6 +2604,9 @@ mod tests {
         )
         .unwrap()
         .next;
+        assert_eq!(recovered.phase, ProtocolPhase::FallbackInputPending);
+        assert!(!recovered.ready());
+        let recovered = confirm_native_release(recovered, 42);
         assert_eq!(recovered.phase, ProtocolPhase::Idle);
         assert!(!recovered.fallback_required);
         assert_eq!(recovered.manual_recovery_target, Some(Host::Right));

@@ -495,15 +495,18 @@ mod tests {
         }
     }
 
+    fn native_local_state() -> ProtocolState {
+        let state = ProtocolState::new(Host::Controller, 32);
+        let fence = state.native_capture_fence.clone();
+        protocol::apply(&state, Event::NativeCaptureReleased { fence }, 0, TIMING)
+            .unwrap()
+            .next
+    }
+
     fn remote_owned_state() -> ProtocolState {
-        let synchronized = protocol::apply(
-            &ProtocolState::new(Host::Controller, 32),
-            synchronized_event(),
-            1,
-            TIMING,
-        )
-        .unwrap()
-        .next;
+        let synchronized = protocol::apply(&native_local_state(), synchronized_event(), 1, TIMING)
+            .unwrap()
+            .next;
         let ready = protocol::apply(
             &synchronized,
             Event::PeerReadinessUpdated {
@@ -587,7 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn publishes_coherent_snapshot_after_transition() {
-        let (handle, _, task) = spawn(ProtocolState::new(Host::Controller, 32), TIMING, 4, 2);
+        let (handle, _, task) = spawn(native_local_state(), TIMING, 4, 2);
         let snapshot = handle.apply_safety(synchronized_event()).await.unwrap();
         assert!(snapshot.ready());
         assert_eq!(snapshot.keyboard_owner, snapshot.pointer_owner);
@@ -597,8 +600,7 @@ mod tests {
 
     #[tokio::test]
     async fn effect_channel_is_bounded_and_observable() {
-        let (handle, mut effects, task) =
-            spawn(ProtocolState::new(Host::Controller, 32), TIMING, 1, 1);
+        let (handle, mut effects, task) = spawn(native_local_state(), TIMING, 1, 1);
         handle.apply_safety(synchronized_event()).await.unwrap();
         handle
             .apply_safety(Event::PeerReadinessUpdated {
@@ -656,12 +658,16 @@ mod tests {
             })
             .unwrap();
 
-        let snapshot = response_rx.await.unwrap().unwrap();
+        assert!(matches!(
+            response_rx.await.unwrap(),
+            Err(ProtocolError::StaleIdentity)
+        ));
+        let snapshot = handle.snapshot();
         assert_eq!(snapshot.keyboard_owner, Host::Controller);
         assert_eq!(snapshot.pointer_owner, Host::Controller);
         assert_eq!(
             snapshot.fallback_reason.as_deref(),
-            Some("lease_renewal_rejected")
+            Some("active_lease_expired")
         );
         task.abort();
     }
