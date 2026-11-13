@@ -174,8 +174,15 @@ impl InputCapture {
 
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
-        self.pressed_keys.clear();
-        self.capture.release().await
+        self.release_and_take_pressed_keys().await.map(|_| ())
+    }
+
+    /// Retain the forwarded-key ledger until native release succeeds.
+    pub async fn release_and_take_pressed_keys(
+        &mut self,
+    ) -> Result<HashSet<scancode::Linux>, CaptureError> {
+        self.capture.release().await?;
+        Ok(std::mem::take(&mut self.pressed_keys))
     }
 
     /// Resume capture immediately when the backend can prove the pointer is

@@ -10,7 +10,7 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_proto::ProtoEvent;
+use lan_mouse_proto::{Ownership, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_local};
@@ -123,6 +123,9 @@ impl Capture {
         let cancellation_token = CancellationToken::new();
         let gate = Rc::new(RefCell::new(CaptureGate::default()));
         let capture_task = CaptureTask {
+            source_epoch: rand::random::<u64>().max(1),
+            active_ownership: None,
+            released_ownership: None,
             diagnostic_active_lease_epoch: None,
             active_peer_session_epoch: None,
             active_client: None,
@@ -183,6 +186,9 @@ impl Capture {
     }
 
     pub(crate) fn release_with_completion(&self, completion: oneshot::Sender<bool>) {
+        if completion.is_closed() {
+            return;
+        }
         self.request_release(Some(completion));
     }
 
@@ -242,6 +248,9 @@ macro_rules! debounce {
 }
 
 struct CaptureTask {
+    source_epoch: u64,
+    active_ownership: Option<Ownership>,
+    released_ownership: Option<(CaptureHandle, Ownership)>,
     // Diagnostic identity only; the gate remains the authorization authority.
     diagnostic_active_lease_epoch: Option<u64>,
     active_peer_session_epoch: Option<u64>,
@@ -377,12 +386,16 @@ impl CaptureTask {
 
                     match event {
                         // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) => {
+                        ProtoEvent::Ack { ownership }
+                            if self.active_client == Some(handle)
+                                && self.active_ownership == Some(ownership) => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
                         }
                         // client disconnected
-                        ProtoEvent::Leave(_) => {
+                        ProtoEvent::Leave { ownership }
+                            if self.active_client == Some(handle)
+                                && self.active_ownership == Some(ownership) => {
                             log::info!("releasing capture: left remote client device region");
                             self.release_capture(capture, CaptureReleaseReason::PeerLeft)
                                 .await?;
@@ -411,26 +424,31 @@ impl CaptureTask {
                                 .send(ICaptureEvent::PeerReadiness(handle))
                                 .expect("channel closed");
                         }
-                        ProtoEvent::ReleaseRequest { release_epoch } => {
+                        ProtoEvent::ReleaseRequest { ownership, release_epoch } => {
+                            let active = self.active_client == Some(handle)
+                                && self.active_ownership == Some(ownership);
+                            if !active && self.released_ownership != Some((handle, ownership)) {
+                                continue;
+                            }
                             log::info!(
                                 "releasing capture for peer request epoch {release_epoch}"
                             );
-                            if self.active_client == Some(handle) {
+                            if active {
                                 self.event_tx
                                     .send(ICaptureEvent::PeerReleaseStarted {
                                         handle,
                                         release_epoch,
                                     })
                                     .expect("channel closed");
+                                self.release_capture(
+                                    capture,
+                                    CaptureReleaseReason::PeerReleaseRequested,
+                                )
+                                .await?;
                             }
-                            self.release_capture(
-                                capture,
-                                CaptureReleaseReason::PeerReleaseRequested,
-                            )
-                            .await?;
                             if let Err(error) = self
                                 .conn
-                                .send(ProtoEvent::ReleaseAck { release_epoch }, handle)
+                                .send(ProtoEvent::ReleaseAck { ownership, release_epoch }, handle)
                                 .await
                             {
                                 log::warn!(
@@ -444,6 +462,9 @@ impl CaptureTask {
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
                     CaptureRequest::Release(completion) => {
+                        if completion.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                            continue;
+                        }
                         self.gate.borrow_mut().clear();
                         let result = self
                             .release_capture(capture, CaptureReleaseReason::ServiceRequested)
@@ -571,6 +592,11 @@ impl CaptureTask {
 
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
+            self.active_ownership = Some(Ownership {
+                source_epoch: self.source_epoch,
+                receiver_epoch: permit.peer_session_epoch,
+                lease_epoch: permit.lease_epoch,
+            });
             self.active_peer_session_epoch = Some(permit.peer_session_epoch);
             self.diagnostic_active_lease_epoch = Some(permit.lease_epoch);
             tracing::info!(
@@ -589,14 +615,24 @@ impl CaptureTask {
         }
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
+        let ownership = self.active_ownership.expect("active capture ownership");
 
         let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Begin => ProtoEvent::Enter {
+                position: opposite_pos,
+                ownership,
+            },
             CaptureEvent::EdgeRetreated => unreachable!("retreat handled before capture routing"),
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
+                State::WaitingForAck => ProtoEvent::Enter {
+                    position: opposite_pos,
+                    ownership,
+                },
+                State::Sending => ProtoEvent::Input {
+                    event: e,
+                    ownership,
+                },
             },
         };
 
@@ -625,20 +661,19 @@ impl CaptureTask {
             peer_session_epoch = ?self.active_peer_session_epoch,
             "Capture release requested"
         );
-        self.diagnostic_active_lease_epoch = None;
-        let released_handle = self.active_client.take();
-        let pressed_keys = if released_handle.is_some() {
-            capture.take_pressed_keys()
-        } else {
-            Default::default()
-        };
-
+        let released_handle = self.active_client;
+        let ownership = self.active_ownership;
         // Local keyboard and pointer ownership must be restored before any
         // network cleanup can block or fail.
-        capture.release().await?;
+        let pressed_keys = capture.release_and_take_pressed_keys().await?;
+        self.active_client = None;
+        self.active_ownership = None;
+        self.diagnostic_active_lease_epoch = None;
 
         // If we had an active client, notify it after local release.
         if let Some(handle) = released_handle {
+            let ownership = ownership.expect("active capture ownership");
+            self.released_ownership = Some((handle, ownership));
             self.active_peer_session_epoch = None;
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
@@ -651,11 +686,14 @@ impl CaptureTask {
             // mods until its watchdog times out (1+ s) or our Leave
             // arrives — and Leave can be lost over UDP/DTLS.
             for key in pressed_keys {
-                let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
-                    time: 0,
-                    key: key as u32,
-                    state: 0,
-                }));
+                let key_up = ProtoEvent::Input {
+                    ownership,
+                    event: Event::Keyboard(KeyboardEvent::Key {
+                        time: 0,
+                        key: key as u32,
+                        state: 0,
+                    }),
+                };
                 if let Err(e) = self.conn.send(key_up, handle).await {
                     log::warn!("failed to send key-up to client {handle}: {e}");
                 }
@@ -665,18 +703,25 @@ impl CaptureTask {
             // updated by KeyboardEvent::Modifiers, distinct from the
             // pressed_keys set drained above. Without this, an
             // already-locked CapsLock would survive the release.
-            let mods_zero = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Modifiers {
-                depressed: 0,
-                latched: 0,
-                locked: 0,
-                group: 0,
-            }));
+            let mods_zero = ProtoEvent::Input {
+                ownership,
+                event: Event::Keyboard(KeyboardEvent::Modifiers {
+                    depressed: 0,
+                    latched: 0,
+                    locked: 0,
+                    group: 0,
+                }),
+            };
             if let Err(e) = self.conn.send(mods_zero, handle).await {
                 log::warn!("failed to reset modifiers on client {handle}: {e}");
             }
 
             log::info!("sending Leave event to client {handle}");
-            if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
+            if let Err(e) = self
+                .conn
+                .send(ProtoEvent::Leave { ownership }, handle)
+                .await
+            {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }

@@ -3,6 +3,7 @@ use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     net::SocketAddr,
     rc::Rc,
@@ -11,10 +12,10 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
-    sync::Mutex as AsyncMutex,
     task::{JoinHandle, spawn_local},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use webrtc_dtls::{
     config::{ClientAuthType::RequireAnyClientCert, Config, ExtendedMasterSecretType},
     conn::DTLSConn,
@@ -40,16 +41,19 @@ pub(crate) enum ListenEvent {
     Msg {
         event: ProtoEvent,
         addr: SocketAddr,
+        connection_id: u64,
     },
     Accept {
         addr: SocketAddr,
         fingerprint: String,
+        connection_id: u64,
     },
     Rejected {
         fingerprint: String,
     },
     Disconnected {
         addr: SocketAddr,
+        connection_id: u64,
     },
 }
 
@@ -57,9 +61,38 @@ pub(crate) struct LanMouseListener {
     listen_rx: Receiver<ListenEvent>,
     listen_tx: Sender<ListenEvent>,
     listen_task: JoinHandle<()>,
-    conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
+    shutdown: CancellationToken,
+    conns: Rc<RefCell<HashMap<SocketAddr, IncomingConnection>>>,
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
+}
+
+struct IncomingConnection {
+    id: u64,
+    conn: ArcConn,
+    fingerprint: String,
+    reader: JoinHandle<()>,
+    cancellation: CancellationToken,
+}
+
+impl Drop for IncomingConnection {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        self.reader.abort();
+    }
+}
+
+impl IncomingConnection {
+    async fn close(mut self) {
+        self.cancellation.cancel();
+        self.reader.abort();
+        let _ = (&mut self.reader).await;
+        match timeout(LISTENER_SEND_TIMEOUT, self.conn.close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Incoming DTLS close failed"),
+            Err(_) => tracing::warn!("Incoming DTLS close timed out"),
+        }
+    }
 }
 
 type VerifyPeerCertificateFn = Arc<
@@ -117,30 +150,49 @@ impl LanMouseListener {
         let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
         let mut listener = listen(listen_addr, cfg.clone()).await?;
 
-        let conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>> =
-            Rc::new(AsyncMutex::new(Vec::new()));
+        let conns = Rc::new(RefCell::new(
+            HashMap::<SocketAddr, IncomingConnection>::new(),
+        ));
 
         let conns_clone = conns.clone();
+        let shutdown = CancellationToken::new();
         let listen_task: JoinHandle<()> = {
             let listen_tx = listen_tx.clone();
             let connection_attempts = connection_attempts.clone();
+            let shutdown = shutdown.clone();
             spawn_local(async move {
+                let mut next_connection_id = 0_u64;
                 loop {
                     let sleep = tokio::time::sleep(Duration::from_secs(2));
                     tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
                         /* workaround for https://github.com/webrtc-rs/webrtc/issues/614 */
                         _ = sleep => continue,
                         c = listener.accept() => match c {
                             Ok((conn, addr)) => {
                                 log::info!("dtls client connected, ip: {addr}");
-                                let mut conns = conns_clone.lock().await;
-                                conns.push((addr, conn.clone()));
                                 let dtls_conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
                                 let certs = dtls_conn.connection_state().await.peer_certificates;
                                 let cert = certs.first().expect("cert");
                                 let fingerprint = crypto::generate_fingerprint(cert);
-                                listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
-                                spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone()));
+                                next_connection_id = next_connection_id.checked_add(1).expect("connection identity exhausted");
+                                let connection_id = next_connection_id;
+                                let cancellation = CancellationToken::new();
+                                let reader = spawn_local(read_loop(addr, connection_id, conn.clone(), listen_tx.clone(), cancellation.clone()));
+                                let previous = conns_clone.borrow_mut().insert(addr, IncomingConnection {
+                                    id: connection_id,
+                                    conn,
+                                    fingerprint: fingerprint.clone(),
+                                    reader,
+                                    cancellation,
+                                });
+                                if listen_tx.send(ListenEvent::Accept { addr, fingerprint, connection_id }).is_err() {
+                                    break;
+                                }
+                                if let Some(previous) = previous {
+                                    previous.close().await;
+                                }
                             },
                             Err(e) => {
                                 if let Error::Std(ref e) = e {
@@ -162,11 +214,11 @@ impl LanMouseListener {
                             }
                         },
                         port = request_port_change_rx.recv() => {
-                            let port = port.expect("channel closed");
+                            let Some(port) = port else { break; };
                             let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
                             match listen(listen_addr, cfg.clone()).await {
                                 Ok(new_listener) => {
-                                    let _ = listener.close().await;
+                                    let _ = timeout(LISTENER_SEND_TIMEOUT, listener.close()).await;
                                     listener = new_listener;
                                     port_changed_tx.send(Ok(port)).expect("channel closed");
                                 }
@@ -178,6 +230,15 @@ impl LanMouseListener {
                         },
                     };
                 }
+                let connections = std::mem::take(&mut *conns_clone.borrow_mut());
+                for (_, connection) in connections {
+                    connection.close().await;
+                }
+                match timeout(LISTENER_SEND_TIMEOUT, listener.close()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(%error, "DTLS listener close failed"),
+                    Err(_) => tracing::warn!("DTLS listener close timed out"),
+                }
             })
         };
 
@@ -186,6 +247,7 @@ impl LanMouseListener {
             listen_rx,
             listen_tx,
             listen_task,
+            shutdown,
             port_changed,
             request_port_change,
         })
@@ -200,10 +262,11 @@ impl LanMouseListener {
     }
 
     pub(crate) async fn terminate(&mut self) {
-        self.listen_task.abort();
-        let conns = self.conns.lock().await;
-        for (_, conn) in conns.iter() {
-            let _ = conn.close().await;
+        self.shutdown.cancel();
+        let _ = (&mut self.listen_task).await;
+        let conns = std::mem::take(&mut *self.conns.borrow_mut());
+        for (_, conn) in conns {
+            conn.close().await;
         }
         self.listen_tx.close();
     }
@@ -213,32 +276,40 @@ impl LanMouseListener {
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
         let conn = self
             .conns
-            .lock()
-            .await
-            .iter()
-            .find(|(candidate, _)| *candidate == addr)
-            .map(|(_, conn)| conn.clone());
-        if let Some(conn) = conn {
+            .borrow()
+            .get(&addr)
+            .map(|connection| (connection.id, connection.conn.clone()));
+        if let Some((connection_id, conn)) = conn {
             match timeout(LISTENER_SEND_TIMEOUT, conn.send(&buf[..len])).await {
                 Ok(Ok(_)) => return true,
                 Ok(Err(error)) => log::warn!("reply to {addr} failed: {error}"),
                 Err(_) => log::warn!("reply to {addr} timed out"),
             }
+            self.disconnect(addr, connection_id).await;
         }
         false
     }
 
-    pub(crate) async fn disconnect(&self, addr: SocketAddr) {
-        let conns = self
-            .conns
-            .lock()
-            .await
-            .iter()
-            .filter(|(candidate, _)| *candidate == addr)
-            .map(|(_, conn)| conn.clone())
-            .collect::<Vec<_>>();
-        for conn in conns {
-            let _ = conn.close().await;
+    pub(crate) async fn disconnect(&self, addr: SocketAddr, connection_id: u64) {
+        let connection = {
+            let mut conns = self.conns.borrow_mut();
+            if conns
+                .get(&addr)
+                .is_none_or(|connection| connection.id != connection_id)
+            {
+                return;
+            }
+            conns.remove(&addr)
+        };
+        if let Some(connection) = connection {
+            let connection_id = connection.id;
+            connection.close().await;
+            // Explicit removal must still publish the lifecycle event. It is
+            // accepted only while no replacement occupies this address.
+            let _ = self.listen_tx.send(ListenEvent::Disconnected {
+                addr,
+                connection_id,
+            });
         }
     }
 
@@ -246,37 +317,32 @@ impl LanMouseListener {
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
         let conns = self
             .conns
-            .lock()
-            .await
+            .borrow()
             .iter()
-            .map(|(_, conn)| conn.clone())
+            .map(|(&addr, connection)| (addr, connection.id, connection.conn.clone()))
             .collect::<Vec<_>>();
-        for conn in conns {
+        for (addr, connection_id, conn) in conns {
             match timeout(LISTENER_SEND_TIMEOUT, conn.send(&buf[..len])).await {
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => continue,
                 Ok(Err(error)) => log::warn!("readiness broadcast failed: {error}"),
                 Err(_) => log::warn!("readiness broadcast timed out"),
             }
+            self.disconnect(addr, connection_id).await;
         }
     }
 
     pub(crate) async fn get_certificate_fingerprint(&self, addr: SocketAddr) -> Option<String> {
-        if let Some(conn) = self
-            .conns
-            .lock()
-            .await
-            .iter()
-            .find(|(a, _)| *a == addr)
-            .map(|(_, c)| c.clone())
-        {
-            let conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
-            let certs = conn.connection_state().await.peer_certificates;
-            let cert = certs.first()?;
-            let fingerprint = crypto::generate_fingerprint(cert);
-            Some(fingerprint)
-        } else {
-            None
-        }
+        self.conns
+            .borrow()
+            .get(&addr)
+            .map(|connection| connection.fingerprint.clone())
+    }
+
+    pub(crate) fn is_current(&self, addr: SocketAddr, connection_id: u64) -> bool {
+        self.conns
+            .borrow()
+            .get(&addr)
+            .is_some_and(|connection| connection.id == connection_id)
     }
 }
 
@@ -287,23 +353,90 @@ impl Stream for LanMouseListener {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.listen_rx.poll_next_unpin(cx)
+        loop {
+            let event = std::task::ready!(self.listen_rx.poll_next_unpin(cx));
+            let Some(event) = event else {
+                return std::task::Poll::Ready(None);
+            };
+            match &event {
+                ListenEvent::Msg {
+                    addr,
+                    connection_id,
+                    ..
+                }
+                | ListenEvent::Accept {
+                    addr,
+                    connection_id,
+                    ..
+                } => {
+                    if !self.is_current(*addr, *connection_id) {
+                        continue;
+                    }
+                }
+                ListenEvent::Disconnected {
+                    addr,
+                    connection_id,
+                } => {
+                    if self
+                        .conns
+                        .borrow()
+                        .get(addr)
+                        .is_some_and(|connection| connection.id != *connection_id)
+                    {
+                        continue;
+                    }
+                    let connection = self.conns.borrow_mut().remove(addr);
+                    if let Some(connection) = connection {
+                        spawn_local(connection.close());
+                    }
+                }
+                ListenEvent::Rejected { .. } => {}
+            }
+            return std::task::Poll::Ready(Some(event));
+        }
+    }
+}
+
+impl Drop for LanMouseListener {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        for connection in self.conns.borrow().values() {
+            connection.cancellation.cancel();
+            connection.reader.abort();
+        }
     }
 }
 
 async fn read_loop(
-    conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
     addr: SocketAddr,
+    connection_id: u64,
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
-) -> Result<(), Error> {
+    cancellation: CancellationToken,
+) {
     let mut b = [0u8; MAX_EVENT_SIZE];
 
-    while conn.recv(&mut b).await.is_ok() {
-        match b.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg { event, addr })
-                .expect("channel closed"),
+    loop {
+        let received = tokio::select! {
+            _ = cancellation.cancelled() => return,
+            received = conn.recv(&mut b) => received,
+        };
+        let Ok(length) = received else {
+            break;
+        };
+        match ProtoEvent::try_from(&b[..length]) {
+            Ok(event) => {
+                if dtls_tx
+                    .send(ListenEvent::Msg {
+                        event,
+                        addr,
+                        connection_id,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
                 // listening. Each DTLS recv returns one full
@@ -319,20 +452,8 @@ async fn read_loop(
         }
     }
     log::info!("dtls client disconnected {addr:?}");
-    let mut conns = conns.lock().await;
-    let index = conns
-        .iter()
-        .position(|(a, candidate)| *a == addr && Arc::ptr_eq(candidate, &conn));
-    let Some(index) = index else {
-        return Ok(());
-    };
-    conns.remove(index);
-    let address_still_connected = conns.iter().any(|(candidate, _)| *candidate == addr);
-    drop(conns);
-    if !address_still_connected {
-        dtls_tx
-            .send(ListenEvent::Disconnected { addr })
-            .expect("channel closed");
-    }
-    Ok(())
+    let _ = dtls_tx.send(ListenEvent::Disconnected {
+        addr,
+        connection_id,
+    });
 }

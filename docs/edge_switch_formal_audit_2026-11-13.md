@@ -5,6 +5,10 @@ Status: the 125 retained new finite configurations have been checked. They
 handoff contract**. Runtime-fix completion state: **Implementation incomplete**.
 No further production deployment occurred during this checking phase.
 
+Implementation resumed after the audit. Current source correspondence and
+correction status are maintained in the
+[implementation record](edge_switch_code_correspondence_2026-11-13.md).
+
 ## Boundary and evidence
 
 The requested behavior is Linux to macOS/Windows switching and the return to
@@ -18,7 +22,8 @@ The implementation baseline is commit `425ef85`, deployed on all three hosts.
 The subsequent Mac bounds-refresh draft was rejected and withdrawn after
 checking. Its patch is retained at
 `tempary/edge-formal-20261113/rejected-macos-bounds-refresh.patch`; it was never
-deployed. Production source again matches the deployed baseline.
+deployed. At the end of that formal phase, production source again matched the
+deployed baseline; the subsequent implementation phase is recorded separately.
 
 Observed evidence is retained under `tempary/macos-return-20261113/`:
 

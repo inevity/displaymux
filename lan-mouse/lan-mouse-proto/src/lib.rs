@@ -7,14 +7,38 @@ use std::{
 };
 use thiserror::Error;
 
-/// defines the maximum size an encoded event can take up
-/// this is currently the pointer motion event
-/// type: u8, time: u32, dx: f64, dy: f64
-pub const MAX_EVENT_SIZE: usize = size_of::<u8>() + size_of::<u32>() + 2 * size_of::<f64>();
+/// This wire revision requires ownership identities on every input/control packet.
+pub const PROTOCOL_VERSION: u8 = 2;
+const MAGIC: [u8; 2] = *b"LM";
+const HEADER_SIZE: usize = MAGIC.len() + 2;
+const OWNERSHIP_SIZE: usize = 3 * size_of::<u64>();
+/// Largest packet: header + ownership + pointer time and two motion deltas.
+pub const MAX_EVENT_SIZE: usize =
+    HEADER_SIZE + OWNERSHIP_SIZE + size_of::<u32>() + 2 * size_of::<f64>();
+
+/// One visit to a receiving backend, distinct from its transport and release serial.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Ownership {
+    pub source_epoch: u64,
+    pub receiver_epoch: u64,
+    pub lease_epoch: u64,
+}
+
+impl Ownership {
+    pub fn is_valid(self) -> bool {
+        self.source_epoch != 0 && self.receiver_epoch != 0 && self.lease_epoch != 0
+    }
+}
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
 pub enum ProtocolError {
+    #[error("unsupported wire protocol")]
+    UnsupportedProtocol,
+    #[error("invalid packet length")]
+    InvalidLength,
+    #[error("invalid ownership identity")]
+    InvalidOwnership,
     /// event type does not exist
     #[error("invalid event id: `{0}`")]
     InvalidEventId(#[from] TryFromPrimitiveError<EventType>),
@@ -24,7 +48,7 @@ pub enum ProtocolError {
 }
 
 /// Position of a client
-#[derive(Clone, Copy, Debug, TryFromPrimitive, IntoPrimitive)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, TryFromPrimitive, IntoPrimitive)]
 #[repr(u8)]
 pub enum Position {
     Left,
@@ -46,18 +70,23 @@ impl Display for Position {
 }
 
 /// main lan-mouse protocol event type
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProtoEvent {
     /// notify a client that the cursor entered its region at the given position
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
-    Enter(Position),
+    /// [`ProtoEvent::Ack`] must name the same ownership visit.
+    Enter {
+        position: Position,
+        ownership: Ownership,
+    },
     /// notify a client that the cursor left its region
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
-    Leave(u32),
-    /// acknowledge of an [`ProtoEvent::Enter`] or [`ProtoEvent::Leave`] event
-    Ack(u32),
+    Leave { ownership: Ownership },
+    /// acknowledge an [`ProtoEvent::Enter`] after receiver preparation completes
+    Ack { ownership: Ownership },
     /// Input event
-    Input(InputEvent),
+    Input {
+        event: InputEvent,
+        ownership: Ownership,
+    },
     /// Ping event for tracking unresponsive clients.
     /// A client has to respond with [`ProtoEvent::Pong`].
     Ping,
@@ -65,14 +94,10 @@ pub enum ProtoEvent {
     /// payload summarizes input availability for diagnostics, while
     /// [`ProtoEvent::Readiness`] is authoritative for input-bundle gating.
     Pong(bool),
-    /// Build identification for the sending peer. Sent by the
-    /// connect side once after the connection authenticates, and
-    /// echoed back by the listen side in reply, so each end can
-    /// display the peer's build hash and warn (soft) on mismatch.
-    /// `commit` is the 8-byte ASCII short commit hash from
-    /// `shadow_rs`'s `SHORT_COMMIT`. Old peers that don't
-    /// recognize the event type silently skip it per the
-    /// unknown-event handling in the receive loop.
+    /// Build identification, sent after authentication and repeated by the
+    /// heartbeat to recover from packet loss. The receiver echoes its build;
+    /// a mismatch cannot authorize Enter. `commit` is the eight-byte ASCII
+    /// short commit hash from `shadow_rs`'s `SHORT_COMMIT`.
     Hello { commit: [u8; 8] },
     /// Atomic input-path readiness for this process instance.
     /// A peer is controllable only when both capability bits are true and the
@@ -84,18 +109,27 @@ pub enum ProtoEvent {
     },
     /// Ask the current capture owner to release its backend. The receiver
     /// acknowledges this epoch only after backend release completes.
-    ReleaseRequest { release_epoch: u64 },
+    ReleaseRequest {
+        ownership: Ownership,
+        release_epoch: u64,
+    },
     /// Confirms that the matching release request completed.
-    ReleaseAck { release_epoch: u64 },
+    ReleaseAck {
+        ownership: Ownership,
+        release_epoch: u64,
+    },
 }
 
 impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProtoEvent::Enter(s) => write!(f, "Enter({s})"),
-            ProtoEvent::Leave(s) => write!(f, "Leave({s})"),
-            ProtoEvent::Ack(s) => write!(f, "Ack({s})"),
-            ProtoEvent::Input(e) => write!(f, "{e}"),
+            ProtoEvent::Enter {
+                position,
+                ownership,
+            } => write!(f, "Enter({position}, {ownership:?})"),
+            ProtoEvent::Leave { ownership } => write!(f, "Leave({ownership:?})"),
+            ProtoEvent::Ack { ownership } => write!(f, "Ack({ownership:?})"),
+            ProtoEvent::Input { event, ownership } => write!(f, "{event} ({ownership:?})"),
             ProtoEvent::Ping => write!(f, "ping"),
             ProtoEvent::Pong(control_ready) => {
                 write!(
@@ -120,11 +154,17 @@ impl Display for ProtoEvent {
                 f,
                 "Readiness(keyboard={keyboard_ready}, pointer={pointer_ready}, session={session_epoch})"
             ),
-            ProtoEvent::ReleaseRequest { release_epoch } => {
-                write!(f, "ReleaseRequest({release_epoch})")
+            ProtoEvent::ReleaseRequest {
+                ownership,
+                release_epoch,
+            } => {
+                write!(f, "ReleaseRequest({ownership:?}, {release_epoch})")
             }
-            ProtoEvent::ReleaseAck { release_epoch } => {
-                write!(f, "ReleaseAck({release_epoch})")
+            ProtoEvent::ReleaseAck {
+                ownership,
+                release_epoch,
+            } => {
+                write!(f, "ReleaseAck({ownership:?}, {release_epoch})")
             }
         }
     }
@@ -153,7 +193,7 @@ pub enum EventType {
 impl ProtoEvent {
     fn event_type(&self) -> EventType {
         match self {
-            ProtoEvent::Input(e) => match e {
+            ProtoEvent::Input { event, .. } => match event {
                 InputEvent::Pointer(p) => match p {
                     PointerEvent::Motion { .. } => EventType::PointerMotion,
                     PointerEvent::Button { .. } => EventType::PointerButton,
@@ -167,86 +207,138 @@ impl ProtoEvent {
             },
             ProtoEvent::Ping => EventType::Ping,
             ProtoEvent::Pong(_) => EventType::Pong,
-            ProtoEvent::Enter(_) => EventType::Enter,
-            ProtoEvent::Leave(_) => EventType::Leave,
-            ProtoEvent::Ack(_) => EventType::Ack,
+            ProtoEvent::Enter { .. } => EventType::Enter,
+            ProtoEvent::Leave { .. } => EventType::Leave,
+            ProtoEvent::Ack { .. } => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
             ProtoEvent::Readiness { .. } => EventType::Readiness,
             ProtoEvent::ReleaseRequest { .. } => EventType::ReleaseRequest,
             ProtoEvent::ReleaseAck { .. } => EventType::ReleaseAck,
         }
     }
+
+    pub fn ownership(&self) -> Option<Ownership> {
+        match *self {
+            Self::Enter { ownership, .. }
+            | Self::Leave { ownership }
+            | Self::Ack { ownership }
+            | Self::Input { ownership, .. }
+            | Self::ReleaseRequest { ownership, .. }
+            | Self::ReleaseAck { ownership, .. } => Some(ownership),
+            _ => None,
+        }
+    }
 }
 
-impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
+impl TryFrom<&[u8]> for ProtoEvent {
     type Error = ProtocolError;
 
-    fn try_from(buf: [u8; MAX_EVENT_SIZE]) -> Result<Self, Self::Error> {
-        let mut buf = &buf[..];
+    fn try_from(mut buf: &[u8]) -> Result<Self, Self::Error> {
+        if decode_u8(&mut buf)? != MAGIC[0]
+            || decode_u8(&mut buf)? != MAGIC[1]
+            || decode_u8(&mut buf)? != PROTOCOL_VERSION
+        {
+            return Err(ProtocolError::UnsupportedProtocol);
+        }
         let event_type = decode_u8(&mut buf)?;
-        match EventType::try_from(event_type)? {
-            EventType::PointerMotion => {
-                Ok(Self::Input(InputEvent::Pointer(PointerEvent::Motion {
+        let event_type = EventType::try_from(event_type)?;
+        let ownership = match event_type {
+            EventType::Ping | EventType::Pong | EventType::Hello | EventType::Readiness => None,
+            _ => {
+                let ownership = Ownership {
+                    source_epoch: decode_u64(&mut buf)?,
+                    receiver_epoch: decode_u64(&mut buf)?,
+                    lease_epoch: decode_u64(&mut buf)?,
+                };
+                if !ownership.is_valid() {
+                    return Err(ProtocolError::InvalidOwnership);
+                }
+                Some(ownership)
+            }
+        };
+        let owned = || ownership.expect("ownership-bearing event type");
+        let event = match event_type {
+            EventType::PointerMotion => Self::Input {
+                ownership: owned(),
+                event: InputEvent::Pointer(PointerEvent::Motion {
                     time: decode_u32(&mut buf)?,
                     dx: decode_f64(&mut buf)?,
                     dy: decode_f64(&mut buf)?,
-                })))
-            }
-            EventType::PointerButton => {
-                Ok(Self::Input(InputEvent::Pointer(PointerEvent::Button {
+                }),
+            },
+            EventType::PointerButton => Self::Input {
+                ownership: owned(),
+                event: InputEvent::Pointer(PointerEvent::Button {
                     time: decode_u32(&mut buf)?,
                     button: decode_u32(&mut buf)?,
                     state: decode_u32(&mut buf)?,
-                })))
-            }
-            EventType::PointerAxis => Ok(Self::Input(InputEvent::Pointer(PointerEvent::Axis {
-                time: decode_u32(&mut buf)?,
-                axis: decode_u8(&mut buf)?,
-                value: decode_f64(&mut buf)?,
-            }))),
-            EventType::PointerAxisValue120 => Ok(Self::Input(InputEvent::Pointer(
-                PointerEvent::AxisDiscrete120 {
+                }),
+            },
+            EventType::PointerAxis => Self::Input {
+                ownership: owned(),
+                event: InputEvent::Pointer(PointerEvent::Axis {
+                    time: decode_u32(&mut buf)?,
+                    axis: decode_u8(&mut buf)?,
+                    value: decode_f64(&mut buf)?,
+                }),
+            },
+            EventType::PointerAxisValue120 => Self::Input {
+                ownership: owned(),
+                event: InputEvent::Pointer(PointerEvent::AxisDiscrete120 {
                     axis: decode_u8(&mut buf)?,
                     value: decode_i32(&mut buf)?,
-                },
-            ))),
-            EventType::KeyboardKey => Ok(Self::Input(InputEvent::Keyboard(KeyboardEvent::Key {
-                time: decode_u32(&mut buf)?,
-                key: decode_u32(&mut buf)?,
-                state: decode_u8(&mut buf)?,
-            }))),
-            EventType::KeyboardModifiers => Ok(Self::Input(InputEvent::Keyboard(
-                KeyboardEvent::Modifiers {
+                }),
+            },
+            EventType::KeyboardKey => Self::Input {
+                ownership: owned(),
+                event: InputEvent::Keyboard(KeyboardEvent::Key {
+                    time: decode_u32(&mut buf)?,
+                    key: decode_u32(&mut buf)?,
+                    state: decode_u8(&mut buf)?,
+                }),
+            },
+            EventType::KeyboardModifiers => Self::Input {
+                ownership: owned(),
+                event: InputEvent::Keyboard(KeyboardEvent::Modifiers {
                     depressed: decode_u32(&mut buf)?,
                     latched: decode_u32(&mut buf)?,
                     locked: decode_u32(&mut buf)?,
                     group: decode_u32(&mut buf)?,
-                },
-            ))),
-            EventType::Ping => Ok(Self::Ping),
-            EventType::Pong => Ok(Self::Pong(decode_u8(&mut buf)? != 0)),
-            EventType::Enter => Ok(Self::Enter(decode_u8(&mut buf)?.try_into()?)),
-            EventType::Leave => Ok(Self::Leave(decode_u32(&mut buf)?)),
-            EventType::Ack => Ok(Self::Ack(decode_u32(&mut buf)?)),
+                }),
+            },
+            EventType::Ping => Self::Ping,
+            EventType::Pong => Self::Pong(decode_u8(&mut buf)? != 0),
+            EventType::Enter => Self::Enter {
+                position: decode_u8(&mut buf)?.try_into()?,
+                ownership: owned(),
+            },
+            EventType::Leave => Self::Leave { ownership: owned() },
+            EventType::Ack => Self::Ack { ownership: owned() },
             EventType::Hello => {
                 let mut commit = [0u8; 8];
                 for b in commit.iter_mut() {
                     *b = decode_u8(&mut buf)?;
                 }
-                Ok(Self::Hello { commit })
+                Self::Hello { commit }
             }
-            EventType::Readiness => Ok(Self::Readiness {
+            EventType::Readiness => Self::Readiness {
                 keyboard_ready: decode_u8(&mut buf)? != 0,
                 pointer_ready: decode_u8(&mut buf)? != 0,
                 session_epoch: decode_u64(&mut buf)?,
-            }),
-            EventType::ReleaseRequest => Ok(Self::ReleaseRequest {
+            },
+            EventType::ReleaseRequest => Self::ReleaseRequest {
+                ownership: owned(),
                 release_epoch: decode_u64(&mut buf)?,
-            }),
-            EventType::ReleaseAck => Ok(Self::ReleaseAck {
+            },
+            EventType::ReleaseAck => Self::ReleaseAck {
+                ownership: owned(),
                 release_epoch: decode_u64(&mut buf)?,
-            }),
+            },
+        };
+        if !buf.is_empty() {
+            return Err(ProtocolError::InvalidLength);
         }
+        Ok(event)
     }
 }
 
@@ -258,9 +350,17 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
             let mut buf = &mut buf[..];
             let buf = &mut buf;
             let len = &mut len;
+            encode_u8(buf, len, MAGIC[0]);
+            encode_u8(buf, len, MAGIC[1]);
+            encode_u8(buf, len, PROTOCOL_VERSION);
             encode_u8(buf, len, event.event_type() as u8);
+            if let Some(ownership) = event.ownership() {
+                encode_u64(buf, len, ownership.source_epoch);
+                encode_u64(buf, len, ownership.receiver_epoch);
+                encode_u64(buf, len, ownership.lease_epoch);
+            }
             match event {
-                ProtoEvent::Input(event) => match event {
+                ProtoEvent::Input { event, .. } => match event {
                     InputEvent::Pointer(p) => match p {
                         PointerEvent::Motion { time, dx, dy } => {
                             encode_u32(buf, len, time);
@@ -307,9 +407,8 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 },
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
-                ProtoEvent::Enter(pos) => encode_u8(buf, len, pos as u8),
-                ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
-                ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
+                ProtoEvent::Enter { position, .. } => encode_u8(buf, len, position as u8),
+                ProtoEvent::Leave { .. } | ProtoEvent::Ack { .. } => {}
                 ProtoEvent::Hello { commit } => {
                     for b in commit.iter() {
                         encode_u8(buf, len, *b);
@@ -324,8 +423,8 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                     encode_u8(buf, len, pointer_ready as u8);
                     encode_u64(buf, len, session_epoch);
                 }
-                ProtoEvent::ReleaseRequest { release_epoch }
-                | ProtoEvent::ReleaseAck { release_epoch } => {
+                ProtoEvent::ReleaseRequest { release_epoch, .. }
+                | ProtoEvent::ReleaseAck { release_epoch, .. } => {
                     encode_u64(buf, len, release_epoch);
                 }
             }
@@ -338,7 +437,9 @@ macro_rules! decode_impl {
     ($t:ty) => {
         paste! {
             fn [<decode_ $t>](data: &mut &[u8]) -> Result<$t, ProtocolError> {
-                let (int_bytes, rest) = data.split_at(size_of::<$t>());
+                let (int_bytes, rest) = data
+                    .split_at_checked(size_of::<$t>())
+                    .ok_or(ProtocolError::InvalidLength)?;
                 *data = rest;
                 Ok($t::from_be_bytes(int_bytes.try_into().unwrap()))
             }
@@ -377,6 +478,14 @@ encode_impl!(f64);
 mod tests {
     use super::*;
 
+    fn ownership() -> Ownership {
+        Ownership {
+            source_epoch: 1,
+            receiver_epoch: 2,
+            lease_epoch: 3,
+        }
+    }
+
     #[test]
     fn readiness_round_trips_both_capabilities_and_session_epoch() {
         let event = ProtoEvent::Readiness {
@@ -385,9 +494,9 @@ mod tests {
             session_epoch: 0x0102_0304_0506_0708,
         };
         let (encoded, length): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        assert_eq!(encoded[0], EventType::Readiness as u8);
-        assert_eq!(length, 11);
-        match ProtoEvent::try_from(encoded).unwrap() {
+        assert_eq!(encoded[HEADER_SIZE - 1], EventType::Readiness as u8);
+        assert_eq!(length, HEADER_SIZE + 10);
+        match ProtoEvent::try_from(&encoded[..length]).unwrap() {
             ProtoEvent::Readiness {
                 keyboard_ready,
                 pointer_ready,
@@ -418,26 +527,138 @@ mod tests {
     fn release_handshake_round_trips_epoch() {
         for event in [
             ProtoEvent::ReleaseRequest {
+                ownership: ownership(),
                 release_epoch: 0x0102_0304_0506_0708,
             },
             ProtoEvent::ReleaseAck {
+                ownership: ownership(),
                 release_epoch: 0x1112_1314_1516_1718,
             },
         ] {
             let expected = match event {
-                ProtoEvent::ReleaseRequest { release_epoch }
-                | ProtoEvent::ReleaseAck { release_epoch } => release_epoch,
+                ProtoEvent::ReleaseRequest { release_epoch, .. }
+                | ProtoEvent::ReleaseAck { release_epoch, .. } => release_epoch,
                 _ => unreachable!(),
             };
             let (encoded, length): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-            assert_eq!(length, 9);
-            match ProtoEvent::try_from(encoded).unwrap() {
-                ProtoEvent::ReleaseRequest { release_epoch }
-                | ProtoEvent::ReleaseAck { release_epoch } => {
+            assert_eq!(length, HEADER_SIZE + OWNERSHIP_SIZE + 8);
+            match ProtoEvent::try_from(&encoded[..length]).unwrap() {
+                ProtoEvent::ReleaseRequest {
+                    ownership: received,
+                    release_epoch,
+                }
+                | ProtoEvent::ReleaseAck {
+                    ownership: received,
+                    release_epoch,
+                } => {
+                    assert_eq!(received, ownership());
                     assert_eq!(release_epoch, expected);
                 }
                 other => panic!("unexpected event: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn every_packet_round_trips_and_rejects_truncation_and_trailing_bytes() {
+        let ownership = ownership();
+        let mut events = vec![
+            ProtoEvent::Enter {
+                position: Position::Left,
+                ownership,
+            },
+            ProtoEvent::Leave { ownership },
+            ProtoEvent::Ack { ownership },
+            ProtoEvent::Ping,
+            ProtoEvent::Pong(true),
+            ProtoEvent::Hello {
+                commit: *b"12345678",
+            },
+            ProtoEvent::Readiness {
+                keyboard_ready: false,
+                pointer_ready: true,
+                session_epoch: 42,
+            },
+            ProtoEvent::ReleaseRequest {
+                ownership,
+                release_epoch: u64::MAX,
+            },
+            ProtoEvent::ReleaseAck {
+                ownership,
+                release_epoch: u64::MAX,
+            },
+        ];
+        for event in [
+            InputEvent::Pointer(PointerEvent::Motion {
+                time: u32::MAX,
+                dx: -12.5,
+                dy: 42.0,
+            }),
+            InputEvent::Pointer(PointerEvent::Button {
+                time: 1,
+                button: 272,
+                state: 1,
+            }),
+            InputEvent::Pointer(PointerEvent::Axis {
+                time: 2,
+                axis: 1,
+                value: -3.5,
+            }),
+            InputEvent::Pointer(PointerEvent::AxisDiscrete120 {
+                axis: 0,
+                value: i32::MIN,
+            }),
+            InputEvent::Keyboard(KeyboardEvent::Key {
+                time: 3,
+                key: 42,
+                state: 0,
+            }),
+            InputEvent::Keyboard(KeyboardEvent::Modifiers {
+                depressed: 1,
+                latched: 2,
+                locked: 3,
+                group: 4,
+            }),
+        ] {
+            events.push(ProtoEvent::Input { event, ownership });
+        }
+        let mut largest = 0;
+        for event in events {
+            let (bytes, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+            largest = largest.max(len);
+            assert_eq!(ProtoEvent::try_from(&bytes[..len]).unwrap(), event);
+            for truncated in 0..len {
+                assert!(
+                    ProtoEvent::try_from(&bytes[..truncated]).is_err(),
+                    "accepted truncated {event:?} at {truncated}"
+                );
+            }
+            let mut oversized = bytes[..len].to_vec();
+            oversized.push(0);
+            assert!(matches!(
+                ProtoEvent::try_from(oversized.as_slice()),
+                Err(ProtocolError::InvalidLength)
+            ));
+        }
+        assert_eq!(largest, MAX_EVENT_SIZE);
+    }
+
+    #[test]
+    fn old_wire_revision_and_empty_ownership_are_rejected() {
+        let (mut bytes, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Leave {
+            ownership: ownership(),
+        }
+        .into();
+        bytes[2] = PROTOCOL_VERSION - 1;
+        assert!(matches!(
+            ProtoEvent::try_from(&bytes[..len]),
+            Err(ProtocolError::UnsupportedProtocol)
+        ));
+        bytes[2] = PROTOCOL_VERSION;
+        bytes[HEADER_SIZE..HEADER_SIZE + 8].fill(0);
+        assert!(matches!(
+            ProtoEvent::try_from(&bytes[..len]),
+            Err(ProtocolError::InvalidOwnership)
+        ));
     }
 }

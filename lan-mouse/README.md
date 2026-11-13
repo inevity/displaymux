@@ -29,6 +29,12 @@ Focus lies on performance, ease of use and a maintainable implementation that ca
 Lan Mouse encrypts all network traffic using the DTLS implementation provided by [WebRTC.rs](https://github.com/webrtc-rs/webrtc).
 There are currently no mitigations in place for timing side-channel attacks.
 
+The Osswitch integration uses wire protocol version 2 and requires matching build
+revisions on every host. Enter, input, Leave, and return-release packets carry the
+sending process, receiving backend, and ownership-visit identities. An old visit
+cannot authorize input or release a later visit on the same connection. Rebuild
+and deploy the hub and both spokes together; mixed wire revisions are rejected.
+
 ## OS Support
 
 Most current desktop environments and operating systems are fully supported, this includes

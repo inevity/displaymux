@@ -355,11 +355,8 @@ async fn connect_to_handle(
 
         // Send our commit hash before starting the connection's background tasks.
         // A failed send invalidates this transport just like an input send failure.
-        // Send the hash once
-        // immediately after the DTLS handshake; the listen side
-        // mirrors a Hello back so the receive loop can populate
-        // `peer_commit`. Old peers will silently skip this event
-        // per the forward-compat handler in [`receive_loop`].
+        // The heartbeat repeats this handshake so losing one datagram cannot
+        // leave the receiver permanently unable to authorize an Enter.
         let (buf, len) = ProtoEvent::Hello {
             commit: local_commit(),
         }
@@ -423,24 +420,28 @@ async fn ping_pong(
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
     loop {
-        let (buf, len) = ProtoEvent::Ping.into();
-
         // send 4 pings, at least one must be answered
-        for _ in 0..4 {
-            let sent = timeout(CONNECTION_SEND_TIMEOUT, conn.send(&buf[..len])).await;
-            if !matches!(sent, Ok(Ok(_))) {
-                tracing::warn!(%addr, result = ?sent, "heartbeat send failed, closing connection");
-                fail_connection(
-                    &client_manager,
-                    handle,
-                    addr,
-                    &conn,
-                    &conns,
-                    &ping_response,
-                    &tx,
-                )
-                .await;
-                return;
+        for ping in 0..4 {
+            let hello = (ping == 0).then_some(ProtoEvent::Hello {
+                commit: local_commit(),
+            });
+            for event in hello.into_iter().chain(std::iter::once(ProtoEvent::Ping)) {
+                let (buf, len) = event.into();
+                let sent = timeout(CONNECTION_SEND_TIMEOUT, conn.send(&buf[..len])).await;
+                if !matches!(sent, Ok(Ok(_))) {
+                    tracing::warn!(%addr, result = ?sent, "heartbeat send failed, closing connection");
+                    fail_connection(
+                        &client_manager,
+                        handle,
+                        addr,
+                        &conn,
+                        &conns,
+                        &ping_response,
+                        &tx,
+                    )
+                    .await;
+                    return;
+                }
             }
             log::trace!("PING >->->->->- {addr}");
 
@@ -475,7 +476,7 @@ async fn receive_loop(
 ) {
     let mut buf = [0u8; MAX_EVENT_SIZE];
     let mut latest_peer_session_epoch = None;
-    while conn.recv(&mut buf).await.is_ok() {
+    while let Ok(length) = conn.recv(&mut buf).await {
         let current = conns
             .lock()
             .await
@@ -484,7 +485,7 @@ async fn receive_loop(
         if !current {
             break;
         }
-        match buf.try_into() {
+        match ProtoEvent::try_from(&buf[..length]) {
             Ok(event) => {
                 log::trace!("{addr} <==<==<== {event}");
                 match event {

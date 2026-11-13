@@ -21,6 +21,7 @@ use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, Position, Status, SwitchHost,
 };
+use lan_mouse_proto::Ownership;
 use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -127,6 +128,7 @@ struct Incoming {
     fingerprint: String,
     addr: SocketAddr,
     pos: Position,
+    ownership: Ownership,
 }
 
 struct SwitchTask {
@@ -474,20 +476,28 @@ impl Service {
                 addr,
                 pos,
                 fingerprint,
+                ownership,
             } => {
                 // check if already registered
                 if !self.incoming_conns.contains(&addr) {
-                    self.add_incoming(addr, pos, fingerprint.clone());
+                    self.add_incoming(addr, pos, fingerprint.clone(), ownership);
                     self.notify_frontend(FrontendEvent::DeviceEntered {
                         fingerprint,
                         addr,
                         pos,
                     });
                 } else {
-                    self.update_incoming(addr, pos, fingerprint);
+                    self.update_incoming(addr, pos, fingerprint, ownership);
                 }
             }
-            EmulationEvent::Left { addr } => {
+            EmulationEvent::Left { addr, ownership } => {
+                if !self
+                    .incoming_conn_info
+                    .values()
+                    .any(|incoming| incoming.addr == addr && incoming.ownership == ownership)
+                {
+                    return;
+                }
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
@@ -547,9 +557,10 @@ impl Service {
             }
             EmulationEvent::ReleaseAcknowledged {
                 addr,
+                ownership,
                 release_epoch,
             } => {
-                log::info!("peer {addr} acknowledged capture release epoch {release_epoch}");
+                tracing::info!(%addr, ?ownership, release_epoch, "Peer acknowledged capture release");
             }
         }
     }
@@ -569,7 +580,7 @@ impl Service {
                         let key = EdgeIntentKey {
                             handle,
                             target: controller.server_host(),
-                            peer_session_epoch: 0,
+                            peer_session_epoch: incoming.ownership.receiver_epoch,
                         };
                         match gate.candidate(key, Instant::now()) {
                             EdgeIntentDecision::Primed => {
@@ -590,8 +601,11 @@ impl Service {
                         .next_release_epoch
                         .checked_add(1)
                         .expect("release epoch exhausted");
-                    self.emulation
-                        .request_capture_release(incoming.addr, self.next_release_epoch);
+                    self.emulation.request_capture_release(
+                        incoming.addr,
+                        incoming.ownership,
+                        self.next_release_epoch,
+                    );
                 }
             }
             ICaptureEvent::CaptureDisabled => {
@@ -1836,7 +1850,13 @@ impl Service {
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
 
-    fn add_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
+    fn add_incoming(
+        &mut self,
+        addr: SocketAddr,
+        pos: Position,
+        fingerprint: String,
+        ownership: Ownership,
+    ) {
         let handle = Self::ENTER_HANDLE_BEGIN + self.next_trigger_handle;
         self.next_trigger_handle += 1;
         self.capture.create(handle, pos, CaptureType::EnterOnly);
@@ -1847,11 +1867,18 @@ impl Service {
                 fingerprint,
                 addr,
                 pos,
+                ownership,
             },
         );
     }
 
-    fn update_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
+    fn update_incoming(
+        &mut self,
+        addr: SocketAddr,
+        pos: Position,
+        fingerprint: String,
+        ownership: Ownership,
+    ) {
         let incoming = self
             .incoming_conn_info
             .iter_mut()
@@ -1859,6 +1886,10 @@ impl Service {
             .map(|(_, i)| i)
             .expect("no such client");
         let mut changed = false;
+        if incoming.ownership != ownership {
+            incoming.ownership = ownership;
+            changed = true;
+        }
         if incoming.fingerprint != fingerprint {
             incoming.fingerprint = fingerprint.clone();
             changed = true;
@@ -1869,7 +1900,7 @@ impl Service {
         }
         if changed {
             self.remove_incoming(addr);
-            self.add_incoming(addr, pos, fingerprint.clone());
+            self.add_incoming(addr, pos, fingerprint.clone(), ownership);
             self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
             self.notify_frontend(FrontendEvent::DeviceEntered {
                 fingerprint,
