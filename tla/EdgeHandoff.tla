@@ -570,6 +570,10 @@ NoOtherPeerWitness == ~s.sawOtherPeer
 \* Release serials are hidden only while their associated command/retry is
 \* absent. Every action making that command live assigns its serial afresh;
 \* an Ack for an absent retry leaves retry=0 regardless of the old serial.
+\* Unused grant/observation epochs and completed gesture targets are similarly
+\* hidden outside the guards that read them. Fresh preparation resets them.
+\* A centered epoch matters only to an entered visit or an acknowledging Enter;
+\* synchronous centering assigns it before either can become visible.
 \* Do NOT use this view with the witness predicates or liveness configurations.
 SafetyView == <<pc,
     [field \in DOMAIN s \ {"daemonOwner", "returnEpoch", "previousTarget",
@@ -581,7 +585,16 @@ SafetyView == <<pc,
          [] field = "retrySerial" ->
               [p \in Peers |-> IF s.retry[p] = 0 THEN 0 ELSE s.retrySerial[p]]
          [] field = "pendingAckSerial" -> IF s.pendingReleaseAck = Empty THEN 0 ELSE s.pendingAckSerial
+         [] field = "grantEpoch" -> IF s.phase = "grant" THEN s.grantEpoch ELSE 0
+         [] field = "verifiedEpoch" -> IF s.phase = "verify" THEN s.verifiedEpoch ELSE 0
+         [] field = "hubIntentPeer" -> IF s.hubIntent = "none" THEN "linux" ELSE s.hubIntentPeer
+         [] field = "target" -> IF s.phase = "idle" /\ s.nativeOwner = "linux" THEN "linux" ELSE s.target
+         [] field = "centered" -> [p \in Peers |->
+              IF s.entered[p] # 0 \/ s.enterPC[p] = "acknowledging" THEN s.centered[p] ELSE 0]
          [] OTHER -> s[field]]>>
+ProjectionFacts ==
+    /\ (s.phase = "grant" => s.grantEpoch = s.epoch)
+    /\ (s.phase \in {"waking", "command"} => s.verifiedEpoch = 0)
 
 \* Witnesses are explicit source-action schedules from Init, never invented
 \* boundary states. They check reachability/property wiring, NOT all SystemNext

@@ -1,7 +1,8 @@
 # Edge-switch implementation correspondence and correction
 
-Status: source correction and local qualification in progress; native host
-verification and deployment are blocked on explicit source-transfer approval.
+Status: source correction committed as `9e47b33`; local Rust/component checks
+completed. Native host verification and deployment are blocked on explicit
+source-transfer approval. The unrestricted integrated TLC run is inconclusive.
 The controlling outcome remains normal
 Linux → macOS/Windows → Linux operation, with contact → inward retreat → second
 contact in both remote return roles, retained idle return authority, released
@@ -207,7 +208,7 @@ packet duplication/loss and controller restart.
 | Mac grab publication and queue mutex ordering | Implemented; ordering and queue component checks pass. Native build/execution blocked on approval. |
 | Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native build/execution blocked on approval. |
 | Input-release error accounting and Mac native-effect errors | Implemented; local error-injection regressions and API-accounting model pass. OS delivery is a separate unverified boundary. |
-| Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Integrated handoff qualification continues below. |
+| Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Selected handoff checks completed; unrestricted exploration is inconclusive. |
 | Native builds and coordinated deployment | Blocked: automatic approval review rejected source transfer to the Mac build host. Windows/native/live acceptance depends on the same requested approval. No new deployment has occurred. |
 | Combined Linux verification and usage documentation | Full workspace check/tests and clippy passed; affected tests rerun after the final controller/release-port change. Usage guide added. |
 
@@ -286,17 +287,36 @@ The safety-only `SafetyView` omits six diagnostic fields, quotients the two
 readiness flags by their only observed conjunction, and ignores serial values
 only while their associated command/retry is absent. Every transition that
 makes such a command live assigns its serial afresh. These fields do not
-affect enabledness or the configured safety predicates. Witness and temporal
+affect enabledness or the configured safety predicates. The quotient also
+hides grant/observation epochs and gesture targets outside their reading
+guards, and old centered epochs when neither an entered visit nor an
+acknowledging Enter can use them. New preparation/centering assigns those
+values before they become relevant again; `ProjectionFacts` checks the
+supporting grant/verification phase facts. Witness and temporal
 checks do not use this view. This is a manually justified state quotient,
 not a mechanized refinement proof.
 
 The 28 selected handoff configuration results are retained as
 `EdgeHandoff-implemented-*-qualification.log`. They include successful recovery
 when the grant expired before native grab (22 generated / 9 distinct / depth 5).
-The unrestricted projected safety check is still running in
-`handoff-implementation-qualification.log`; it has no completed verdict and
-must not be reported as a pass. Superseded/interrupted exploratory runs are also
-not passes. The exact config bounds remain two peers, two visits, two receiver
+The unrestricted projected safety check was interrupted by the agent after
+the last reported 58,285,637 distinct states, depth 28, with 19,981,518 states
+still queued. No invariant failure had been reported, but the graph was not
+exhausted. This is **inconclusive**, not a pass, a TLC failure, or proof of the
+combined implementation. The interruption limits additional pre-native-build
+exploration while native source transfer remains unapproved; it does not
+discharge the remaining full-graph check.
+
+The first run used 12 workers and recorded its progress in
+`handoff-implementation-quotient.log`. A recovery attempt with 16 workers failed
+because `EdgeHandoff-12.chkpt` did not exist. Recovery with the original 12
+workers and fingerprint polynomial 106 succeeded from 40,124,475 distinct
+states; its log is `handoff-implementation-recovered-same-workers.log`.
+Generated-state counters restarted on recovery, so they are not reported as
+one cumulative total. The resumable checkpoint is
+`tempary/edge-formal-20261113/handoff-implementation-quotient-states/26-11-13-09-37-47.413/`.
+Superseded/interrupted exploratory runs are also not passes.
+The exact config bounds remain two peers, two visits, two receiver
 sessions, four release serials per peer, two wire/service messages and TTL two.
 
 Native verification is blocked by automatic approval review of
@@ -308,5 +328,8 @@ existing Mac/Windows build checkouts for native checks before coordinated
 deployment. The [usage guide](usage-guide.md) records the normal operational
 and acceptance steps.
 
-The full runtime correction remains **Implementation incomplete** and continues
-through the remaining rows. A passing component check is not a rollout gate.
+The full runtime correction remains **Implementation incomplete**. Native builds,
+coordinated deployment and physical acceptance have not run for this correction;
+the unrestricted formal graph is also not closed. A passing component check is
+not a rollout gate. Continue from the recorded approval request and checkpoint;
+do not represent this source commit as a deployed fix.
