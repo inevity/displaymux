@@ -19,6 +19,7 @@ use tokio::{
     task::{JoinSet, spawn_local},
     time::{MissedTickBehavior, timeout},
 };
+use tokio_util::sync::CancellationToken;
 use webrtc_dtls::{
     config::{Config, ExtendedMasterSecretType},
     conn::DTLSConn,
@@ -95,12 +96,46 @@ async fn connect_any(
     }
 }
 
+struct ActiveConnection {
+    conn: Arc<dyn Conn + Send + Sync>,
+    tasks: CancellationToken,
+}
+
+impl ActiveConnection {
+    fn new(conn: Arc<dyn Conn + Send + Sync>, tasks: CancellationToken) -> Self {
+        Self { conn, tasks }
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        // DTLS close may fail before waking recv. Registry ownership must also
+        // own the tasks holding this connection, including blocked send/recv.
+        self.tasks.cancel();
+    }
+}
+
+type ConnectionMap = Mutex<HashMap<SocketAddr, ActiveConnection>>;
+
+fn spawn_connection_task(
+    tasks: CancellationToken,
+    work: impl std::future::Future<Output = ()> + 'static,
+) -> tokio::task::JoinHandle<()> {
+    spawn_local(async move {
+        tokio::select! {
+            _ = tasks.cancelled() => {}
+            _ = work => {}
+        }
+    })
+}
+
 pub(crate) struct LanMouseConnection {
     cert: Certificate,
     client_manager: ClientManager,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     maintenance_task: tokio::task::JoinHandle<()>,
+    tasks: CancellationToken,
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
@@ -109,9 +144,10 @@ pub(crate) struct LanMouseConnection {
 impl LanMouseConnection {
     pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
         let (recv_tx, recv_rx) = channel();
-        let conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>> = Default::default();
+        let conns: Rc<ConnectionMap> = Default::default();
         let connecting: Rc<Mutex<HashSet<ClientHandle>>> = Default::default();
         let ping_response: Rc<RefCell<HashSet<SocketAddr>>> = Default::default();
+        let tasks = CancellationToken::new();
         let maintenance_task = spawn_connection_maintenance(
             client_manager.clone(),
             cert.clone(),
@@ -119,6 +155,7 @@ impl LanMouseConnection {
             connecting.clone(),
             recv_tx.clone(),
             ping_response.clone(),
+            tasks.clone(),
         );
         Self {
             cert,
@@ -126,6 +163,7 @@ impl LanMouseConnection {
             conns,
             connecting,
             maintenance_task,
+            tasks,
             recv_rx,
             recv_tx,
             ping_response,
@@ -146,7 +184,7 @@ impl LanMouseConnection {
         if let Some(addr) = self.client_manager.active_addr(handle) {
             let conn = {
                 let conns = self.conns.lock().await;
-                conns.get(&addr).cloned()
+                conns.get(&addr).map(|active| active.conn.clone())
             };
             if let Some(conn) = conn {
                 if !self.client_manager.alive(handle) {
@@ -196,6 +234,7 @@ impl LanMouseConnection {
             self.connecting.clone(),
             self.recv_tx.clone(),
             self.ping_response.clone(),
+            self.tasks.clone(),
         );
         Err(LanMouseConnectionError::NotConnected)
     }
@@ -204,16 +243,18 @@ impl LanMouseConnection {
 impl Drop for LanMouseConnection {
     fn drop(&mut self) {
         self.maintenance_task.abort();
+        self.tasks.cancel();
     }
 }
 
 fn spawn_connection_maintenance(
     client_manager: ClientManager,
     cert: Certificate,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    tasks: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     spawn_local(async move {
         let mut interval = tokio::time::interval(CONNECTION_MAINTENANCE_INTERVAL);
@@ -229,6 +270,7 @@ fn spawn_connection_maintenance(
                     connecting.clone(),
                     tx.clone(),
                     ping_response.clone(),
+                    tasks.clone(),
                 );
             }
         }
@@ -239,10 +281,11 @@ fn request_connection(
     client_manager: ClientManager,
     cert: Certificate,
     handle: ClientHandle,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    tasks: CancellationToken,
 ) {
     if client_manager.active_addr(handle).is_some()
         || !client_manager
@@ -252,7 +295,7 @@ fn request_connection(
         return;
     }
 
-    spawn_local(async move {
+    spawn_connection_task(tasks.clone(), async move {
         let mut connecting_guard = connecting.lock().await;
         if !connecting_guard.insert(handle) {
             return;
@@ -267,6 +310,7 @@ fn request_connection(
             connecting,
             tx,
             ping_response,
+            tasks,
         )
         .await
         {
@@ -279,10 +323,11 @@ async fn connect_to_handle(
     client_manager: ClientManager,
     cert: Certificate,
     handle: ClientHandle,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    tasks: CancellationToken,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -303,10 +348,14 @@ async fn connect_to_handle(
         };
         log::info!("client ({handle}) connected @ {addr}");
         client_manager.set_active_addr(handle, Some(addr));
-        conns.lock().await.insert(addr, conn.clone());
+        let active = ActiveConnection::new(conn.clone(), tasks.child_token());
+        let tasks = active.tasks.clone();
+        conns.lock().await.insert(addr, active);
         connecting.lock().await.remove(&handle);
 
-        // Best-effort version handshake. Send our commit hash once
+        // Send our commit hash before starting the connection's background tasks.
+        // A failed send invalidates this transport just like an input send failure.
+        // Send the hash once
         // immediately after the DTLS handshake; the listen side
         // mirrors a Hello back so the receive loop can populate
         // `peer_commit`. Old peers will silently skip this event
@@ -315,31 +364,49 @@ async fn connect_to_handle(
             commit: local_commit(),
         }
         .into();
-        if let Err(e) = conn.send(&buf[..len]).await {
-            log::debug!("hello send to {addr} failed: {e}");
+        let hello = timeout(CONNECTION_SEND_TIMEOUT, conn.send(&buf[..len])).await;
+        if !matches!(hello, Ok(Ok(_))) {
+            tracing::warn!(%addr, result = ?hello, "version handshake send failed");
+            fail_connection(
+                &client_manager,
+                handle,
+                addr,
+                &conn,
+                &conns,
+                &ping_response,
+                &tx,
+            )
+            .await;
+            return Err(LanMouseConnectionError::NotConnected);
         }
 
         // poll connection for active
-        spawn_local(ping_pong(
-            client_manager.clone(),
-            handle,
-            addr,
-            conn.clone(),
-            conns.clone(),
-            tx.clone(),
-            ping_response.clone(),
-        ));
+        spawn_connection_task(
+            tasks.clone(),
+            ping_pong(
+                client_manager.clone(),
+                handle,
+                addr,
+                conn.clone(),
+                conns.clone(),
+                tx.clone(),
+                ping_response.clone(),
+            ),
+        );
 
         // receiver
-        spawn_local(receive_loop(
-            client_manager,
-            handle,
-            addr,
-            conn,
-            conns,
-            tx,
-            ping_response.clone(),
-        ));
+        spawn_connection_task(
+            tasks,
+            receive_loop(
+                client_manager,
+                handle,
+                addr,
+                conn,
+                conns,
+                tx,
+                ping_response.clone(),
+            ),
+        );
         return Ok(());
     }
     connecting.lock().await.remove(&handle);
@@ -351,7 +418,7 @@ async fn ping_pong(
     handle: ClientHandle,
     addr: SocketAddr,
     conn: Arc<dyn Conn + Send + Sync>,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<ConnectionMap>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
@@ -360,8 +427,9 @@ async fn ping_pong(
 
         // send 4 pings, at least one must be answered
         for _ in 0..4 {
-            if let Err(e) = conn.send(&buf[..len]).await {
-                log::warn!("{addr}: send error `{e}`, closing connection");
+            let sent = timeout(CONNECTION_SEND_TIMEOUT, conn.send(&buf[..len])).await;
+            if !matches!(sent, Ok(Ok(_))) {
+                tracing::warn!(%addr, result = ?sent, "heartbeat send failed, closing connection");
                 fail_connection(
                     &client_manager,
                     handle,
@@ -401,7 +469,7 @@ async fn receive_loop(
     handle: ClientHandle,
     addr: SocketAddr,
     conn: Arc<dyn Conn + Send + Sync>,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
+    conns: Rc<ConnectionMap>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
@@ -412,7 +480,7 @@ async fn receive_loop(
             .lock()
             .await
             .get(&addr)
-            .is_some_and(|active| Arc::ptr_eq(active, &conn));
+            .is_some_and(|active| Arc::ptr_eq(&active.conn, &conn));
         if !current {
             break;
         }
@@ -507,13 +575,13 @@ async fn disconnect(
     handle: ClientHandle,
     addr: SocketAddr,
     expected_conn: &Arc<dyn Conn + Send + Sync>,
-    conns: &Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>,
+    conns: &ConnectionMap,
 ) -> bool {
     log::warn!("client ({handle}) @ {addr} connection closed");
     let mut conns_guard = conns.lock().await;
     let current = conns_guard
         .get(&addr)
-        .is_some_and(|active| Arc::ptr_eq(active, expected_conn));
+        .is_some_and(|active| Arc::ptr_eq(&active.conn, expected_conn));
     if !current {
         return false;
     }
@@ -533,15 +601,14 @@ async fn fail_connection(
     handle: ClientHandle,
     addr: SocketAddr,
     conn: &Arc<dyn Conn + Send + Sync>,
-    conns: &Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>,
+    conns: &ConnectionMap,
     ping_response: &RefCell<HashSet<SocketAddr>>,
     tx: &Sender<(ClientHandle, ProtoEvent)>,
 ) {
-    ping_response.borrow_mut().remove(&addr);
-
     // Reconnection state is authoritative and must not depend on a blocked
     // receive task or on the failed transport accepting a close operation.
     if disconnect(client_manager, handle, addr, conn, conns).await {
+        ping_response.borrow_mut().remove(&addr);
         tx.send((
             handle,
             ProtoEvent::Readiness {
@@ -555,7 +622,9 @@ async fn fail_connection(
 
     match timeout(CONNECTION_SEND_TIMEOUT, conn.close()).await {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => log::debug!("failed to close connection {addr}: {error}"),
+        Ok(Err(error)) => {
+            tracing::warn!(%addr, %error, "failed to close connection; background tasks canceled")
+        }
         Err(_) => log::warn!("timed out closing failed connection {addr}"),
     }
 }
@@ -566,6 +635,129 @@ mod tests {
     use lan_mouse_ipc::{ClientConfig, ClientState};
     use std::collections::HashSet;
     use tokio::task::LocalSet;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_dtls_close_releases_receive_task_and_socket() {
+        use std::os::fd::AsRawFd;
+        LocalSet::new()
+            .run_until(async {
+                let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let addr = server_socket.local_addr().unwrap();
+                server_socket
+                    .connect(client_socket.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                client_socket.connect(addr).await.unwrap();
+                let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+                let cfg = Config {
+                    certificates: vec![cert],
+                    insecure_skip_verify: true,
+                    ..Default::default()
+                };
+                let (client, server) = timeout(Duration::from_secs(2), async {
+                    tokio::join!(
+                        DTLSConn::new(client_socket.clone(), cfg.clone(), true, None),
+                        DTLSConn::new(server_socket.clone(), cfg, false, None)
+                    )
+                })
+                .await
+                .unwrap();
+                let conn: Arc<dyn Conn + Send + Sync> = Arc::new(client.unwrap());
+                let server = server.unwrap();
+                let weak_conn = Arc::downgrade(&conn);
+                let weak_socket = Arc::downgrade(&client_socket);
+                let client_manager = ClientManager::default();
+                let handle = client_manager.add_client();
+                client_manager.set_active_addr(handle, Some(addr));
+                client_manager.set_alive(handle, true);
+                let active = ActiveConnection::new(conn.clone(), CancellationToken::new());
+                let tasks = active.tasks.clone();
+                let conns = Rc::new(Mutex::new(HashMap::from([(addr, active)])));
+                let ping_response = Rc::new(RefCell::new(HashSet::new()));
+                let (tx, _rx) = channel();
+                let receiver = spawn_connection_task(
+                    tasks,
+                    receive_loop(
+                        client_manager.clone(),
+                        handle,
+                        addr,
+                        conn.clone(),
+                        conns.clone(),
+                        tx.clone(),
+                        ping_response.clone(),
+                    ),
+                );
+                tokio::task::yield_now().await;
+                // Force a real UDP send failure, including the DTLS close notification.
+                // The socket remains owned and readable, but cannot send the close alert.
+                assert_eq!(
+                    unsafe { libc::shutdown(client_socket.as_raw_fd(), libc::SHUT_WR) },
+                    0
+                );
+                assert!(client_socket.send(b"test").await.is_err());
+                fail_connection(
+                    &client_manager,
+                    handle,
+                    addr,
+                    &conn,
+                    &conns,
+                    &ping_response,
+                    &tx,
+                )
+                .await;
+                drop(conn);
+                drop(client_socket);
+                let cleanup = timeout(Duration::from_secs(1), async {
+                    while weak_conn.upgrade().is_some() || weak_socket.upgrade().is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+                receiver.abort();
+                drop(server);
+                assert!(
+                    cleanup.is_ok(),
+                    "failed DTLS close left the receive task holding the connection and UDP socket"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn timed_out_connect_releases_its_udp_socket() {
+        LocalSet::new()
+            .run_until(async {
+                let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = sink.local_addr().unwrap();
+                let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+                let attempt = spawn_local(connect(addr, cert));
+                let mut packet = [0; 2048];
+                let (_, source_addr) = timeout(Duration::from_secs(1), sink.recv_from(&mut packet))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    attempt.await.unwrap(),
+                    Err((_, LanMouseConnectionError::Timeout))
+                ));
+                timeout(Duration::from_secs(1), async {
+                    loop {
+                        match UdpSocket::bind(source_addr).await {
+                            Ok(socket) => break socket,
+                            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                                tokio::task::yield_now().await
+                            }
+                            Err(error) => panic!("socket reuse failed: {error}"),
+                        }
+                    }
+                })
+                .await
+                .expect("timed-out connection retained its UDP socket");
+            })
+            .await;
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn active_client_starts_connection_without_input_send() {
@@ -605,6 +797,25 @@ mod tests {
                 })
                 .await
                 .expect("active client did not start a readiness connection");
+                let mut packet = [0; 2048];
+                let (_, source_addr) = timeout(Duration::from_secs(1), sink.recv_from(&mut packet))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(connection);
+                timeout(Duration::from_secs(1), async {
+                    loop {
+                        match UdpSocket::bind(source_addr).await {
+                            Ok(socket) => break socket,
+                            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                                tokio::task::yield_now().await
+                            }
+                            Err(error) => panic!("socket reuse failed: {error}"),
+                        }
+                    }
+                })
+                .await
+                .expect("dropping connection owner retained an in-flight socket");
             })
             .await;
     }
@@ -675,7 +886,10 @@ mod tests {
 
                 let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let conn: Arc<dyn Conn + Send + Sync> = Arc::new(socket);
-                let conns = Mutex::new(HashMap::from([(addr, conn.clone())]));
+                let conns = Mutex::new(HashMap::from([(
+                    addr,
+                    ActiveConnection::new(conn.clone(), CancellationToken::new()),
+                )]));
                 let ping_response = RefCell::new(HashSet::from([addr]));
                 let (tx, mut rx) = channel();
 
@@ -713,5 +927,36 @@ mod tests {
                 );
             })
             .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_failure_preserves_replacement_connection_and_heartbeat() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        let addr = "127.0.0.1:4243".parse().unwrap();
+        manager.set_active_addr(handle, Some(addr));
+        manager.set_alive(handle, true);
+        let old: Arc<dyn Conn + Send + Sync> =
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let new: Arc<dyn Conn + Send + Sync> =
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let old_entry = ActiveConnection::new(old.clone(), CancellationToken::new());
+        let old_tasks = old_entry.tasks.clone();
+        let new_entry = ActiveConnection::new(new.clone(), CancellationToken::new());
+        let new_tasks = new_entry.tasks.clone();
+        let conns = Mutex::new(HashMap::from([(addr, old_entry)]));
+        conns.lock().await.insert(addr, new_entry);
+        assert!(old_tasks.is_cancelled());
+        let responses = RefCell::new(HashSet::from([addr]));
+        let (tx, _rx) = channel();
+        fail_connection(&manager, handle, addr, &old, &conns, &responses, &tx).await;
+        assert!(manager.alive(handle));
+        assert_eq!(manager.active_addr(handle), Some(addr));
+        assert!(responses.borrow().contains(&addr));
+        assert!(!new_tasks.is_cancelled());
+        assert!(Arc::ptr_eq(
+            &conns.lock().await.get(&addr).unwrap().conn,
+            &new
+        ));
     }
 }
