@@ -617,3 +617,28 @@ Evidence includes `windows-password-change.log`,
 `windows-existing-pwsh-encoded.log` and `windows-module-pwsh7.log` in the
 temporary evidence directory. Deployment and live acceptance of the permanent
 correction remain incomplete.
+
+### Failure after the password change and temporary backend recovery
+
+The next user attempt again failed on installed revision `34c3cde8`. Linux
+request epoch 14 began at 20:40:11.254 and fell back at 20:40:16.302 with
+`target_signal_absent`. Request epoch 15 began at 20:40:18.390, reached
+`RemoteOwned` at 20:40:18.641 and fell back at 20:40:19.982 with
+`active_peer_readiness_lost`. Later confirmed gestures were rejected because
+both Windows input capabilities were false at receiver generation
+`2435712470454123170`.
+
+Windows' separate clock records a new lock (4800) at 20:39:08, keyboard wake
+(507) at 20:39:54, the same cursor-centering error at 20:39:58, and unlock
+(4801) at 20:40:19. The native log explicitly reports
+`not acknowledging enter ... pointer_centering failed`. These timestamps are
+reported in their original host clocks; the Windows clock remains behind Linux.
+The password change did not disable locking. The old backend again failed
+before unlock and remained disabled afterward. The temporary re-enable and
+readiness check did not establish a durable switching correction.
+
+Original evidence is retained in `windows-still-fails-latest-linux.log` and
+`windows-still-fails-latest-native.log`. The permanent source correction remains
+committed but undeployed. Approval for the previously proposed supported
+PowerShell runtime and deployment adapter remains pending; the latest failure
+report is not treated as dependency-change authorization.

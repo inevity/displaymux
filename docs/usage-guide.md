@@ -45,6 +45,8 @@ The current deployed revision, qualification results and remaining limits are in
    Automatic display wake from [the WakeDisplay design](WakeDisplaydesign.md)
    is not implemented. The Mac diagnostic wake used during qualification did
    not change this production limitation.
+   Windows also requires an unlocked interactive desktop. An empty account
+   password does not establish that state or prevent a later screen lock.
 2. Contact the configured outgoing edge, retreat inward, and contact it again
    within the configured double-contact interval. Holding the edge is one
    contact. A topology or capture-registration change restarts this gesture.
