@@ -1,12 +1,13 @@
 # Edge-switch implementation correspondence and correction
 
-Status: deployed source revision `61ed9160` has a confirmed Linux Layer Shell
-retreat-delivery regression: neither outgoing gesture reaches switch preparation.
-The correction passes local Rust and focused TLC checks; corrective deployment
-and live gesture verification are pending. Completion state:
-**Implementation incomplete**. The earlier successful installation/readiness
-checks did not establish functional switching. The unrestricted integrated TLC
-run remains inconclusive.
+Status: corrective source revision `34c3cde8` is deployed on Linux, macOS and
+Windows. The Linux Layer Shell retreat regression is corrected; live transfers,
+Enter acknowledgements, lease renewal and ordinary two-contact returns were
+observed for both peers. The Mac transfer required an awake display.
+Completion state: **Complete without some verification**. Scroll direction,
+display-change and held-input failure acceptance remain unverified; the
+unrestricted integrated TLC run remains inconclusive. Automatic display wake
+is a separate unimplemented design, not a capability established by this fix.
 The controlling outcome remains normal
 Linux → macOS/Windows → Linux operation, with contact → inward retreat → second
 contact in both remote return roles, retained idle return authority, released
@@ -81,7 +82,9 @@ implemented. A release advances the delivery epoch before its completion
 receipt, so a previously produced Begin cannot reactivate capture afterward.
 Termination closes the data receiver before awaiting release, waking a blocked
 sender. Failed cursor-show state survives backend recreation for another
-attempt. Native check/tests now pass; physical execution remains unverified.
+attempt. Native check/tests pass, and the corrective rollout observed normal
+Mac entry and return. Queue-saturation and native-failure timing remain
+unverified in the live system.
 
 ### Ownership across service, wire, and emulation queues
 
@@ -209,12 +212,12 @@ packet duplication/loss and controller restart.
 |---|---|
 | Ownership through capture/service/wire/emulation; exact packet lengths | Implemented; Linux and native Mac/Windows check/tests pass. |
 | Incoming application registry/reader ownership and replacement fencing | Implemented with the ownership change; application cleanup only, dependency limits above remain. |
-| Mac grab publication and queue mutex ordering | Implemented; ordering and queue component checks and native check/tests pass. Physical acceptance pending. |
+| Mac grab publication and queue mutex ordering | Implemented; component/native checks pass and normal Mac entry/return was observed. Queue-saturation and failure timing remain unverified live. |
 | Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native check/tests pass; physical acceptance pending. |
 | Input-release error accounting and Mac native-effect errors | Implemented; local error-injection regressions and API-accounting model pass. OS delivery is a separate unverified boundary. |
 | Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Selected handoff checks completed; unrestricted exploration is inconclusive. |
-| Native builds and coordinated deployment | Earlier installation completed at `61ed9160`; corrective matching-revision rollout pending for the Linux retreat regression below. |
-| Linux Layer Shell retreat delivery | Source correction, 98 affected Rust tests and focused TLC checks completed; native gesture verification pending. |
+| Native builds and coordinated deployment | Corrective rollout completed through Ansible at `34c3cde8`, with matching revisions and both peer capabilities verified. |
+| Linux Layer Shell retreat delivery | Source correction, 98 affected Rust tests and focused TLC checks pass; native two-contact transfers to both peers and their ordinary returns were observed. |
 | Combined Linux verification and usage documentation | Full workspace check/tests and clippy passed; affected tests rerun after the final controller/release-port change. Usage guide added. |
 
 The ownership-only verification used the existing offline dependency cache, without modifying
@@ -400,12 +403,11 @@ observed in these samples. These are bounded live observations, not a leak stres
 test or proof of unconditional dependency resource reclamation.
 
 The earlier installation completed, but the subsequent user check disproved
-functional completion, as detailed below. Physical Linux → macOS/Windows →
-Linux checks, two contacts separated by inward retreat, return after idle, Mac
-scroll direction, display reconfiguration and held-input cleanup have not been
-independently exercised in this rollout. The user has been asked for interactive
-Mac and Windows results. The unrestricted TLC graph and extra Mac clippy check
-retain the limits above; none is reported as passing.
+functional completion, as detailed below. The corrective rollout subsequently
+observed Linux → macOS/Windows → Linux operation with two-contact return gates.
+Scroll direction, display reconfiguration and held-input failure cleanup still
+need acceptance evidence. The unrestricted TLC graph and extra Mac clippy check
+retain the limits above; neither is reported as passing.
 
 ### Linux outgoing gesture regression after `61ed9160`
 
@@ -451,3 +453,53 @@ The confirmed-gesture witness is reached (226 / 138 / 5). These are bounded
 source-correspondence results, not physical or full integrated-system proof.
 Runner inputs and results are under `retreat-check-inputs/` and
 `retreat-check-runs/` in the evidence directory.
+
+### Corrective rollout and native switching results
+
+The correction was committed as `34c3cde` and deployed with the same existing
+Ansible command. All three native build/test/install sequences completed:
+Linux 39 successful tasks, macOS 34, Windows 52 and localhost 11, with zero
+failed or unreachable hosts. The log is `ansible-retreat-correction.log` in the
+evidence directory. All three installed Lan Mouse instances report
+`34c3cde8`; Linux sees both peers alive with keyboard and pointer ready.
+
+The installed Hyprland native cursor dispatcher supplied two contacts separated
+by inward retreat on the actual Layer Shell surfaces. The old running binary
+produced two Begin events but no delivered retreat. The same sequence against
+the corrected Linux service delivered `EdgeRetreated`, confirmed intent and
+reached preparation. This is production native-event-path evidence, rather
+than a synthetic call into the gate. It does not establish physical mouse
+feel or scroll direction.
+
+At 17:34:34 Linux local time, the Windows transfer reached `RemoteOwned`, with
+TV readback and both input owners set to `left`, Enter acknowledged and the
+lease renewed. At 17:34:47, its ordinary return emitted `PeerReleaseRequested`
+and restored the controller display and native local capture. Windows native
+logs show return intent primed, inward retreat and the second contact confirmed;
+its clock was approximately 20 seconds behind Linux. The later attempted test
+cleanup used an incorrect HTTP path and returned 404; it did not cause this
+already-completed return.
+
+An earlier Mac attempt during the rollout reached TV switching but was cancelled
+on a heartbeat/readiness loss before grant. Separately, the Mac reported display
+power state 0 and the TV reported no right-input video signal. A short native
+`caffeinate -u -t 2` diagnostic changed display power state to 4. With the display
+awake and the rollout settled, the native gesture at 17:42:31 reached
+`RemoteOwned`, TV readback and both owners `right`, Enter acknowledgement and
+repeated lease renewal. At 17:42:43, its ordinary return restored Linux.
+Mac native logs show the primed → retreat → confirmed sequence for the incoming
+return handle; the Mac clock was approximately seven seconds behind Linux.
+This demonstrates awake-display operation. It does not prove that display
+sleep caused the earlier heartbeat loss.
+
+The repository's [WakeDisplay design](WakeDisplaydesign.md) describes the
+online-peer/asleep-display/no-video condition, but its automatic wake protocol
+is not implemented. The diagnostic wake is not a production fix for that gap.
+No permanent power configuration was changed. Normal operation currently
+requires the target display to be awake.
+
+Matching Linux lifecycle evidence is retained in
+`retreat-native-transfer-results.log`; the Mac native return evidence is in
+`retreat-macos-native-return.log`. Final controller status is `ready=true`,
+`idle`, display and both logical owners `controller`,
+`native_capture_local=true`, `fallback_required=false`, and no last error.

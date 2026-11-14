@@ -35,7 +35,11 @@ The current deployed revision, qualification results and remaining limits are in
 
 1. Confirm both peers are connected and report `keyboard_ready` and
    `pointer_ready`. The existing `lan-mouse cli list --json` command includes
-   these fields and the peer build identity.
+   these fields and the peer build identity. The target display must also be
+   awake: peer readiness alone does not establish an active video signal.
+   Automatic display wake from [the WakeDisplay design](WakeDisplaydesign.md)
+   is not implemented. The Mac diagnostic wake used during qualification did
+   not change this production limitation.
 2. Contact the configured outgoing edge, retreat inward, and contact it again
    within the configured double-contact interval. Holding the edge is one
    contact. A topology or capture-registration change restarts this gesture.
