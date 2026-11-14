@@ -607,9 +607,11 @@ setting selects it, but real module execution then fails because 7.4 lacks
 The [Ansible target-runtime matrix](https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html)
 lists 7.6 LTS for Ansible 2.21. This identifies the unsupported 7.4 interpreter
 attempt; the underlying Windows PowerShell 5.1 startup defect remains unresolved.
-The proposed side-by-side 7.6.6 runtime addition and repository-owned deployment
-adapter await explicit dependency-change approval. No runtime has been added
-or upgraded and no third-party source has been patched.
+The user rejected the proposed side-by-side 7.6.6 runtime addition and
+repository-owned deployment adapter. That proposal is cancelled. No runtime
+has been added or upgraded and no third-party source has been patched.
+The deployment failure is separate from the running Lan Mouse incident;
+it does not establish PowerShell as a cause of failed input switching.
 
 Evidence includes `windows-password-change.log`,
 `windows-approved-key-install.log`, `windows-signedin-backend-recovery.log`,
@@ -639,6 +641,44 @@ readiness check did not establish a durable switching correction.
 
 Original evidence is retained in `windows-still-fails-latest-linux.log` and
 `windows-still-fails-latest-native.log`. The permanent source correction remains
-committed but undeployed. Approval for the previously proposed supported
-PowerShell runtime and deployment adapter remains pending; the latest failure
-report is not treated as dependency-change authorization.
+committed but undeployed. The subsequent user instruction rejects runtime
+installation; neither that proposal nor its deployment adapter is authorized.
+
+### Signed-in comparison without runtime changes
+
+Windows locked again at 20:55:22.708 and unlocked at 21:10:10.773 in its
+own clock. Before recovery, the same running process (PID 13828, interactive
+session 1, installed revision `34c3cde8`) still had a live network connection
+but advertised both input capabilities as false. The user reports that two
+Enter presses dismiss the lock/sign-in screens with the empty password.
+That does not mean Windows ceased locking: the Security log records both
+state transitions, and LogonUI was present before the reported sign-in.
+
+After confirming sign-in, the existing IPC re-enable operation returned
+`EmulationStatus=Enabled`; Linux then observed both capabilities true at
+receiver generation `2435712470454123171`. This is an explicit recovery of the
+old backend, not automatic recovery or deployment of the committed correction.
+
+The actual Linux compositor contact → inward retreat → second-contact sequence
+then created request epoch 20 at Linux local time 21:12:53.521. The controller
+verified the left TV input and entered `RemoteOwned` at 21:12:54.024, with
+keyboard and pointer owners `left`; Lan Mouse received the Enter acknowledgement.
+At 21:12:58.528, `PeerReleaseRequested` initiated the return. Windows' native
+log independently records its incoming return handle's primed → retreat →
+confirmed sequence. The controller returned to `Idle` at 21:12:58.830 with
+the display and both owners `controller`, native local capture confirmed,
+no required fallback and no last error. Windows' clock was about 20 seconds
+behind Linux; the original timestamps have not been silently aligned.
+
+This comparison establishes a working signed-in forward/ordinary-return path
+on the unchanged installed binary after explicit backend recovery. It supports
+the diagnosed persistent-disable mechanism; it does not establish automatic
+lock/unlock recovery, physical screen appearance or acceptance of the new fix.
+The correction remains **Implementation incomplete** until deployment and its
+native recovery acceptance complete. No PowerShell runtime, security policy,
+lock setting or third-party source was changed for this comparison.
+
+Evidence is retained in `windows-post-rejection-recovery.log`,
+`windows-post-rejection-switch-linux.log` and
+`windows-post-rejection-switch-native.log` under
+`tempary/edge-formal-20261113/`.
