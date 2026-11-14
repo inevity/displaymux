@@ -69,7 +69,12 @@ been published, even when the live Lan Mouse peer is ready.
 
 An input injection error retains the exact keys/buttons requiring release.
 They are retried before a recreated emulation backend becomes ready. Windows
-input-denial errors use the existing automatic retry policy. Other backend
+input-denial and cursor-positioning errors use the existing automatic retry
+policy. During a Windows lock/secure-desktop transition, readiness can remain
+false until native cursor access and injection become available again and
+pending input cleanup succeeds. Unlock Windows normally, wait for both input
+capabilities to become ready, then make a fresh two-contact gesture; an earlier
+failed Enter is not replayed. Other backend
 errors require their existing explicit re-enable operation after the underlying
 permission/display problem is resolved: `lan-mouse cli enable-emulation` or
 `lan-mouse cli enable-capture`. A failed cleanup must not be interpreted as

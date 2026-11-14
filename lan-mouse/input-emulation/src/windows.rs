@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EDD_GET_DEVICE_INTERFACE_NAME, SetCursorPos, XBUTTON1, XBUTTON2,
+    EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos, SetCursorPos, XBUTTON1, XBUTTON2,
 };
 use windows::core::PCWSTR;
 
@@ -156,7 +156,7 @@ impl Emulation for WindowsEmulation {
     fn center_pointer(&mut self, _handle: EmulationHandle) -> Result<(), EmulationError> {
         let rect = resolve_display_rect(self.display_selector.as_deref())?;
         let center = rect_center(rect);
-        unsafe { SetCursorPos(center.x, center.y) }.map_err(windows_io_error)?;
+        unsafe { SetCursorPos(center.x, center.y) }.map_err(windows_cursor_error)?;
         self.pointer_motion.reset();
         Ok(())
     }
@@ -282,8 +282,8 @@ fn wide_string(value: &[u16]) -> String {
     String::from_utf16_lossy(&value[..len])
 }
 
-fn windows_io_error(error: windows::core::Error) -> EmulationError {
-    io::Error::other(error.to_string()).into()
+fn windows_cursor_error(error: windows::core::Error) -> EmulationError {
+    EmulationError::WindowsCursorPosition(io::Error::other(error.to_string()))
 }
 
 fn rect_center(rect: RECT) -> POINT {
@@ -338,6 +338,15 @@ fn send_input(input: INPUT) -> Result<(), EmulationError> {
 }
 
 fn probe_input_available() -> Result<(), WindowsEmulationCreationError> {
+    // Cursor access requires this thread's desktop to be the input desktop.
+    // Keep readiness false during lock/secure-desktop transitions without moving
+    // the user's pointer while the existing backend-recreation timer retries.
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.map_err(|error| {
+        WindowsEmulationCreationError::InputUnavailable(io::Error::other(format!(
+            "GetCursorPos cannot access the input desktop: {error}"
+        )))
+    })?;
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -480,6 +489,16 @@ fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_position_failure_without_extended_error_is_recoverable() {
+        let error = windows_cursor_error(windows::core::Error::from_hresult(
+            windows::core::HRESULT(0),
+        ));
+
+        assert!(error.to_string().contains("SetCursorPos failed"));
+        assert!(super::super::InputEmulationError::Emulate(error).is_transient_input_unavailable());
+    }
 
     #[test]
     fn monitor_center_handles_negative_desktop_coordinates() {

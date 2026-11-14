@@ -10,6 +10,15 @@ ordering requirement. A `corrected` configuration name is not a production
 qualification, and passing selected witness schedules is not an unrestricted
 state-space pass. The audit records exact bounds, fairness and source limits.
 
+`WindowsCursorRecovery.tla` models the later failed Windows cursor-center and
+post-unlock readiness latch. Its default configuration passes recovery after
+external native-access restoration (22 distinct states); the `latched` and
+`no-cursor-probe` configurations fail their intended properties and the
+`recovery-witness` configuration reaches restored readiness. The
+[implementation record](../docs/edge_switch_code_correspondence_2026-11-13.md#windows-recovery-after-a-locked-desktop-centering-failure)
+records the scope, fairness, native checks and deployment limit. This component
+result does not establish physical lock/unlock recovery or integrated correctness.
+
 `TvDisplaySwitch.tla` is mechanically extracted from the TLA+ code block in
 `../docs/fullscreenmultiviewswitchdesign.md`. Keep the two copies identical.
 

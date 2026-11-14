@@ -766,7 +766,7 @@ impl EmulationTask {
                 Ok(()) => false,
                 Err(error) => {
                     let retry_automatically = error.is_transient_input_unavailable();
-                    log::warn!("input emulation exited: {error}");
+                    tracing::warn!(%error, retry_automatically, "input emulation exited");
                     retry_automatically
                 }
             };

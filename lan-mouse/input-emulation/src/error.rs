@@ -12,7 +12,12 @@ impl InputEmulationError {
             return error.is_transient_input_unavailable();
         }
         #[cfg(windows)]
-        if matches!(self, Self::Emulate(EmulationError::WindowsSendInput(_))) {
+        if matches!(
+            self,
+            Self::Emulate(
+                EmulationError::WindowsSendInput(_) | EmulationError::WindowsCursorPosition(_)
+            )
+        ) {
             return true;
         }
         false
@@ -49,6 +54,9 @@ pub enum EmulationError {
     #[cfg(windows)]
     #[error("Windows SendInput submitted no event: `{0}`")]
     WindowsSendInput(io::Error),
+    #[cfg(windows)]
+    #[error("Windows SetCursorPos failed to position the pointer: `{0}`")]
+    WindowsCursorPosition(io::Error),
 }
 
 #[derive(Debug, Error)]
@@ -213,8 +221,6 @@ mod tests {
 
         assert!(runtime_error.is_transient_input_unavailable());
         assert!(creation_error.is_transient_input_unavailable());
-        assert!(
-            InputEmulationError::Create(creation_error).is_transient_input_unavailable()
-        );
+        assert!(InputEmulationError::Create(creation_error).is_transient_input_unavailable());
     }
 }

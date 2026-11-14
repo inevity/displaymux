@@ -4,7 +4,9 @@ Status: corrective source revision `34c3cde8` is deployed on Linux, macOS and
 Windows. The Linux Layer Shell retreat regression is corrected; live transfers,
 Enter acknowledgements, lease renewal and ordinary two-contact returns were
 observed for both peers. The Mac transfer required an awake display.
-Completion state: **Complete without some verification**. Scroll direction,
+The later Windows lock/unlock incident and its recovery correction are recorded
+below. That correction is locally/native verified but deployment is blocked;
+the current requested fix is **Implementation incomplete**. Scroll direction,
 display-change and held-input failure acceptance remain unverified; the
 unrestricted integrated TLC run remains inconclusive. Automatic display wake
 is a separate unimplemented design, not a capability established by this fix.
@@ -503,3 +505,68 @@ Matching Linux lifecycle evidence is retained in
 `retreat-macos-native-return.log`. Final controller status is `ready=true`,
 `idle`, display and both logical owners `controller`,
 `native_capture_local=true`, `fallback_required=false`, and no last error.
+
+### Windows recovery after a locked-desktop centering failure
+
+At Windows local time 18:28:34, Security event 4800 records workstation lock.
+The 18:34 Enter attempt reached `WindowsEmulation::center_pointer`, but
+`SetCursorPos` returned failure. The Win32 error wrapper reported error code
+zero; that diagnostic does not mean the cursor operation succeeded. Enter was
+not acknowledged, and emulation readiness became false. Security event 4801
+records unlock at 18:36:40, yet the connected peer continued advertising both
+input capabilities as unavailable. Original evidence is retained in
+`windows-switch-native-error.log`, `windows-switch-session-events.log` and
+`windows-switch-latest.log` under the evidence directory.
+
+The persistent failure is caused by error classification: the old cursor
+failure mapper converted the error to generic `EmulationError::Io`.
+`EmulationTask::run` only schedules automatic recovery for errors classified
+as transient input unavailability. Consequently the failed center disabled
+emulation and waited indefinitely for explicit re-enable, even after unlock.
+The session lock is consistent with the Win32 input-desktop precondition;
+the zero error code does not independently identify which native precondition
+failed. The subsequent readiness latch is established by the source path and
+live state, independently of that uncertainty.
+
+Cursor-operation failures now retain a distinct `WindowsCursorPosition` error
+and use the existing automatic recreation timer. Backend creation checks
+`GetCursorPos` before the existing zero-motion `SendInput` probe, so inaccessible
+cursor state cannot pass that probe merely because injection is accepted.
+This does not assert that cursor reads prove every later write will succeed:
+a later centering failure remains fallible and takes the same recovery path.
+Readiness is published only after existing pending input-release recovery.
+An unsuccessful Enter is still rejected; recovery does not replay it.
+No power, lock, desktop security or display selection setting is changed.
+
+Linux workspace/all-feature `cargo check`, 256 tests (two existing ignored)
+and workspace/all-target/all-feature clippy passed, with existing warnings.
+Native Windows `cargo check --frozen -p lan-mouse -p input-emulation
+--no-default-features` and all ten input-emulation tests passed through
+Ansible raw against the transferred first-party source patch. Native checks
+used the installed GNU toolchain and existing offline dependency cache; no
+dependency source or configuration was changed. Their log is
+`windows-recovery-native-checks.log`.
+
+`WindowsCursorRecovery` supplies one failed cursor-centering attempt, four
+initial cursor-read/injection combinations and an optional external restoration
+of native access. It checks the worker's cleanup, timer, probe and generation
+states (epochs 1–3), excluding held input, transport, TV and OS internals.
+Weak fairness applies to failure processing, completed cleanup, the retry
+timer and available probe results. It does not force unlock or another gesture.
+Deadlock checking is enabled with explicit terminal self-loops and no state
+constraints or reductions. SANY passed. TLC `2026.09.03.193042` completed the
+corrected model: 40 generated / 22 distinct states / depth 7, all three
+invariants and `RecoveryAfterUnlock` passed. The old latch fails that liveness
+property (26 / 14 / 4); removing the cursor probe fails
+`NoFalseProbeRecovery` (32 / 20 / 5); the restored-readiness witness is reached
+(35 / 21 / 6). This component check does not replace the earlier unrestricted
+integrated check, which remains inconclusive.
+
+Deployment and live verification of the new revision remain blocked by the
+Windows Ansible module bootstrap returning exit 1 with empty stdout/stderr,
+before the requested `win_command`/`win_shell` module runs. Raw commands and
+native checking work. Current shell configuration matches the Windows SSH
+default shell; security-product/event inspection has not established a
+security block. No third-party Ansible source or host security policy has
+been modified. A targeted explicit backend re-enable restored live readiness
+on the old revision, but that is not deployment or acceptance of this fix.
