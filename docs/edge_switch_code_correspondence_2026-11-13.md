@@ -1,13 +1,15 @@
 # Edge-switch implementation correspondence and correction
 
-Status: corrective source revision `34c3cde8` is deployed on Linux, macOS and
-Windows. The Linux Layer Shell retreat regression is corrected; live transfers,
-Enter acknowledgements, lease renewal and ordinary two-contact returns were
-observed for both peers. The Mac transfer required an awake display.
-The later Windows lock/unlock incident and its recovery correction are recorded
-below. That correction is locally/native verified but deployment is blocked;
-the current requested fix is **Implementation incomplete**. Scroll direction,
-display-change and held-input failure acceptance remain unverified; the
+Status: Windows recovery correction `cf1b469` is deployed on Linux, macOS and
+Windows as source revision `2aaa20f7`. Native tests/builds, the additional Windows
+check, all three running revisions, both peers' input readiness and controller
+health are verified. The post-rollout native Linux → Windows → Linux check
+also completed, including the ordinary two-contact return. Completion state:
+**Complete without some verification**: live lock/unlock recovery acceptance
+remains unverified. Earlier transfers, Enter acknowledgements, lease renewal
+and ordinary two-contact returns below
+were observed on `34c3cde8`, with the Mac display awake. Scroll direction,
+display-change and held-input failure acceptance also remain unverified; the
 unrestricted integrated TLC run remains inconclusive. Automatic display wake
 is a separate unimplemented design, not a capability established by this fix.
 The controlling outcome remains normal
@@ -218,7 +220,7 @@ packet duplication/loss and controller restart.
 | Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native check/tests pass; physical acceptance pending. |
 | Input-release error accounting and Mac native-effect errors | Implemented; local error-injection regressions and API-accounting model pass. OS delivery is a separate unverified boundary. |
 | Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Selected handoff checks completed; unrestricted exploration is inconclusive. |
-| Native builds and coordinated deployment | Corrective rollout completed through Ansible at `34c3cde8`, with matching revisions and both peer capabilities verified. |
+| Native builds and coordinated deployment | Recovery update completed through Ansible at `2aaa20f7`, with matching running revisions and both peer capabilities verified; Windows used the existing raw transport as detailed below. |
 | Linux Layer Shell retreat delivery | Source correction, 98 affected Rust tests and focused TLC checks pass; native two-contact transfers to both peers and their ordinary returns were observed. |
 | Combined Linux verification and usage documentation | Full workspace check/tests and clippy passed; affected tests rerun after the final controller/release-port change. Usage guide added. |
 
@@ -682,3 +684,93 @@ Evidence is retained in `windows-post-rejection-recovery.log`,
 `windows-post-rejection-switch-linux.log` and
 `windows-post-rejection-switch-native.log` under
 `tempary/edge-formal-20261113/`.
+
+### Recovery correction rollout at `2aaa20f7`
+
+The user explicitly requested deployment. The Windows `win_command` preflight
+still failed with exit 1, empty module stdout and no JSON result. Plain SSH and
+Ansible's existing raw transport worked. The update therefore used raw Ansible
+commands for the existing Windows installation's native check, tests, build,
+binary replacement and supervisor verification. No runtime was installed,
+dependency source changed, third-party adapter added or host lock policy changed.
+The normal Windows module bootstrap remains unresolved; this rollout does not
+qualify that route or first-time host provisioning.
+
+The normal playbook prepared the current source bundle with the unchanged
+`a1c2a6e4b1ad` dependency archive. SFTP transferred the first-party bundle to
+the existing Windows build path. Its SHA-256 was checked before updating the
+disposable source checkout to full commit
+`2aaa20f7f7d2c6ec12c3b2c264c309641df3118b`. The exact previously tested local
+source patch was preserved and checked before replacement; the existing Cargo
+configuration, dependency cache and installed GNU toolchain were retained.
+
+Windows frozen metadata resolution, `cargo check --frozen -p lan-mouse -p input-emulation --no-default-features`,
+the existing eight-package no-GTK test command and the
+`lan-mouse-release` build passed. The tests report 179 passed, none failed and
+two existing clipboard tests ignored. The release build completed in 4m 27s.
+The initial deployment check incorrectly applied PowerShell's array `-notmatch`
+operator to multiline version output; checking the joined string correctly
+confirmed `commit_hash:2aaa20f7`. No source correction or repeated test run was
+needed for that verification-command defect.
+
+The first replacement attempt stopped at the interactive-desktop guard before
+stopping or replacing the running daemon. Windows then became unreachable with
+`No route to host`. When connectivity returned, console sign-in at Windows
+local time 21:46 and Explorer ownership for Cecilia in session 1 were confirmed.
+The preserved release candidate had the same digest. Replacement then completed
+with the existing scheduled supervisor: daemon PID 4128 in session 1, parent
+supervisor PID 11300 and task state `Running`. Configuration, certificate and
+wrapper byte hashes were preserved, and the certificate fingerprint matched
+the inventory. The installed candidate SHA-256 is
+`25a008e1afaa5ce737ffa022bcc3164157f2cbe69b9b2b69368ce68e9c5ab3b3`.
+The old executable is retained in the Windows build checkout's `tempary/`.
+
+The existing playbook then completed for `localhost:linux_desktop:mac_desktop`.
+Linux's native package tests/build, controller tests/build and service readiness
+checks passed. The Mac native tests/build and persistent signing-identity checks
+passed, and its LaunchAgent restarted. The recap reports Linux 39 successful
+tasks, Mac 34 and localhost 11, with zero failed or unreachable hosts in that
+playbook run. The separate Windows raw installation returned success. Linux
+and Mac used their existing toolchains and dependency caches.
+
+Post-installation checks found source revision `2aaa20f7` on all three hosts.
+Linux observed both peers alive with keyboard and pointer readiness true; the
+controller was ready and idle with display/input owners `controller`, native
+local capture confirmed, no required fallback and no last error.
+
+The first native compositor test did not deliver either contact to Lan Mouse
+and created no switch request. Follow-up inspection found Linux's `hyprlock`
+process active;
+the actual Layer Shell barriers were present at both display edges for the new
+daemon, and DPMS was on. The user then confirmed both desktops were unlocked,
+and the lock process had exited before repeating the same gesture. The idle
+status from the locked attempt is not counted as successful two-contact or
+lock/unlock recovery acceptance. No lock process or security setting was
+changed by the agent to obtain a passing result.
+
+On the unlocked run, first contact primed the native gate and left the controller
+idle with local owners and no active request. Retreat and second contact then
+confirmed the gate and created request epoch 24. At Linux local time 22:07:33.839,
+the controller entered `RemoteOwned`, observed TV input `left`, assigned both
+input owners to Windows and received the Enter acknowledgement. Renewal
+continued at 22:07:38, 22:07:43 and 22:07:48. At 22:07:48.938, a peer release
+started the ordinary return; Windows' separate clock records its incoming
+handle's primed → retreat → confirmed sequence at 22:07:25–26. At Linux
+22:07:49.287, the controller was idle with the display and both input owners
+restored locally, native local capture confirmed, no required fallback and
+no last error. No manual controller-cancel request was used for that return.
+Windows also reported its connected Linux peer at `2aaa20f7`.
+
+This establishes the new revision's normal native Windows entry/ordinary-return
+path after an unlocked start. A locked-Windows centering failure followed by
+automatic recovery was not induced during this rollout; its live failure timing
+remains unverified despite the native regression and bounded model results.
+
+Rollout evidence is under `tempary/edge-formal-20261113/deploy-now-*.log`,
+particularly `windows-candidate`, `windows-install-resumed`, `linux-macos`,
+`windows-startup` and `macos-version`. The new native run is retained in
+`deploy-now-native-switch-{linux,windows}.log` and
+`deploy-now-windows-unlocked-entry.json`; final controller state is in
+`deploy-now-final-controller.json`. Deployment and the normal Windows round trip
+are verified; locked-Windows recovery acceptance and the earlier unrestricted
+formal/native-OS limits remain explicit.

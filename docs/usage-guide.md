@@ -30,6 +30,13 @@ The current deployed revision, qualification results and remaining limits are in
    Group variables load automatically. Native builds and tests run on their
    destination OS; a Linux check cannot compile the Mac/Windows backend paths.
    Do not bypass a failed native check by disabling tests for this rollout.
+
+   On the installation recorded here, the normal Windows module bootstrap is
+   still unavailable. The `2aaa20f7` update used the existing Ansible raw
+   transport for the Windows native check/tests/build and executable update,
+   preserving its configuration, certificate and scheduled supervisor. Linux
+   and macOS used the normal playbook. See the [rollout record](edge_switch_code_correspondence_2026-11-13.md#recovery-correction-rollout-at-2aaa20f7)
+   for the checks and limits; no PowerShell/runtime installation was required.
 4. Complete the one-time external permissions from the deployment guide:
    macOS Accessibility/input permissions, interactive Windows logon, the LG
    pairing key, and the Linux firewall rules. Configuration and service setup
@@ -77,15 +84,14 @@ been published, even when the live Lan Mouse peer is ready.
 An input injection error retains the exact keys/buttons requiring release.
 They are retried before a recreated emulation backend becomes ready. Windows
 input-denial and cursor-positioning errors use the existing automatic retry
-policy in the corrected source. The cursor-positioning correction is committed
-as `cf1b469` but is not yet deployed to the three-host installation recorded in
+policy. The cursor-positioning correction `cf1b469` is deployed on all three
+hosts as revision `2aaa20f7`, as recorded in
 the [implementation record](edge_switch_code_correspondence_2026-11-13.md).
-Installed revision `34c3cde8` can remain disabled after a cursor-positioning
-failure even after unlock; a successful explicit recovery and switch does not
-establish automatic recovery. During a Windows lock/secure-desktop transition,
-readiness can remain false until native cursor access and injection become available again and
-pending input cleanup succeeds. Unlock Windows normally, wait for both input
-capabilities to become ready, then make a fresh two-contact gesture; an earlier
+The older `34c3cde8` could remain disabled after a cursor-positioning failure
+even after unlock. During a Windows lock/secure-desktop transition, readiness
+can remain false until native cursor access and injection become available
+again and pending input cleanup succeeds. Unlock Windows normally, wait for
+both input capabilities to become ready, then make a fresh two-contact gesture; an earlier
 failed Enter is not replayed. Other backend
 errors require their existing explicit re-enable operation after the underlying
 permission/display problem is resolved: `lan-mouse cli enable-emulation` or
@@ -107,6 +113,11 @@ layout changes. Check both visible behavior and matching lifecycle logs.
 After the second outgoing contact, verify `edge intent confirmed` followed by
 `preparing switch request` in the Linux log. Repeated `edge intent primed`
 without confirmation means the gesture has not reached the controller.
+Unlock the Linux desktop before this check: a running service, visible capture
+barriers and peer readiness do not establish that a native gesture can reach
+the regular desktop while Hyprlock is active. Keep the target Windows desktop
+unlocked too; repeated synthetic cursor placement on a locked Linux desktop is
+not an end-to-end switching test.
 
 The formal models check specified finite states and interleavings. They do not
 prove Quartz/Win32 event delivery, actual displayed TV frames, or unconditional
