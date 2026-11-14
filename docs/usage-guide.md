@@ -83,6 +83,9 @@ contact held at the edge, an actual inward retreat, repeated re-entry, and a
 return after input inactivity. Confirm vertical/horizontal scrolling, release
 of a held key/button, and recovery after the shared display activates or its
 layout changes. Check both visible behavior and matching lifecycle logs.
+After the second outgoing contact, verify `edge intent confirmed` followed by
+`preparing switch request` in the Linux log. Repeated `edge intent primed`
+without confirmation means the gesture has not reached the controller.
 
 The formal models check specified finite states and interleavings. They do not
 prove Quartz/Win32 event delivery, actual displayed TV frames, or unconditional

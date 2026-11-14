@@ -1,11 +1,12 @@
 # Edge-switch implementation correspondence and correction
 
-Status: deployed source revision `61ed9160` on Linux, macOS and Windows after
-Linux and native Mac/Windows check/tests. Ansible completed without failed or
-unreachable hosts; both peers report keyboard and pointer readiness.
-Completion state: **Complete without some verification**. Physical switch/return
-acceptance is awaiting the user's interactive checks, and the unrestricted
-integrated TLC run remains inconclusive.
+Status: deployed source revision `61ed9160` has a confirmed Linux Layer Shell
+retreat-delivery regression: neither outgoing gesture reaches switch preparation.
+The correction passes local Rust and focused TLC checks; corrective deployment
+and live gesture verification are pending. Completion state:
+**Implementation incomplete**. The earlier successful installation/readiness
+checks did not establish functional switching. The unrestricted integrated TLC
+run remains inconclusive.
 The controlling outcome remains normal
 Linux → macOS/Windows → Linux operation, with contact → inward retreat → second
 contact in both remote return roles, retained idle return authority, released
@@ -212,7 +213,8 @@ packet duplication/loss and controller restart.
 | Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native check/tests pass; physical acceptance pending. |
 | Input-release error accounting and Mac native-effect errors | Implemented; local error-injection regressions and API-accounting model pass. OS delivery is a separate unverified boundary. |
 | Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Selected handoff checks completed; unrestricted exploration is inconclusive. |
-| Native builds and coordinated deployment | Completed through Ansible at `61ed9160`; all three services and matching peer identities verified. Physical acceptance remains unverified. |
+| Native builds and coordinated deployment | Earlier installation completed at `61ed9160`; corrective matching-revision rollout pending for the Linux retreat regression below. |
+| Linux Layer Shell retreat delivery | Source correction, 98 affected Rust tests and focused TLC checks completed; native gesture verification pending. |
 | Combined Linux verification and usage documentation | Full workspace check/tests and clippy passed; affected tests rerun after the final controller/release-port change. Usage guide added. |
 
 The ownership-only verification used the existing offline dependency cache, without modifying
@@ -397,9 +399,55 @@ traffic; the deployed Mac daemon had 16 numeric descriptors. No exhaustion was
 observed in these samples. These are bounded live observations, not a leak stress
 test or proof of unconditional dependency resource reclamation.
 
-Implementation and installation are complete. Physical Linux → macOS/Windows →
+The earlier installation completed, but the subsequent user check disproved
+functional completion, as detailed below. Physical Linux → macOS/Windows →
 Linux checks, two contacts separated by inward retreat, return after idle, Mac
 scroll direction, display reconfiguration and held-input cleanup have not been
 independently exercised in this rollout. The user has been asked for interactive
 Mac and Windows results. The unrestricted TLC graph and extra Mac clippy check
 retain the limits above; none is reported as passing.
+
+### Linux outgoing gesture regression after `61ed9160`
+
+The user reported no response when crossing either Linux edge. Live logs at
+17:01–17:02 local time show native pointer entry and confirmed pointer lock,
+`CaptureEvent::Begin`, and `edge intent primed` on both handles. They also show
+native pointer Leave and a queued event, but no delivered `EdgeRetreated`, no
+confirmed intent, and no controller switch request. Evidence is retained in
+`tempary/edge-formal-20261113/linux-no-switch-20261113.log`.
+
+The affected production path is Layer Shell Leave/Unlocked → native queue →
+`InputCapture::poll_next` → `CaptureTask` → `EdgeIntentGate` → controller
+preparation. Both native callbacks copied `focused_source` before `ungrab`.
+`ungrab` advances the delivery epoch. They then queued retreat with the copied
+old epoch, so the wrapper correctly rejected it as stale. The first contact
+could prime the gate, but every subsequent contact lacked retreat evidence.
+The new delivery fencing introduced this regression; peer connectivity and the
+controller's initial observation cache were not its cause.
+
+Both callbacks now use `queue_released_retreat` after native release. It binds
+the completed retreat to the post-release delivery epoch while preserving the
+registration and geometry context captured with the observation. The wrapper's
+raw-event fence remains strict, so old Begin/input and obsolete geometry or
+registration remain rejectable. Unit regressions cover all four edge positions,
+stale Begin, geometry invalidation and absent focus. Workspace/all-feature
+`cargo check`, 11 capture tests, 87 Lan Mouse tests, workspace all-target/all-feature
+clippy and formatting passed. Clippy retains existing warnings.
+
+`NativeRetreatDelivery` checks the producer → queue → consumer → second-contact
+path for all four edges and both Leave/Unlocked callbacks. It includes independent
+geometry/registration invalidation and an additional release after publication.
+The two contacts are supplied by the scenario; weak fairness applies only to
+runnable callback/queue/contact processing. No fairness forces recovery or a new
+human gesture. Bounds are two queued events, delivery values 0–2, and geometry
+and registration values 0–1. Deadlock checking is enabled with an explicit
+completed-state self-loop; no constraints, symmetry or view are used.
+
+SANY passed using the audit's Java/TLC identity. The corrected configuration
+completed at 648 generated / 336 distinct states / depth 8. The old-identity
+configuration fails `CurrentGestureCompletes` (226 / 136 / 5); the deliberately
+rebound-context mutant fails `NoObsoleteObservationAccepted` (257 / 174 / 5).
+The confirmed-gesture witness is reached (226 / 138 / 5). These are bounded
+source-correspondence results, not physical or full integrated-system proof.
+Runner inputs and results are under `retreat-check-inputs/` and
+`retreat-check-runs/` in the evidence directory.

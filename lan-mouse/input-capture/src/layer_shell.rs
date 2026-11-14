@@ -173,6 +173,19 @@ fn queue_confirmed_begin(
     pending_events.insert(insert_at, (source, CaptureEvent::Begin));
 }
 
+fn queue_released_retreat(
+    pending_events: &mut VecDeque<(CaptureSource, CaptureEvent)>,
+    context: &CaptureContext,
+    source: Option<CaptureSource>,
+) {
+    if let Some(mut source) = source {
+        // The leave/unlock callback itself releases capture. Bind its completed
+        // retreat to that release, retaining the observed registration/context.
+        source.delivery_epoch = context.delivery_epoch();
+        pending_events.push_back((source, CaptureEvent::EdgeRetreated));
+    }
+}
+
 struct Inner {
     state: State,
     queue: EventQueue<State>,
@@ -1012,10 +1025,7 @@ impl Dispatch<WlPointer, ()> for State {
                 app.ungrab();
                 app.focused = None;
                 app.focused_serial = None;
-                if let Some(source) = retreated_source {
-                    app.pending_events
-                        .push_back((source, CaptureEvent::EdgeRetreated));
-                }
+                queue_released_retreat(&mut app.pending_events, &app.context, retreated_source);
                 app.trace_capture_state("after_pointer_leave");
             }
             wl_pointer::Event::Button {
@@ -1204,9 +1214,8 @@ impl Dispatch<ZwpLockedPointerV1, ()> for State {
                     app.pending_events.retain(|(queued_source, event)| {
                         *queued_source != source || *event != CaptureEvent::Begin
                     });
-                    app.pending_events
-                        .push_back((source, CaptureEvent::EdgeRetreated));
                 }
+                queue_released_retreat(&mut app.pending_events, &app.context, lost_source);
             }
             _ => {}
         }
@@ -1386,5 +1395,50 @@ mod tests {
             Some((source, CaptureEvent::Begin))
         );
         assert_eq!(pending_events.pop_front(), Some((source, modifiers)));
+    }
+
+    #[test]
+    fn native_retreat_survives_its_own_release_without_reviving_stale_input() {
+        for position in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            let context = CaptureContext::default();
+            let observed = context.source(position, 7);
+            let mut pending = VecDeque::from([(observed, CaptureEvent::Begin)]);
+
+            context.release_delivery();
+            queue_released_retreat(&mut pending, &context, Some(observed));
+
+            let (old_begin, event) = pending.pop_front().unwrap();
+            assert_eq!(event, CaptureEvent::Begin);
+            assert!(!context.source_is_current(old_begin));
+            let (retreat, event) = pending.pop_front().unwrap();
+            assert_eq!(event, CaptureEvent::EdgeRetreated);
+            assert!(context.source_is_current(retreat));
+            assert_eq!(retreat.position, observed.position);
+            assert_eq!(retreat.registration, observed.registration);
+            assert_eq!(retreat.context_epoch, observed.context_epoch);
+        }
+    }
+
+    #[test]
+    fn releasing_retreat_cannot_rebind_an_obsolete_geometry_context() {
+        let context = CaptureContext::default();
+        let observed = context.source(Position::Left, 7);
+        let mut pending = VecDeque::new();
+
+        context.invalidate();
+        context.release_delivery();
+        queue_released_retreat(&mut pending, &context, Some(observed));
+
+        let (retreat, event) = pending.pop_front().unwrap();
+        assert_eq!(event, CaptureEvent::EdgeRetreated);
+        assert_eq!(retreat.context_epoch, observed.context_epoch);
+        assert!(!context.source_is_current(retreat));
+        queue_released_retreat(&mut pending, &context, None);
+        assert!(pending.is_empty());
     }
 }
