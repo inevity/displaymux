@@ -565,8 +565,18 @@ integrated check, which remains inconclusive.
 Deployment and live verification of the new revision remain blocked by the
 Windows Ansible module bootstrap returning exit 1 with empty stdout/stderr,
 before the requested `win_command`/`win_shell` module runs. Raw commands and
-native checking work. Current shell configuration matches the Windows SSH
+native checking work. A separate native PowerShell child also exits -1 with
+empty stdout/stderr for Microsoft's documented UTF-16LE/base64 encoded form
+of the fixed command `Write-Output ENCODED_ALIVE`. The equivalent plain
+`-Command` succeeds. Generating the encoding on Windows and capturing the
+child's streams directly with explicit pipe handles reproduces the failure,
+independently of Ansible's module and output handling. Evidence is in
+`windows-encoded-command-native.log` and
+`windows-encoded-command-captured.log`; the underlying Windows startup cause
+remains unidentified. Current shell configuration matches the Windows SSH
 default shell; security-product/event inspection has not established a
 security block. No third-party Ansible source or host security policy has
 been modified. A targeted explicit backend re-enable restored live readiness
 on the old revision, but that is not deployment or acceptance of this fix.
+Windows locked again at 18:58:12 local time; a normal interactive unlock is
+also required before live switch acceptance can continue.
