@@ -670,7 +670,10 @@ impl Emulation for MacOSEmulation {
         let observed = self
             .get_mouse_location()
             .ok_or_else(|| io::Error::other("could not verify pointer centering"))?;
-        if observed != center || resolve_display(self.display_selector)? != display {
+        if observed.x != center.x
+            || observed.y != center.y
+            || resolve_display(self.display_selector)? != display
+        {
             return Err(io::Error::other("pointer or display changed while centering").into());
         }
         Ok(())
@@ -853,7 +856,7 @@ mod tests {
     #[test]
     fn display_center_preserves_the_shifted_shared_display() {
         let center = display_center((-2208.0, -2160.0, 1630.0, 0.0));
-        assert_eq!(center, CGPoint::new(-289.0, -1080.0));
+        assert_eq!((center.x, center.y), (-289.0, -1080.0));
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -1,8 +1,9 @@
 # Edge-switch implementation correspondence and correction
 
-Status: source correction committed as `9e47b33`; local Rust/component checks
-completed. Native host verification and deployment are blocked on explicit
-source-transfer approval. The unrestricted integrated TLC run is inconclusive.
+Status: source correction committed as `9e47b33`; Linux and native Mac/Windows
+check/tests completed after the native compilation corrections described below.
+Source transfer is approved; coordinated Ansible deployment is pending.
+The unrestricted integrated TLC run is inconclusive.
 The controlling outcome remains normal
 Linux → macOS/Windows → Linux operation, with contact → inward retreat → second
 contact in both remote return roles, retained idle return authority, released
@@ -77,7 +78,7 @@ implemented. A release advances the delivery epoch before its completion
 receipt, so a previously produced Begin cannot reactivate capture afterward.
 Termination closes the data receiver before awaiting release, waking a blocked
 sender. Failed cursor-show state survives backend recreation for another
-attempt. Native builds and physical execution remain unverified.
+attempt. Native check/tests now pass; physical execution remains unverified.
 
 ### Ownership across service, wire, and emulation queues
 
@@ -203,13 +204,13 @@ packet duplication/loss and controller restart.
 
 | Correction | State |
 |---|---|
-| Ownership through capture/service/wire/emulation; exact packet lengths | Implemented; Linux check and 99 affected tests pass. Native build matrix remains pending. |
+| Ownership through capture/service/wire/emulation; exact packet lengths | Implemented; Linux and native Mac/Windows check/tests pass. |
 | Incoming application registry/reader ownership and replacement fencing | Implemented with the ownership change; application cleanup only, dependency limits above remain. |
-| Mac grab publication and queue mutex ordering | Implemented; ordering and queue component checks pass. Native build/execution blocked on approval. |
-| Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native build/execution blocked on approval. |
+| Mac grab publication and queue mutex ordering | Implemented; ordering and queue component checks and native check/tests pass. Physical acceptance pending. |
+| Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native check/tests pass; physical acceptance pending. |
 | Input-release error accounting and Mac native-effect errors | Implemented; local error-injection regressions and API-accounting model pass. OS delivery is a separate unverified boundary. |
 | Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Selected handoff checks completed; unrestricted exploration is inconclusive. |
-| Native builds and coordinated deployment | Blocked: automatic approval review rejected source transfer to the Mac build host. Windows/native/live acceptance depends on the same requested approval. No new deployment has occurred. |
+| Native builds and coordinated deployment | Source transfer approved; native Mac/Windows check/tests pass. Coordinated Ansible installation and live acceptance pending. |
 | Combined Linux verification and usage documentation | Full workspace check/tests and clippy passed; affected tests rerun after the final controller/release-port change. Usage guide added. |
 
 The ownership-only verification used the existing offline dependency cache, without modifying
@@ -319,17 +320,43 @@ Superseded/interrupted exploratory runs are also not passes.
 The exact config bounds remain two peers, two visits, two receiver
 sessions, four release serials per peer, two wire/service messages and TTL two.
 
-Native verification is blocked by automatic approval review of
+Native verification was initially blocked by automatic approval review of
 `ansible -i deploy/inventory.ini mac_desktop -m ansible.builtin.copy`: it rejected
 the tracked-source patch to the existing Mac build checkout because destination
 and payload authorization were not explicit enough. No workaround or remote
-installation was used. The pending request covers this source patch to the
-existing Mac/Windows build checkouts for native checks before coordinated
-deployment. The [usage guide](usage-guide.md) records the normal operational
-and acceptance steps.
+installation was used to bypass that boundary. The user subsequently approved
+the source transfer and deployment. The [usage guide](usage-guide.md) records
+the normal operational and acceptance steps.
 
-The full runtime correction remains **Implementation incomplete**. Native builds,
-coordinated deployment and physical acceptance have not run for this correction;
+### Native platform qualification
+
+The approved source patch was applied to the existing Mac and Windows build
+checkouts, retaining their unchanged offline dependency caches. Native
+`cargo check --frozen` and the existing no-GTK package test suites passed on
+both hosts: 183 passing tests on macOS and 178 on Windows, with two existing
+Windows desktop clipboard tests ignored. Logs are
+`native-macos-tests.log` and `native-windows-tests.log` under the evidence
+directory. These tests do not exercise a physical cross-host switch.
+
+The Mac compiler exposed a missing direct `tracing` dependency and two
+unsupported `CGPoint` equality comparisons, one in production centering
+verification and one in its existing test. The correction adds the already
+locked tracing version to the Mac target's dependencies and compares the
+coordinates explicitly. No dependency package, version, checksum or source
+was changed. Linux workspace/all-feature check, the four affected emulation
+tests, affected clippy and formatting checks also passed.
+
+The extra native Mac clippy invocation aborted before linting because its
+configured stable toolchain lacks `librustc_driver-b13c10ba7376e57c.dylib`.
+This is a toolchain failure, not a lint or test result; Linux clippy remains
+the completed lint check. The first Windows check wrapper also treated ordinary
+Cargo stderr progress as a terminating PowerShell error. Running the same
+checks with CMD capturing their output resolved that wrapper failure; both
+native checks then returned success.
+
+The full runtime correction remains **Implementation incomplete**. Native
+qualification is complete; coordinated deployment and physical acceptance have
+not run for this correction;
 the unrestricted formal graph is also not closed. A passing component check is
-not a rollout gate. Continue from the recorded approval request and checkpoint;
+not a rollout gate. Continue from the approved deployment and recorded checkpoint;
 do not represent this source commit as a deployed fix.

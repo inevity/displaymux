@@ -53,6 +53,7 @@ core-foundation = "0.10.0"
 core-foundation-sys = "0.8.6"
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
 keycode = "1.0.0"
+tracing = { version = "0.1.44", features = ["log"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.2", features = [
