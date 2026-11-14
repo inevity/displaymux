@@ -10,6 +10,11 @@ The current deployed revision, qualification results and remaining limits are in
    the three hosts, SSH, the native Rust toolchains, Mac Xcode command-line
    tools, and Windows MSVC Build Tools. Keep the real inventory, controller
    token, passwords, and LG pairing database in their ignored local locations.
+   Verify Windows SSH key authentication with a fresh connection before removing
+   password credentials. Set `ansible_ssh_private_key_file` in the ignored
+   inventory, and keep private keys outside the repository. The administrator
+   key-file location and ACL requirements are described in
+   [Microsoft's OpenSSH key guide](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement).
 2. Set the controller/left/right assignments and the display input mappings in
    `deploy/group_vars/all.yml`. The playbook generates the matching host
    configurations, services, and native source bundle; editing generated host

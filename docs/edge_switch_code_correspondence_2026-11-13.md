@@ -580,3 +580,40 @@ been modified. A targeted explicit backend re-enable restored live readiness
 on the old revision, but that is not deployment or acceptance of this fix.
 Windows locked again at 18:58:12 local time; a normal interactive unlock is
 also required before live switch acceptance can continue.
+
+### Subsequent sign-in, credential change and runtime qualification
+
+Security event 4801 confirms sign-in at Windows local time 19:54:21. The
+user-requested account password change completed at 20:06:27 through the
+account's own `ChangePassword` operation. The separately approved existing
+controller SSH public key was installed first with administrator/SYSTEM-only
+file permissions. Independent fresh key-only SSH logins succeeded before and
+after the password change. Stale login/become password fields were removed
+from the ignored inventory and replaced with the existing private-key path.
+The console-only restriction for blank-password network logins remains enabled.
+No credential value is included in the evidence logs or tracked documentation.
+
+The disabled emulation backend was subsequently re-enabled through its existing
+local IPC endpoint, keeping the connection open until `EmulationStatus=Enabled`.
+Linux then observed both input capabilities ready at receiver generation
+`2435712470454123169`. This restores readiness on the installed `34c3cde8`;
+it does not install or qualify the permanent recovery correction.
+
+Normal Ansible modules still fail in Windows PowerShell 5.1 after sign-in and
+fresh key authentication. The already installed PowerShell 7.4.20 successfully
+executes the same encoded command. Ansible's existing `ansible_pwsh_interpreter`
+setting selects it, but real module execution then fails because 7.4 lacks
+`ConvertFrom-Json -DateKind`, used by the installed Ansible 2.21 exec wrapper.
+The [Ansible target-runtime matrix](https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html)
+lists 7.6 LTS for Ansible 2.21. This identifies the unsupported 7.4 interpreter
+attempt; the underlying Windows PowerShell 5.1 startup defect remains unresolved.
+The proposed side-by-side 7.6.6 runtime addition and repository-owned deployment
+adapter await explicit dependency-change approval. No runtime has been added
+or upgraded and no third-party source has been patched.
+
+Evidence includes `windows-password-change.log`,
+`windows-approved-key-install.log`, `windows-signedin-backend-recovery.log`,
+`windows-module-after-signin.log`, `windows-module-key-auth.log`,
+`windows-existing-pwsh-encoded.log` and `windows-module-pwsh7.log` in the
+temporary evidence directory. Deployment and live acceptance of the permanent
+correction remain incomplete.
