@@ -1,8 +1,7 @@
 # Osswitch operation and verification
 
-This guide describes the edge-switch correction under verification. It does
-not establish that the source has been deployed. The current completion and
-native-build blockers are in the
+This guide describes operation and verification of the edge-switch correction.
+The current deployed revision, qualification results and remaining limits are in the
 [implementation record](edge_switch_code_correspondence_2026-11-13.md).
 
 ## Prepare and deploy
@@ -57,6 +56,12 @@ release is still unconfirmed. The server-role Lan Mouse process reconciles this
 through the authenticated internal API at startup, before preparation, after
 cleanup, and during idle maintenance. A receipt from an older controller
 process or capture generation is rejected.
+
+Use `lan-mouse cli list --json` for current peer connectivity and keyboard/pointer
+readiness. The controller's `remote_online` and `peer_readiness` fields contain
+observations published during switch preparation and cleanup. Before the first
+switch after a controller restart, `observed_at_ms=0` means no observation has
+been published, even when the live Lan Mouse peer is ready.
 
 An input injection error retains the exact keys/buttons requiring release.
 They are retried before a recreated emulation backend becomes ready. Windows

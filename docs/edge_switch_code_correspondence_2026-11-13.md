@@ -1,9 +1,11 @@
 # Edge-switch implementation correspondence and correction
 
-Status: source correction committed as `9e47b33`; Linux and native Mac/Windows
-check/tests completed after the native compilation corrections described below.
-Source transfer is approved; coordinated Ansible deployment is pending.
-The unrestricted integrated TLC run is inconclusive.
+Status: deployed source revision `61ed9160` on Linux, macOS and Windows after
+Linux and native Mac/Windows check/tests. Ansible completed without failed or
+unreachable hosts; both peers report keyboard and pointer readiness.
+Completion state: **Complete without some verification**. Physical switch/return
+acceptance is awaiting the user's interactive checks, and the unrestricted
+integrated TLC run remains inconclusive.
 The controlling outcome remains normal
 Linux → macOS/Windows → Linux operation, with contact → inward retreat → second
 contact in both remote return roles, retained idle return authority, released
@@ -210,7 +212,7 @@ packet duplication/loss and controller restart.
 | Fresh geometry, geometry-bound intent and producer-bound event routing | Implemented; observed-generation checks pass under stated native notification/snapshot assumptions. Native check/tests pass; physical acceptance pending. |
 | Input-release error accounting and Mac native-effect errors | Implemented; local error-injection regressions and API-accounting model pass. OS delivery is a separate unverified boundary. |
 | Controller stale renewal and native-release completion | Implemented; reducer, HTTP, release-port regressions and receipt component checks pass. Selected handoff checks completed; unrestricted exploration is inconclusive. |
-| Native builds and coordinated deployment | Source transfer approved; native Mac/Windows check/tests pass. Coordinated Ansible installation and live acceptance pending. |
+| Native builds and coordinated deployment | Completed through Ansible at `61ed9160`; all three services and matching peer identities verified. Physical acceptance remains unverified. |
 | Combined Linux verification and usage documentation | Full workspace check/tests and clippy passed; affected tests rerun after the final controller/release-port change. Usage guide added. |
 
 The ownership-only verification used the existing offline dependency cache, without modifying
@@ -354,9 +356,50 @@ Cargo stderr progress as a terminating PowerShell error. Running the same
 checks with CMD capturing their output resolved that wrapper failure; both
 native checks then returned success.
 
-The full runtime correction remains **Implementation incomplete**. Native
-qualification is complete; coordinated deployment and physical acceptance have
-not run for this correction;
-the unrestricted formal graph is also not closed. A passing component check is
-not a rollout gate. Continue from the approved deployment and recorded checkpoint;
-do not represent this source commit as a deployed fix.
+### Coordinated rollout and live checks
+
+After committing the native corrections as `61ed916`, the existing deployment
+command completed with native tests enabled:
+
+```sh
+ansible-playbook -i inventory.ini playbook.yml
+```
+
+The recap reports zero failed and unreachable hosts: Linux 42 successful
+tasks, macOS 35, Windows 53, and localhost 11. The complete log is
+`tempary/edge-formal-20261113/ansible-deploy-61ed916.log`. Native builds used the
+normal deployment cache archive for the updated lockfile, generated offline
+from the unchanged existing dependency sources.
+
+The installed Linux, Mac and Windows Lan Mouse binaries all report source
+revision `61ed9160`. Linux's two user services are active; the Mac LaunchAgent
+and Windows scheduled supervisor are running. Both peers report `alive`,
+`keyboard_ready` and `pointer_ready` as true, and each native peer reports the
+same Linux build identity. The platform compilers were Arch Rust 1.99.1,
+Mac stable Rust 1.97.0 and Windows stable GNU Rust 1.98.0 respectively.
+
+The controller reports API version 3, `ready=true`, phase `idle`, local logical
+owners, `native_capture_local=true`, `fallback_required=false` and no last error.
+Its startup log records `FallbackInputPending` followed by
+`native_capture_released` → `Idle`; this exercises the production startup receipt
+path. It does not establish every failure/restart interleaving or OS event delivery.
+
+Controller `remote_online` remained false with `observed_at_ms=0` on both peers,
+while live Lan Mouse readiness was true. Source tracing confirmed that these are
+uninitialized controller observations: `SwitchController::prepare` publishes
+target readiness before submitting Enter. That ordering already existed in
+`425ef85`. No switch request had occurred since restart, and all switch counters
+were zero. Therefore controller `remote_online` is not a continuous fleet-health
+feed; the live peer check here uses `lan-mouse cli list --json`.
+
+Linux descriptor snapshots were 23–24 during the rollout's Windows reconnect
+traffic; the deployed Mac daemon had 16 numeric descriptors. No exhaustion was
+observed in these samples. These are bounded live observations, not a leak stress
+test or proof of unconditional dependency resource reclamation.
+
+Implementation and installation are complete. Physical Linux → macOS/Windows →
+Linux checks, two contacts separated by inward retreat, return after idle, Mac
+scroll direction, display reconfiguration and held-input cleanup have not been
+independently exercised in this rollout. The user has been asked for interactive
+Mac and Windows results. The unrestricted TLC graph and extra Mac clippy check
+retain the limits above; none is reported as passing.
