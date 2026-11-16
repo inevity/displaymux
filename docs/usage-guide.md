@@ -1,5 +1,13 @@
 # Osswitch operation and verification
 
+## webOS certificate recovery (2026-11-16)
+
+The TV rejected the legacy signed registration identity with `403 Pairing rejected: blacklisted certificate detected`. The controller now omits that identity and requests alert/settings permissions directly. Existing input mapping and the SQLite pairing database remain unchanged.
+
+The deployed source is this osswitch-candidate checkout, whose host identifiers are controller/left/right; the older desktopimprove/osswitch checkout is incompatible with the live configuration. Build with `cargo build --locked --release --manifest-path tv-multiview/Cargo.toml`; the executable is in the workspace target/release directory. Replace the installed binary atomically and restart the user tv-multiview.service. A new TV approval may be required if its saved authorization changes.
+
+Deployment evidence: cargo check and release build passed. Normal startup logged ssap_registered, ssap_subscribed, ssap_synchronized, and transition to Idle. Tests and deliberate wake cycles were not run, as requested. An initial build from the old checkout failed configuration parsing and was rolled back before deploying this matching source.
+
 This guide describes operation and verification of the edge-switch correction.
 The current deployed revision, qualification results and remaining limits are in the
 [implementation record](edge_switch_code_correspondence_2026-11-13.md).
