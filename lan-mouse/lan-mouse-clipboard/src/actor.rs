@@ -421,11 +421,7 @@ impl<B: ClipboardBackend> Actor<B> {
                 .capture(max_bytes)
                 .map_err(ActorFailure::Native)?;
             match &data {
-                ClipboardData::Text(bytes) => {
-                    std::str::from_utf8(bytes)
-                        .map_err(|_| ActorFailure::Handoff(ClipboardReason::InvalidUtf8))?;
-                }
-                ClipboardData::Empty => {}
+                ClipboardData::Text(_) | ClipboardData::Empty => {}
                 ClipboardData::Unavailable(reason) => {
                     return Err(ActorFailure::Handoff(*reason));
                 }
@@ -1204,9 +1200,7 @@ mod tests {
             assert!(actor.payload_rx.try_recv().is_err());
         }
 
-        control.set_data(ClipboardData::Text(Arc::<[u8]>::from(
-            &b"0123456789abcdefg"[..],
-        )));
+        control.set_data(ClipboardData::from_string("0123456789abcdefg".to_owned()));
         assert!(matches!(
             recv(
                 actor
@@ -1224,7 +1218,11 @@ mod tests {
             }
         ));
 
-        control.set_data(ClipboardData::Text(Arc::<[u8]>::from(&[0xff, 0xfe][..])));
+        assert_eq!(
+            ClipboardData::text(&[0xff, 0xfe][..]),
+            Err(ClipboardReason::InvalidUtf8)
+        );
+        control.set_data(ClipboardData::Unavailable(ClipboardReason::InvalidUtf8));
         assert!(matches!(
             recv(
                 actor

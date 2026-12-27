@@ -34,6 +34,6 @@ pub use transport::{
 };
 pub use types::{
     AppliedIdentity, AuthoritySessionId, ClipboardData, ClipboardKind, ClipboardReason,
-    HandoffEpoch, HandoffId, HostId, NativeGeneration, OwnershipEpoch, OwnershipToken,
-    ProcessSessionId, SnapshotId, SnapshotSequence, StagedSnapshot,
+    ClipboardText, HandoffEpoch, HandoffId, HostId, NativeGeneration, OwnershipEpoch,
+    OwnershipToken, ProcessSessionId, SnapshotId, SnapshotSequence, StagedSnapshot,
 };
