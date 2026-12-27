@@ -241,7 +241,7 @@ pub fn spawn(
         started,
     };
     let task = tokio::spawn(run(
-        (*initial).clone(),
+        initial,
         timing,
         CoordinatorRuntime {
             ordinary_rx,
@@ -276,7 +276,11 @@ pub fn spawn(
     )
 }
 
-async fn run(mut state: ProtocolState, timing: ProtocolTiming, mut runtime: CoordinatorRuntime) {
+async fn run(
+    mut state: Arc<ProtocolState>,
+    timing: ProtocolTiming,
+    mut runtime: CoordinatorRuntime,
+) {
     loop {
         let timer = deadline_sleep(&state, runtime.started);
         tokio::pin!(timer);
@@ -306,17 +310,23 @@ async fn run(mut state: ProtocolState, timing: ProtocolTiming, mut runtime: Coor
         let previous_phase = state.phase;
         let result = protocol::apply(&state, event, now_ms, timing);
         match result {
-            Ok(transition) => {
-                state = transition.next;
+            Ok(mut transition) => {
                 dispatch_effects(
-                    &mut state,
+                    &mut transition.next,
                     transition.effects,
                     now_ms,
                     timing,
                     &runtime.effects,
                 );
-                log_transition(event_name, previous_phase, &state, now_ms, latency_ms);
-                let snapshot = Arc::new(state.clone());
+                log_transition(
+                    event_name,
+                    previous_phase,
+                    &transition.next,
+                    now_ms,
+                    latency_ms,
+                );
+                let snapshot = Arc::new(transition.next);
+                state = snapshot.clone();
                 runtime.snapshot_tx.send_replace(snapshot.clone());
                 if let Some(response) = request.response {
                     let _ = response.send(Ok(snapshot));
@@ -669,6 +679,88 @@ mod tests {
             snapshot.fallback_reason.as_deref(),
             Some("active_lease_expired")
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn apply_response_and_snapshot_rx_share_arc_and_rejections_preserve_snapshot() {
+        let (handle, _effects, task) = spawn(native_local_state(), TIMING, 4, 2);
+        let snapshot_rx = handle.subscribe();
+
+        let transitioned = handle.apply_safety(synchronized_event()).await.unwrap();
+        let watched = snapshot_rx.borrow().clone();
+        assert!(Arc::ptr_eq(&transitioned, &watched));
+        assert!(Arc::ptr_eq(&transitioned, &handle.snapshot()));
+
+        let err = handle
+            .apply(Event::Renew {
+                request_id: "missing".to_string(),
+                lease_id: "lease-missing".to_string(),
+                lease_epoch: 1,
+                peer_session_epoch: 1,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoordinatorError::Protocol(ProtocolError::StaleIdentity)
+        ));
+        assert!(Arc::ptr_eq(&transitioned, &handle.snapshot()));
+        assert!(Arc::ptr_eq(&transitioned, &*snapshot_rx.borrow()));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn effect_dispatch_failure_mutation_is_published_in_snapshot() {
+        let (handle, _effects, task) = spawn(native_local_state(), TIMING, 1, 1);
+        handle.apply_safety(synchronized_event()).await.unwrap();
+        handle
+            .apply_safety(Event::PeerReadinessUpdated {
+                host: Host::Right,
+                readiness: PeerReadiness {
+                    online: true,
+                    keyboard_ready: true,
+                    pointer_ready: true,
+                    session_epoch: 7,
+                    observed_at_ms: handle.now_ms(),
+                },
+            })
+            .await
+            .unwrap();
+
+        // Fill the ordinary effect queue (capacity 1) without draining it.
+        let now_ms = handle.now_ms();
+        let first = handle
+            .apply(Event::CreateEnter {
+                request_id: "request-1".to_string(),
+                client_id: "client-1".to_string(),
+                target: Host::Right,
+                lease: LeaseIdentity {
+                    lease_id: "lease-1".to_string(),
+                    lease_epoch: 1,
+                    peer_session_epoch: 7,
+                    expires_at_ms: now_ms + 1_000,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(handle.queue_snapshot().ordinary_effects.depth, 1);
+
+        // Next ordinary effect (Observe) fails try_send because the queue is full;
+        // dispatch_effects applies CommandFailed to transition.next before Arc::new.
+        let failed = handle
+            .apply(Event::CommandAcknowledged {
+                switch_epoch: first.switch_epoch,
+                target: Host::Right,
+            })
+            .await
+            .unwrap();
+        assert!(failed.fallback_required);
+        assert!(failed
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("effect queue unavailable")));
+        assert!(Arc::ptr_eq(&failed, &handle.snapshot()));
         task.abort();
     }
 }

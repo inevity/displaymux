@@ -171,6 +171,7 @@ pub fn apply(
     now_ms: u64,
     timing: ProtocolTiming,
 ) -> Result<Transition, ProtocolError> {
+    validate_preconditions(state, &event, now_ms)?;
     let mut next = state.clone();
     let mut effects = Vec::new();
 
@@ -267,19 +268,6 @@ pub fn apply(
             }
         }
         Event::ArmManualRecovery { target } => {
-            if target == next.server_host {
-                return Err(ProtocolError::InvalidManualRecoveryTarget);
-            }
-            if !state.ready()
-                || state.phase != ProtocolPhase::Idle
-                || state.keyboard_owner != state.server_host
-                || state.pointer_owner != state.server_host
-                || state.active_request.is_some()
-                || state.active_session.is_some()
-                || !server_display_verified(state, state.switch_epoch)
-            {
-                return Err(ProtocolError::Unavailable);
-            }
             next.manual_recovery_target = Some(target);
         }
         Event::CreateEnter {
@@ -288,29 +276,11 @@ pub fn apply(
             target,
             lease,
         } => {
-            if let Some(existing) = state.request(&request_id) {
-                if existing.client_id == client_id
-                    && existing.target == target
-                    && existing.lease.lease_id == lease.lease_id
-                    && existing.lease.lease_epoch == lease.lease_epoch
-                {
-                    return Ok(Transition {
-                        next,
-                        effects: Vec::new(),
-                    });
-                }
-                return Err(ProtocolError::RequestIdentityConflict);
-            }
-            if let Some(active) = &state.active_request {
-                return Err(ProtocolError::Busy {
-                    active_request_id: active.request_id.clone(),
+            if state.request(&request_id).is_some() {
+                return Ok(Transition {
+                    next,
+                    effects: Vec::new(),
                 });
-            }
-            if !state.ready() {
-                return Err(ProtocolError::Unavailable);
-            }
-            if lease.lease_id.is_empty() || lease.expires_at_ms <= now_ms {
-                return Err(ProtocolError::InvalidLease);
             }
 
             next.manual_recovery_target = None;
@@ -474,38 +444,14 @@ pub fn apply(
         Event::Commit {
             request_id,
             request_epoch,
-            grant_epoch,
-            lease_id,
-            lease_epoch,
+            ..
         } => {
-            if let Some(committed) = next.request_history.iter().rev().find(|request| {
+            if next.request_history.iter().rev().any(|request| {
                 request.request_id == request_id && request.status == RequestStatus::Committed
             }) {
-                if committed.request_epoch == request_epoch
-                    && committed.lease.lease_id == lease_id
-                    && committed.lease.lease_epoch == lease_epoch
-                    && committed.grant.as_ref().map(|grant| grant.grant_epoch) == Some(grant_epoch)
-                {
-                    return validated(next, effects, now_ms);
-                }
-                return Err(ProtocolError::StaleIdentity);
+                return validated(next, effects, now_ms);
             }
-            let request = next
-                .active_request
-                .as_ref()
-                .ok_or(ProtocolError::RequestNotFound)?;
-            let grant = request.grant.as_ref().ok_or(ProtocolError::StaleIdentity)?;
-            if request.request_id != request_id
-                || request.request_epoch != request_epoch
-                || request.status != RequestStatus::Grant
-                || request.lease.lease_id != lease_id
-                || request.lease.lease_epoch != lease_epoch
-                || grant.grant_epoch != grant_epoch
-                || grant.expires_at_ms <= now_ms
-                || request.lease.expires_at_ms <= now_ms
-            {
-                return Err(ProtocolError::StaleIdentity);
-            }
+            let request = next.active_request.as_ref().expect("validated request");
             if request.target != next.server_host
                 && !next
                     .peers
@@ -571,20 +517,13 @@ pub fn apply(
             {
                 let request = next
                     .archived_request_mut(&request_id)
-                    .ok_or(ProtocolError::RequestNotFound)?;
+                    .expect("validated archived request");
                 request.status = RequestStatus::Cancelled;
                 request.reason = Some(reason.clone());
                 begin_fallback(&mut next, &mut effects, now_ms, timing, &reason);
             } else {
-                let request = next
-                    .active_request
-                    .as_ref()
-                    .ok_or(ProtocolError::RequestNotFound)?;
-                if request.request_id != request_id {
-                    return Err(ProtocolError::RequestNotFound);
-                }
+                let mut request = next.active_request.take().expect("validated request");
                 let tv_may_have_changed = request.switch_epoch.is_some();
-                let mut request = next.active_request.take().expect("checked request");
                 if request.target != next.server_host {
                     next.manual_recovery_target = Some(request.target);
                 }
@@ -600,21 +539,9 @@ pub fn apply(
             }
         }
         Event::Renew {
-            request_id,
-            lease_id,
-            lease_epoch,
-            peer_session_epoch,
+            peer_session_epoch, ..
         } => {
-            let identity_matches = next.active_session.as_ref().is_some_and(|session| {
-                session.request_id == request_id
-                    && session.lease.lease_id == lease_id
-                    && session.lease.lease_epoch == lease_epoch
-                    && session.lease.peer_session_epoch == peer_session_epoch
-            });
-            if !identity_matches {
-                return Err(ProtocolError::StaleIdentity);
-            }
-            let session = next.active_session.as_ref().expect("matched identity");
+            let session = next.active_session.as_ref().expect("validated session");
             if !next
                 .peers
                 .get(&session.target)
@@ -634,10 +561,7 @@ pub fn apply(
             session.renewed_until_ms = expires;
             session.lease.expires_at_ms = expires;
         }
-        Event::NativeCaptureReleased { fence } => {
-            if fence != next.native_capture_fence {
-                return Err(ProtocolError::StaleIdentity);
-            }
+        Event::NativeCaptureReleased { .. } => {
             next.native_capture_local = true;
             if next.active_session.is_some() || next.active_request.is_some() {
                 begin_fallback(
@@ -653,21 +577,6 @@ pub fn apply(
             }
         }
         Event::MultiViewRequested { enabled } => {
-            if !next.ready() {
-                return Err(ProtocolError::Unavailable);
-            }
-            if next.keyboard_owner != next.server_host || next.pointer_owner != next.server_host {
-                return Err(ProtocolError::InputNotLocal);
-            }
-            if next.active_request.is_some() || next.pending_multiview.is_some() {
-                return Err(ProtocolError::Busy {
-                    active_request_id: next
-                        .active_request
-                        .as_ref()
-                        .map(|request| request.request_id.clone())
-                        .unwrap_or_else(|| "multiview".to_string()),
-                });
-            }
             next.switch_epoch = next.switch_epoch.saturating_add(1);
             next.pending_multiview = Some(enabled);
             next.phase = ProtocolPhase::MultiviewChanging;
@@ -868,6 +777,166 @@ pub fn apply(
     }
 
     validated(next, effects, now_ms)
+}
+
+fn validate_preconditions(
+    state: &ProtocolState,
+    event: &Event,
+    now_ms: u64,
+) -> Result<(), ProtocolError> {
+    match event {
+        Event::ArmManualRecovery { target } => {
+            if *target == state.server_host {
+                return Err(ProtocolError::InvalidManualRecoveryTarget);
+            }
+            if !state.ready()
+                || state.phase != ProtocolPhase::Idle
+                || state.keyboard_owner != state.server_host
+                || state.pointer_owner != state.server_host
+                || state.active_request.is_some()
+                || state.active_session.is_some()
+                || !server_display_verified(state, state.switch_epoch)
+            {
+                return Err(ProtocolError::Unavailable);
+            }
+        }
+        Event::CreateEnter {
+            request_id,
+            client_id,
+            target,
+            lease,
+        } => {
+            if let Some(existing) = state.request(request_id) {
+                if existing.client_id == *client_id
+                    && existing.target == *target
+                    && existing.lease.lease_id == lease.lease_id
+                    && existing.lease.lease_epoch == lease.lease_epoch
+                {
+                    return Ok(());
+                }
+                return Err(ProtocolError::RequestIdentityConflict);
+            }
+            if let Some(active) = &state.active_request {
+                return Err(ProtocolError::Busy {
+                    active_request_id: active.request_id.clone(),
+                });
+            }
+            if !state.ready() {
+                return Err(ProtocolError::Unavailable);
+            }
+            if lease.lease_id.is_empty() || lease.expires_at_ms <= now_ms {
+                return Err(ProtocolError::InvalidLease);
+            }
+        }
+        Event::Commit {
+            request_id,
+            request_epoch,
+            grant_epoch,
+            lease_id,
+            lease_epoch,
+        } => {
+            if let Some(committed) = state.request_history.iter().rev().find(|request| {
+                request.request_id == *request_id && request.status == RequestStatus::Committed
+            }) {
+                if committed.request_epoch == *request_epoch
+                    && committed.lease.lease_id == *lease_id
+                    && committed.lease.lease_epoch == *lease_epoch
+                    && committed.grant.as_ref().map(|grant| grant.grant_epoch) == Some(*grant_epoch)
+                {
+                    return Ok(());
+                }
+                return Err(ProtocolError::StaleIdentity);
+            }
+            let request = state
+                .active_request
+                .as_ref()
+                .ok_or(ProtocolError::RequestNotFound)?;
+            let grant = request.grant.as_ref().ok_or(ProtocolError::StaleIdentity)?;
+            if request.request_id != *request_id
+                || request.request_epoch != *request_epoch
+                || request.status != RequestStatus::Grant
+                || request.lease.lease_id != *lease_id
+                || request.lease.lease_epoch != *lease_epoch
+                || grant.grant_epoch != *grant_epoch
+                || grant.expires_at_ms <= now_ms
+                || request.lease.expires_at_ms <= now_ms
+            {
+                return Err(ProtocolError::StaleIdentity);
+            }
+        }
+        Event::Cancel { request_id, .. } => {
+            if state.request_history.iter().rev().any(|request| {
+                request.request_id == *request_id
+                    && matches!(
+                        request.status,
+                        RequestStatus::Cancelled | RequestStatus::Fallback
+                    )
+            }) {
+                return Ok(());
+            }
+            if state
+                .active_session
+                .as_ref()
+                .is_some_and(|session| session.request_id == *request_id)
+            {
+                if !state
+                    .request_history
+                    .iter()
+                    .rev()
+                    .any(|request| request.request_id == *request_id)
+                {
+                    return Err(ProtocolError::RequestNotFound);
+                }
+                return Ok(());
+            }
+            let request = state
+                .active_request
+                .as_ref()
+                .ok_or(ProtocolError::RequestNotFound)?;
+            if request.request_id != *request_id {
+                return Err(ProtocolError::RequestNotFound);
+            }
+        }
+        Event::Renew {
+            request_id,
+            lease_id,
+            lease_epoch,
+            peer_session_epoch,
+        } => {
+            let identity_matches = state.active_session.as_ref().is_some_and(|session| {
+                session.request_id == *request_id
+                    && session.lease.lease_id == *lease_id
+                    && session.lease.lease_epoch == *lease_epoch
+                    && session.lease.peer_session_epoch == *peer_session_epoch
+            });
+            if !identity_matches {
+                return Err(ProtocolError::StaleIdentity);
+            }
+        }
+        Event::NativeCaptureReleased { fence } if *fence != state.native_capture_fence => {
+            return Err(ProtocolError::StaleIdentity);
+        }
+        Event::MultiViewRequested { .. } => {
+            if !state.ready() {
+                return Err(ProtocolError::Unavailable);
+            }
+            if state.keyboard_owner != state.server_host || state.pointer_owner != state.server_host
+            {
+                return Err(ProtocolError::InputNotLocal);
+            }
+            if state.active_request.is_some() || state.pending_multiview.is_some() {
+                return Err(ProtocolError::Busy {
+                    active_request_id: state
+                        .active_request
+                        .as_ref()
+                        .map(|request| request.request_id.clone())
+                        .unwrap_or_else(|| "multiview".to_string()),
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn begin_switch(
@@ -2832,5 +2901,122 @@ mod tests {
         assert_eq!(shutdown.next.phase, ProtocolPhase::FallbackDeferred);
         assert!(shutdown.next.active_session.is_none());
         assert!(shutdown.effects.is_empty());
+    }
+
+    #[test]
+    fn rejected_events_fail_preconditions_without_mutating_state() {
+        let idle = synchronized();
+        let snapshot_before = idle.clone();
+
+        assert_eq!(
+            apply(
+                &idle,
+                Event::ArmManualRecovery {
+                    target: Host::Controller,
+                },
+                10,
+                TIMING,
+            )
+            .unwrap_err(),
+            ProtocolError::InvalidManualRecoveryTarget
+        );
+
+        assert_eq!(
+            apply(
+                &idle,
+                Event::CreateEnter {
+                    request_id: "expired-lease".to_string(),
+                    client_id: "hub".to_string(),
+                    target: Host::Right,
+                    lease: LeaseIdentity {
+                        lease_id: "lease-1".to_string(),
+                        lease_epoch: 1,
+                        peer_session_epoch: 1,
+                        expires_at_ms: 10,
+                    },
+                },
+                10,
+                TIMING,
+            )
+            .unwrap_err(),
+            ProtocolError::InvalidLease
+        );
+
+        assert_eq!(
+            apply(
+                &idle,
+                Event::Commit {
+                    request_id: "missing".to_string(),
+                    request_epoch: 1,
+                    grant_epoch: 1,
+                    lease_id: "lease-1".to_string(),
+                    lease_epoch: 1,
+                },
+                10,
+                TIMING,
+            )
+            .unwrap_err(),
+            ProtocolError::RequestNotFound
+        );
+
+        assert_eq!(
+            apply(
+                &idle,
+                Event::Cancel {
+                    request_id: "missing".to_string(),
+                    reason: "test".to_string(),
+                },
+                10,
+                TIMING,
+            )
+            .unwrap_err(),
+            ProtocolError::RequestNotFound
+        );
+
+        assert_eq!(
+            apply(
+                &idle,
+                Event::Renew {
+                    request_id: "missing".to_string(),
+                    lease_id: "lease-1".to_string(),
+                    lease_epoch: 1,
+                    peer_session_epoch: 1,
+                },
+                10,
+                TIMING,
+            )
+            .unwrap_err(),
+            ProtocolError::StaleIdentity
+        );
+
+        assert_eq!(
+            apply(
+                &idle,
+                Event::NativeCaptureReleased {
+                    fence: NativeCaptureFence {
+                        session_id: "wrong-session".to_string(),
+                        generation: 999,
+                    },
+                },
+                10,
+                TIMING,
+            )
+            .unwrap_err(),
+            ProtocolError::StaleIdentity
+        );
+
+        let remote = remote_owned();
+        assert_eq!(
+            apply(
+                &remote,
+                Event::MultiViewRequested { enabled: true },
+                40,
+                TIMING
+            )
+            .unwrap_err(),
+            ProtocolError::InputNotLocal
+        );
+
+        assert_eq!(idle, snapshot_before);
     }
 }
