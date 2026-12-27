@@ -269,6 +269,7 @@ mod tests {
         accept_clients(&mut listener, 2).await;
 
         let total_events = 500usize;
+        let (received_tx, mut received_rx) = tokio::sync::watch::channel(0usize);
         let drain_task = tokio::spawn(async move {
             let mut lines = BufReader::new(healthy).lines();
             let mut received = Vec::with_capacity(total_events);
@@ -276,6 +277,7 @@ mod tests {
                 let event: FrontendEvent =
                     serde_json::from_str(&line).expect("valid newline-delimited json");
                 received.push(event);
+                let _ = received_tx.send(received.len());
                 if received.len() == total_events {
                     break;
                 }
@@ -286,6 +288,7 @@ mod tests {
         let pad = "x".repeat(4096);
         let mut max_broadcast = Duration::ZERO;
         let overall = Instant::now();
+        let max_in_flight = CLIENT_CHANNEL_CAPACITY / 4;
         for seq in 0..total_events {
             let event = FrontendEvent::Error(format!("{seq}:{pad}"));
             let t0 = Instant::now();
@@ -298,9 +301,20 @@ mod tests {
                 dt < Duration::from_millis(50),
                 "broadcast #{seq} blocked for {dt:?}"
             );
-            // Yield periodically so the healthy client's writer task drains its queue
-            if seq % 16 == 15 {
-                tokio::task::yield_now().await;
+            // Let the healthy client's writer and reader tasks keep pace on
+            // single-threaded runtimes and OSes with small Unix socket buffers
+            // (e.g. macOS defaults to 8 KiB send/recv buffers). The stalled
+            // client never drains, so its bounded queue still overflows and
+            // triggers eviction.
+            let sent = seq + 1;
+            if sent.saturating_sub(*received_rx.borrow()) >= max_in_flight {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    received_rx.wait_for(|&n| sent.saturating_sub(n) < max_in_flight),
+                )
+                .await
+                .expect("healthy client fell behind while draining")
+                .expect("healthy client drain task exited early");
             }
         }
         let total_elapsed = overall.elapsed();
