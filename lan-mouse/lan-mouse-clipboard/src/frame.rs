@@ -337,11 +337,19 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     transfer_budget: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(), FrameError> {
+    if frame.header.len() > MAX_HEADER_BYTES {
+        return Err(FrameError::InvalidHeaderLength);
+    }
     let deadline = Instant::now() + transfer_budget;
-    write_all_before(writer, &frame.prefix, deadline, cancellation).await?;
-    write_all_before(writer, &frame.header, deadline, cancellation).await?;
+    let mut head = [0_u8; PREFIX_BYTES + MAX_HEADER_BYTES];
+    head[..PREFIX_BYTES].copy_from_slice(&frame.prefix);
+    let head_len = PREFIX_BYTES + frame.header.len();
+    head[PREFIX_BYTES..head_len].copy_from_slice(&frame.header);
+    write_all_before(writer, &head[..head_len], deadline, cancellation).await?;
     if let Some(payload) = &frame.payload {
-        write_all_before(writer, payload, deadline, cancellation).await?;
+        if !payload.is_empty() {
+            write_all_before(writer, payload, deadline, cancellation).await?;
+        }
     }
     Ok(())
 }
@@ -1204,6 +1212,68 @@ mod tests {
             decode_bytes(&writer.bytes, MAX_PAYLOAD).await.unwrap(),
             message
         );
+    }
+
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        write_calls: usize,
+    }
+
+    impl CountingWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                write_calls: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_calls += 1;
+            self.bytes.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn control_frame_writes_are_coalesced_into_single_poll_write() {
+        for message in every_message() {
+            let frame = encode_message(&message, MAX_PAYLOAD).unwrap();
+            let mut writer = CountingWriter::new();
+            write_frame(&mut writer, &frame, BUDGET, &CancellationToken::new())
+                .await
+                .unwrap();
+
+            let has_non_empty_payload = frame
+                .payload
+                .as_ref()
+                .is_some_and(|payload| !payload.is_empty());
+            let expected_writes = if has_non_empty_payload { 2 } else { 1 };
+            assert_eq!(
+                writer.write_calls,
+                expected_writes,
+                "unexpected poll_write count for {:?}",
+                message.message_type()
+            );
+            assert_eq!(writer.bytes.len(), frame.encoded_len());
+            assert_eq!(
+                decode_bytes(&writer.bytes, MAX_PAYLOAD).await.unwrap(),
+                message
+            );
+        }
     }
 
     #[tokio::test]
