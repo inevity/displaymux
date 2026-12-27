@@ -571,9 +571,20 @@ fn synchronize_context() {
 }
 
 fn refresh_display_context() -> bool {
+    refresh_display_context_with(enumerate_displays)
+}
+
+fn refresh_display_context_with(mut enumerate: impl FnMut(&mut Vec<RECT>)) -> bool {
     let global_generation = DISPLAY_RESOLUTION_GENERATION.load(Ordering::Acquire);
+    let cache_fresh = DISPLAYS.with_borrow(|(displays, generation)| {
+        *generation == global_generation && !displays.is_empty()
+    });
+    if cache_fresh {
+        return true;
+    }
+
     let mut observed = Vec::new();
-    enumerate_displays(&mut observed);
+    enumerate(&mut observed);
     let valid = !observed.is_empty();
     let changed = DISPLAYS.with_borrow_mut(|(displays, generation)| {
         let changed = *generation != global_generation || *displays != observed;
@@ -839,5 +850,142 @@ mod tests {
             WPARAM(WM_LBUTTONDOWN as usize),
             &own_motion,
         ));
+    }
+
+    static TEST_DISPLAY_GENERATION_LOCK: Mutex<()> = Mutex::new(());
+
+    fn reset_display_test_state() -> CaptureContext {
+        let context = CaptureContext::default();
+        OBSERVED_CONTEXT.set(context.epoch());
+        CAPTURE_CONTEXT.replace(Some(context.clone()));
+        ACTIVE_CLIENT.take();
+        REARM_CLIENT.take();
+        PREV_POS.take();
+        DISPLAYS.with_borrow_mut(|(displays, generation)| {
+            displays.clear();
+            *generation = 0;
+        });
+        context
+    }
+
+    fn sample_display(right: i32, bottom: i32) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn refresh_display_context_caches_geometry_across_steady_state_moves() {
+        let _guard = TEST_DISPLAY_GENERATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let context = reset_display_test_state();
+        let initial_epoch = context.epoch();
+        let enum_calls = Cell::new(0usize);
+        let mut enumerate = |rects: &mut Vec<RECT>| {
+            enum_calls.set(enum_calls.get() + 1);
+            rects.clear();
+            rects.push(sample_display(1920, 1080));
+        };
+
+        assert!(!refresh_display_context_with(&mut enumerate));
+        assert_eq!(enum_calls.get(), 1);
+        assert_eq!(context.epoch(), initial_epoch + 1);
+
+        for _ in 0..9_999 {
+            assert!(refresh_display_context_with(&mut enumerate));
+        }
+
+        assert_eq!(enum_calls.get(), 1);
+        assert_eq!(context.epoch(), initial_epoch + 1);
+    }
+
+    #[test]
+    fn refresh_display_context_reenumerates_once_after_generation_increment() {
+        let _guard = TEST_DISPLAY_GENERATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let context = reset_display_test_state();
+        let mut enum_calls = 0usize;
+        let mut active_display = sample_display(1920, 1080);
+
+        assert!(!refresh_display_context_with(|rects| {
+            enum_calls += 1;
+            rects.clear();
+            rects.push(active_display);
+        }));
+        assert_eq!(enum_calls, 1);
+
+        assert!(refresh_display_context_with(|rects| {
+            enum_calls += 1;
+            rects.clear();
+            rects.push(active_display);
+        }));
+        assert_eq!(enum_calls, 1);
+
+        let epoch_before_change = context.epoch();
+        active_display = sample_display(2560, 1440);
+        DISPLAY_RESOLUTION_GENERATION.fetch_add(1, Ordering::Release);
+
+        assert!(!refresh_display_context_with(|rects| {
+            enum_calls += 1;
+            rects.clear();
+            rects.push(active_display);
+        }));
+        assert_eq!(enum_calls, 2);
+        assert_eq!(context.epoch(), epoch_before_change + 1);
+        DISPLAYS.with_borrow(|(displays, _)| {
+            assert_eq!(displays.as_slice(), &[active_display]);
+        });
+
+        for _ in 0..10 {
+            assert!(refresh_display_context_with(|rects| {
+                enum_calls += 1;
+                rects.clear();
+                rects.push(active_display);
+            }));
+        }
+        assert_eq!(enum_calls, 2);
+    }
+
+    #[test]
+    fn refresh_display_context_retries_after_transient_empty_enumeration() {
+        let _guard = TEST_DISPLAY_GENERATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let context = reset_display_test_state();
+        let initial_epoch = context.epoch();
+        let enum_calls = Cell::new(0usize);
+        let expected = sample_display(1920, 1080);
+
+        let mut enumerate = |rects: &mut Vec<RECT>| {
+            let call = enum_calls.get() + 1;
+            enum_calls.set(call);
+            rects.clear();
+            if call >= 3 {
+                rects.push(expected);
+            }
+        };
+
+        assert!(!refresh_display_context_with(&mut enumerate));
+        assert_eq!(enum_calls.get(), 1);
+        assert_eq!(context.epoch(), initial_epoch + 1);
+        DISPLAYS.with_borrow(|(displays, _)| assert!(displays.is_empty()));
+
+        assert!(!refresh_display_context_with(&mut enumerate));
+        assert_eq!(enum_calls.get(), 2);
+        assert_eq!(context.epoch(), initial_epoch + 1);
+        DISPLAYS.with_borrow(|(displays, _)| assert!(displays.is_empty()));
+
+        assert!(!refresh_display_context_with(&mut enumerate));
+        assert_eq!(enum_calls.get(), 3);
+        assert_eq!(context.epoch(), initial_epoch + 2);
+        DISPLAYS.with_borrow(|(displays, _)| assert_eq!(displays.as_slice(), &[expected]));
+
+        assert!(refresh_display_context_with(&mut enumerate));
+        assert_eq!(enum_calls.get(), 3);
     }
 }
