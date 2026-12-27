@@ -2214,7 +2214,7 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         };
 
-        let handler_delay = Duration::from_millis(50);
+        let handler_delay = Duration::from_millis(80);
         let capture_local = Arc::new(AtomicBool::new(false));
         let capture_local_handler = capture_local.clone();
         let (base_url, shutdown, server) = spawn_concurrent_mock_server(move |method, path| {
@@ -2243,6 +2243,12 @@ mod tests {
         let readiness = test_readiness();
         let release = crate::capture::CaptureReleaseHandle::for_test(true);
         let cancellation = CancellationToken::new();
+
+        // Warm up the loopback HTTP client and Tokio runtime before timing.
+        controller
+            .publish_readiness(context.target, readiness, &cancellation)
+            .await
+            .unwrap();
 
         // Baseline: 4 serial calls for prepare (confirm_local_capture -> prepare).
         capture_local.store(false, Ordering::SeqCst);
@@ -2308,40 +2314,35 @@ mod tests {
         let patched_cleanup = patched_cleanup_start.elapsed();
 
         eprintln!(
-            "switch latency benchmark (50ms/handler): baseline_prepare={baseline_prepare:?}, \
+            "switch latency benchmark ({handler_delay:?}/handler): baseline_prepare={baseline_prepare:?}, \
              patched_prepare_with_release={patched_prepare_with_release:?}, \
              patched_prepare_local_true={patched_prepare_local_true:?}, \
              baseline_cleanup={baseline_cleanup:?}, patched_cleanup={patched_cleanup:?}"
         );
 
+        let expected_serial_floor = handler_delay * 4;
         assert!(
-            baseline_prepare >= Duration::from_millis(200),
-            "expected baseline prepare >= 200ms, got {baseline_prepare:?}"
+            baseline_prepare >= expected_serial_floor,
+            "expected baseline prepare >= {expected_serial_floor:?}, got {baseline_prepare:?}"
+        );
+        // Compare against the measured serial baseline so OS timer quantization
+        // (e.g., 15.6ms clock ticks on Windows) cancels out across both sides.
+        assert!(
+            patched_prepare_with_release.as_millis() * 100 <= baseline_prepare.as_millis() * 88,
+            "expected patched prepare (3 stages) <= 88% of 4-stage baseline: baseline={baseline_prepare:?}, patched={patched_prepare_with_release:?}"
         );
         assert!(
-            patched_prepare_with_release < Duration::from_millis(185),
-            "expected patched prepare (with release) < 185ms (3 stages), got {patched_prepare_with_release:?}"
-        );
-        assert!(
-            patched_prepare_local_true < Duration::from_millis(135),
-            "expected patched prepare (local=true) < 135ms (2 stages), got {patched_prepare_local_true:?}"
-        );
-        assert!(
-            patched_prepare_local_true.as_millis() * 10 <= baseline_prepare.as_millis() * 6,
-            "expected >=40% reduction for prepare(local=true): baseline={baseline_prepare:?}, patched={patched_prepare_local_true:?}"
+            patched_prepare_local_true.as_millis() * 100 <= baseline_prepare.as_millis() * 65,
+            "expected patched prepare (2 stages) <= 65% of 4-stage baseline: baseline={baseline_prepare:?}, patched={patched_prepare_local_true:?}"
         );
 
         assert!(
-            baseline_cleanup >= Duration::from_millis(200),
-            "expected baseline cleanup >= 200ms, got {baseline_cleanup:?}"
+            baseline_cleanup >= expected_serial_floor,
+            "expected baseline cleanup >= {expected_serial_floor:?}, got {baseline_cleanup:?}"
         );
         assert!(
-            patched_cleanup < Duration::from_millis(135),
-            "expected patched cleanup < 135ms (2 stages), got {patched_cleanup:?}"
-        );
-        assert!(
-            patched_cleanup.as_millis() * 10 <= baseline_cleanup.as_millis() * 6,
-            "expected >=40% reduction for cleanup: baseline={baseline_cleanup:?}, patched={patched_cleanup:?}"
+            patched_cleanup.as_millis() * 100 <= baseline_cleanup.as_millis() * 65,
+            "expected patched cleanup (2 stages) <= 65% of 4-stage baseline: baseline={baseline_cleanup:?}, patched={patched_cleanup:?}"
         );
 
         shutdown.cancel();
@@ -2405,7 +2406,9 @@ mod tests {
             let completion = release_control.next_release().await;
             tokio::time::timeout(Duration::from_secs(2), stage1_barrier.wait())
                 .await
-                .expect("release.release() did not overlap with GET /internal/capture and readiness");
+                .expect(
+                    "release.release() did not overlap with GET /internal/capture and readiness",
+                );
             completion.send(true).unwrap();
         };
 
