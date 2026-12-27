@@ -1,10 +1,12 @@
 use crate::{
-    AuthoritySessionId, ClipboardData, ClipboardKind, ClipboardReason, HandoffEpoch, HandoffId,
-    HostId, NativeGeneration, OwnershipEpoch, OwnershipToken, ProcessSessionId, SnapshotId,
-    SnapshotSequence,
+    AuthoritySessionId, ClipboardData, ClipboardKind, ClipboardReason, ClipboardText, HandoffEpoch,
+    HandoffId, HostId, NativeGeneration, OwnershipEpoch, OwnershipToken, ProcessSessionId,
+    SnapshotId, SnapshotSequence,
 };
 use sha2::{Digest, Sha256};
-use std::{io, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::sync::Arc;
+use std::{io, time::Duration};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -23,6 +25,11 @@ const HANDOFF_BYTES: usize = 16 + 8;
 const MAX_TOKEN_BYTES: usize = TOKEN_FIXED_BYTES + MAX_HOST_ID_BYTES;
 const ENVELOPE_FIXED_BYTES: usize = HANDOFF_BYTES + MAX_TOKEN_BYTES * 2 + 16 * 2;
 const MAX_HEADER_BYTES: usize = 16 + MAX_TOKEN_BYTES + 1 + ENVELOPE_FIXED_BYTES;
+pub(crate) const ASYNC_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+const EMPTY_SHA256: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]
@@ -167,10 +174,30 @@ impl WireMessage {
     }
 }
 
+enum EncodedPayload {
+    Text(ClipboardText),
+    #[cfg(test)]
+    Raw(Arc<[u8]>),
+}
+
+impl EncodedPayload {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            #[cfg(test)]
+            Self::Raw(bytes) => bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+}
+
 pub struct EncodedFrame {
     prefix: [u8; PREFIX_BYTES],
     header: Vec<u8>,
-    payload: Option<Arc<[u8]>>,
+    payload: Option<EncodedPayload>,
 }
 
 impl EncodedFrame {
@@ -186,7 +213,7 @@ impl EncodedFrame {
         bytes.extend_from_slice(&self.prefix);
         bytes.extend_from_slice(&self.header);
         if let Some(payload) = &self.payload {
-            bytes.extend_from_slice(payload);
+            bytes.extend_from_slice(payload.as_bytes());
         }
         bytes
     }
@@ -284,23 +311,22 @@ pub fn encode_message(
         WireMessage::SnapshotOffer(snapshot) | WireMessage::SnapshotDeliver(snapshot) => {
             header.envelope(&snapshot.handoff)?;
             header.snapshot(snapshot.snapshot_id);
-            let bytes = match &snapshot.data {
-                ClipboardData::Text(bytes) => {
-                    std::str::from_utf8(bytes).map_err(|_| FrameError::InvalidUtf8)?;
+            match &snapshot.data {
+                ClipboardData::Text(text) => {
+                    if text.len() > max_payload_bytes {
+                        return Err(FrameError::PayloadTooLarge);
+                    }
                     header.u8(1);
-                    bytes.clone()
+                    let digest = text.sha256();
+                    header.bytes(&digest);
+                    payload = Some(EncodedPayload::Text(text.clone()));
                 }
                 ClipboardData::Empty => {
                     header.u8(2);
-                    Arc::<[u8]>::from([])
+                    header.bytes(&EMPTY_SHA256);
                 }
                 ClipboardData::Unavailable(_) => return Err(FrameError::UnavailableData),
-            };
-            if bytes.len() > max_payload_bytes {
-                return Err(FrameError::PayloadTooLarge);
             }
-            header.bytes(&Sha256::digest(&bytes));
-            payload = Some(bytes);
         }
         WireMessage::ApplyResult(result) => {
             header.handoff(result.handoff_id);
@@ -331,6 +357,36 @@ pub fn encode_message(
     })
 }
 
+pub(crate) async fn encode_message_async(
+    message: &WireMessage,
+    max_payload_bytes: usize,
+    cancellation: &CancellationToken,
+) -> Result<EncodedFrame, FrameError> {
+    if let WireMessage::SnapshotOffer(snapshot) | WireMessage::SnapshotDeliver(snapshot) = message {
+        if let ClipboardData::Text(text) = &snapshot.data {
+            if text.len() > ASYNC_OFFLOAD_THRESHOLD_BYTES
+                && text.len() <= max_payload_bytes
+                && text.cached_sha256().is_none()
+            {
+                let text = text.clone();
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    let _ = text.sha256();
+                });
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(FrameError::Canceled),
+                    result = &mut handle => {
+                        if result.is_err() {
+                            return Err(FrameError::Canceled);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    encode_message(message, max_payload_bytes)
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &EncodedFrame,
@@ -341,7 +397,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     write_all_before(writer, &frame.prefix, deadline, cancellation).await?;
     write_all_before(writer, &frame.header, deadline, cancellation).await?;
     if let Some(payload) = &frame.payload {
-        write_all_before(writer, payload, deadline, cancellation).await?;
+        write_all_before(writer, payload.as_bytes(), deadline, cancellation).await?;
     }
     Ok(())
 }
@@ -455,7 +511,15 @@ where
     read_exact_before(reader, &mut payload, deadline, cancellation)
         .await
         .map_err(E::from)?;
-    finish_message(decoded.message_type, parsed, payload).map_err(E::from)
+    finish_message_async(
+        decoded.message_type,
+        parsed,
+        payload,
+        deadline,
+        cancellation,
+    )
+    .await
+    .map_err(E::from)
 }
 
 struct DecodedPrefix {
@@ -645,6 +709,29 @@ fn parse_header(message_type: MessageType, header: &[u8]) -> Result<ParsedHeader
     Ok(parsed)
 }
 
+async fn finish_message_async(
+    message_type: MessageType,
+    header: ParsedHeader,
+    payload: Vec<u8>,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<WireMessage, FrameError> {
+    if payload.len() <= ASYNC_OFFLOAD_THRESHOLD_BYTES {
+        return finish_message(message_type, header, payload);
+    }
+    let mut handle =
+        tokio::task::spawn_blocking(move || finish_message(message_type, header, payload));
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(FrameError::Canceled),
+        result = timeout_at(deadline, &mut handle) => match result {
+            Ok(Ok(message)) => message,
+            Ok(Err(_)) => Err(FrameError::Canceled),
+            Err(_) => Err(FrameError::TransferTimeout),
+        },
+    }
+}
+
 fn finish_message(
     message_type: MessageType,
     header: ParsedHeader,
@@ -685,8 +772,8 @@ fn finish_message(
             }
             let data = match kind {
                 ClipboardKind::Text => {
-                    std::str::from_utf8(&payload).map_err(|_| FrameError::InvalidUtf8)?;
-                    ClipboardData::Text(Arc::from(payload))
+                    let text = String::from_utf8(payload).map_err(|_| FrameError::InvalidUtf8)?;
+                    ClipboardData::Text(ClipboardText::from_verified_utf8_with_digest(text, digest))
                 }
                 ClipboardKind::Empty if payload.is_empty() => ClipboardData::Empty,
                 ClipboardKind::Empty => return Err(FrameError::UnexpectedPayload),
@@ -1276,7 +1363,7 @@ mod tests {
         let exact = WireMessage::SnapshotDeliver(ClipboardPayload {
             handoff: envelope(),
             snapshot_id: snapshot_id(4),
-            data: ClipboardData::Text(Arc::from(vec![b'a'; MAX_PAYLOAD])),
+            data: ClipboardData::from_string("a".repeat(MAX_PAYLOAD)),
         });
         let frame = encode_message(&exact, MAX_PAYLOAD).unwrap();
         assert_eq!(
@@ -1287,7 +1374,7 @@ mod tests {
         let over = WireMessage::SnapshotDeliver(ClipboardPayload {
             handoff: envelope(),
             snapshot_id: snapshot_id(4),
-            data: ClipboardData::Text(Arc::from(vec![b'a'; MAX_PAYLOAD + 1])),
+            data: ClipboardData::from_string("a".repeat(MAX_PAYLOAD + 1)),
         });
         assert!(matches!(
             encode_message(&over, MAX_PAYLOAD),
@@ -1300,9 +1387,9 @@ mod tests {
         let mut frame =
             encode_message(&WireMessage::SnapshotDeliver(text_payload()), MAX_PAYLOAD).unwrap();
         let payload = frame.payload.as_mut().unwrap();
-        let mut corrupted = payload.to_vec();
+        let mut corrupted = payload.as_bytes().to_vec();
         corrupted[0] ^= 0xff;
-        *payload = Arc::from(corrupted.clone());
+        *payload = EncodedPayload::Raw(Arc::from(corrupted.clone()));
         assert!(matches!(
             decode_bytes(&frame.to_vec(), MAX_PAYLOAD).await,
             Err(FrameError::IntegrityFailed)
@@ -1332,7 +1419,7 @@ mod tests {
         ));
 
         let mut frame = encode_message(&message, MAX_PAYLOAD).unwrap();
-        frame.payload = Some(Arc::from(&b"x"[..]));
+        frame.payload = Some(EncodedPayload::Raw(Arc::from(&b"x"[..])));
         frame.prefix[16..24].copy_from_slice(&1_u64.to_be_bytes());
         let digest_offset = frame.header.len() - 32;
         frame.header[digest_offset..].copy_from_slice(&Sha256::digest(b"x"));
@@ -1428,5 +1515,74 @@ mod tests {
             FrameError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "closed")).reason(),
             ClipboardReason::ChannelUnavailable
         );
+    }
+
+    #[tokio::test]
+    async fn decoded_text_reuses_cached_sha256_on_relay_encode() {
+        let source_text = ClipboardText::from_string("alpha\nbeta\ngamma".to_owned());
+        assert_eq!(source_text.cached_sha256(), None);
+        assert_eq!(source_text.digest_computation_count(), 0);
+
+        let offer = WireMessage::SnapshotOffer(ClipboardPayload {
+            handoff: envelope(),
+            snapshot_id: snapshot_id(4),
+            data: ClipboardData::Text(source_text.clone()),
+        });
+        let offer_frame = encode_message(&offer, MAX_PAYLOAD).unwrap();
+        assert!(source_text.cached_sha256().is_some());
+        assert_eq!(source_text.digest_computation_count(), 1);
+
+        // Encoding the same source text again reuses its cached digest.
+        let _ = encode_message(&offer, MAX_PAYLOAD).unwrap();
+        assert_eq!(source_text.digest_computation_count(), 1);
+
+        let decoded = decode_bytes(&offer_frame.to_vec(), MAX_PAYLOAD)
+            .await
+            .unwrap();
+        let WireMessage::SnapshotOffer(relayed) = decoded else {
+            panic!("expected SnapshotOffer");
+        };
+        let ClipboardData::Text(ref decoded_text) = relayed.data else {
+            panic!("expected ClipboardData::Text");
+        };
+        assert_eq!(decoded_text.cached_sha256(), source_text.cached_sha256());
+        assert_eq!(decoded_text.digest_computation_count(), 0);
+
+        let deliver = WireMessage::SnapshotDeliver(relayed.clone());
+        let deliver_frame = encode_message(&deliver, MAX_PAYLOAD).unwrap();
+        assert_eq!(decoded_text.digest_computation_count(), 0);
+        assert_eq!(
+            decode_bytes(&deliver_frame.to_vec(), MAX_PAYLOAD)
+                .await
+                .unwrap(),
+            deliver
+        );
+    }
+
+    #[tokio::test]
+    async fn large_payload_offload_preserves_integrity_and_utf8_errors() {
+        let large_size = ASYNC_OFFLOAD_THRESHOLD_BYTES + 1024;
+        let payload = ClipboardPayload {
+            handoff: envelope(),
+            snapshot_id: snapshot_id(5),
+            data: ClipboardData::from_string("x".repeat(large_size)),
+        };
+        let mut frame = encode_message(&WireMessage::SnapshotDeliver(payload), large_size).unwrap();
+        let encoded_payload = frame.payload.as_mut().unwrap();
+        let mut corrupted = encoded_payload.as_bytes().to_vec();
+        corrupted[0] = 0xff;
+        *encoded_payload = EncodedPayload::Raw(Arc::from(corrupted.clone()));
+        assert!(matches!(
+            decode_bytes(&frame.to_vec(), large_size).await,
+            Err(FrameError::IntegrityFailed)
+        ));
+
+        let digest = Sha256::digest(&corrupted);
+        let digest_offset = frame.header.len() - 32;
+        frame.header[digest_offset..].copy_from_slice(&digest);
+        assert!(matches!(
+            decode_bytes(&frame.to_vec(), large_size).await,
+            Err(FrameError::InvalidUtf8)
+        ));
     }
 }

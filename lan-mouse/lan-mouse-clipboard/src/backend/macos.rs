@@ -69,9 +69,7 @@ impl MacOsClipboardBackend {
         data: &ClipboardData,
     ) -> Result<NativeGeneration, ClipboardReason> {
         let text = match data {
-            ClipboardData::Text(bytes) => {
-                Some(std::str::from_utf8(bytes).map_err(|_| ClipboardReason::InvalidUtf8)?)
-            }
+            ClipboardData::Text(text) => Some(text.as_str()),
             ClipboardData::Empty => None,
             ClipboardData::Unavailable(reason) => return Err(*reason),
         };
@@ -177,7 +175,7 @@ fn decode_text(text: &str, max_bytes: usize) -> Result<ClipboardData, ClipboardR
     if normalized.is_empty() {
         Ok(ClipboardData::Empty)
     } else {
-        ClipboardData::text(normalized.into_bytes())
+        Ok(ClipboardData::from_string(normalized))
     }
 }
 

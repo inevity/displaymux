@@ -254,9 +254,7 @@ impl WindowsClipboardBackend {
 
     fn apply_data(&mut self, data: &ClipboardData) -> Result<u32, ClipboardReason> {
         let text = match data {
-            ClipboardData::Text(bytes) => {
-                std::str::from_utf8(bytes).map_err(|_| ClipboardReason::InvalidUtf8)?
-            }
+            ClipboardData::Text(text) => text.as_str(),
             ClipboardData::Empty => "",
             ClipboardData::Unavailable(reason) => return Err(*reason),
         };
@@ -448,14 +446,14 @@ impl Drop for OwnedGlobal {
 
 fn decode_utf16_text(units: &[u16], max_bytes: usize) -> Result<ClipboardData, ClipboardReason> {
     let text = String::from_utf16(units).map_err(|_| ClipboardReason::InvalidUtf8)?;
-    let normalized = normalize_line_endings(&text);
+    let normalized = normalize_line_endings(text);
     if normalized.len() > max_bytes {
         return Err(ClipboardReason::Oversize);
     }
     if normalized.is_empty() {
         Ok(ClipboardData::Empty)
     } else {
-        ClipboardData::text(normalized.into_bytes())
+        Ok(ClipboardData::from_string(normalized))
     }
 }
 
@@ -464,9 +462,10 @@ fn encode_native_utf16(text: &str) -> Vec<u16> {
     native.encode_utf16().chain([0]).collect()
 }
 
-fn normalize_line_endings(text: &str) -> String {
+fn normalize_line_endings(text: impl Into<String>) -> String {
+    let text = text.into();
     if !text.as_bytes().contains(&b'\r') {
-        return text.to_owned();
+        return text;
     }
     text.replace("\r\n", "\n").replace('\r', "\n")
 }

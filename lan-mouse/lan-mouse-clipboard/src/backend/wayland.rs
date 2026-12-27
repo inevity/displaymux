@@ -147,18 +147,18 @@ impl WaylandClipboardBackend {
         )
         .map_err(map_paste_error)?;
         let bytes = read_bounded_pipe(pipe, max_bytes, CAPTURE_DEADLINE)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| ClipboardReason::InvalidUtf8)?;
+        let text = String::from_utf8(bytes).map_err(|_| ClipboardReason::InvalidUtf8)?;
         let normalized = normalize_line_endings(text);
         if normalized.is_empty() {
             Ok(ClipboardData::Empty)
         } else {
-            ClipboardData::text(normalized.into_bytes())
+            Ok(ClipboardData::from_string(normalized))
         }
     }
 
     fn apply_data(data: &ClipboardData) -> Result<(), ClipboardReason> {
         let bytes: Box<[u8]> = match data {
-            ClipboardData::Text(bytes) => bytes.as_ref().into(),
+            ClipboardData::Text(text) => text.as_bytes().into(),
             ClipboardData::Empty => Box::default(),
             ClipboardData::Unavailable(reason) => return Err(*reason),
         };
@@ -244,9 +244,10 @@ fn map_paste_error(error: PasteError) -> ClipboardReason {
     }
 }
 
-fn normalize_line_endings(text: &str) -> String {
+fn normalize_line_endings(text: impl Into<String>) -> String {
+    let text = text.into();
     if !text.as_bytes().contains(&b'\r') {
-        return text.to_owned();
+        return text;
     }
     text.replace("\r\n", "\n").replace('\r', "\n")
 }

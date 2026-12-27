@@ -367,20 +367,18 @@ impl X11ClipboardBackend {
         .find(|target| targets.contains(target))
         .ok_or(ClipboardReason::UnsupportedFormat)?;
         let bytes = self.read_text(target, max_bytes, deadline)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| ClipboardReason::InvalidUtf8)?;
+        let text = String::from_utf8(bytes).map_err(|_| ClipboardReason::InvalidUtf8)?;
         let normalized = normalize_line_endings(text);
         if normalized.is_empty() {
             Ok(ClipboardData::Empty)
         } else {
-            ClipboardData::text(normalized.into_bytes())
+            Ok(ClipboardData::from_string(normalized))
         }
     }
 
     fn apply_data(&mut self, data: &ClipboardData) -> Result<(), ClipboardReason> {
         let text = match data {
-            ClipboardData::Text(bytes) => {
-                std::str::from_utf8(bytes).map_err(|_| ClipboardReason::InvalidUtf8)?
-            }
+            ClipboardData::Text(text) => text.as_str(),
             ClipboardData::Empty => "",
             ClipboardData::Unavailable(reason) => return Err(*reason),
         };
@@ -414,9 +412,10 @@ impl ClipboardBackend for X11ClipboardBackend {
     }
 }
 
-fn normalize_line_endings(text: &str) -> String {
+fn normalize_line_endings(text: impl Into<String>) -> String {
+    let text = text.into();
     if !text.as_bytes().contains(&b'\r') {
-        return text.to_owned();
+        return text;
     }
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
