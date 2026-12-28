@@ -1,4 +1,7 @@
-use crate::config::{SwitchControllerConfig, is_loopback_controller_url};
+use crate::{
+    config::{SwitchControllerConfig, is_loopback_controller_url},
+    notification::SwitchFailureReason,
+};
 use futures::StreamExt;
 use lan_mouse_clipboard::CertificateFingerprint;
 use lan_mouse_ipc::{ClientHandle, SwitchHost};
@@ -410,8 +413,102 @@ impl BundleLeaseManager {
     }
 }
 
+pub(crate) trait CaptureReleaser {
+    async fn release(&self) -> bool;
+}
+
+pub(crate) trait SwitchGateway: Clone + 'static {
+    fn server_host(&self) -> SwitchHost;
+    fn local_host(&self) -> SwitchHost;
+    fn lease_ttl_ms(&self) -> u64;
+    fn edge_double_tap_timeout(&self) -> Duration;
+    fn renew_interval(&self) -> Duration;
+    fn now_ms(&self) -> u64;
+
+    async fn confirm_local_capture<R: CaptureReleaser>(
+        &self,
+        release: &R,
+        force: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError>;
+
+    async fn prepare_with_local_capture<R: CaptureReleaser>(
+        &self,
+        context: &GateContext,
+        readiness: PeerBundleReadiness,
+        release: &R,
+        force_capture_release: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<PreparedGrant, SwitchClientError> {
+        self.confirm_local_capture(release, force_capture_release, cancellation)
+            .await?;
+        self.prepare(context, readiness, cancellation).await
+    }
+
+    async fn prepare(
+        &self,
+        context: &GateContext,
+        readiness: PeerBundleReadiness,
+        cancellation: &CancellationToken,
+    ) -> Result<PreparedGrant, SwitchClientError>;
+
+    async fn commit(
+        &self,
+        context: &GateContext,
+        grant: &GrantIdentity,
+        cancellation: &CancellationToken,
+    ) -> Result<u64, SwitchClientError>;
+
+    async fn renew(
+        &self,
+        context: &GateContext,
+        cancellation: &CancellationToken,
+    ) -> Result<u64, SwitchClientError>;
+
+    async fn cancel(
+        &self,
+        context: &GateContext,
+        reason: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError>;
+
+    async fn cleanup<R: CaptureReleaser>(
+        &self,
+        context: &GateContext,
+        readiness: Option<PeerBundleReadiness>,
+        reason: &str,
+        release: &R,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError> {
+        let readiness_result = if let Some(readiness) = readiness {
+            self.publish_readiness(context.target, readiness, cancellation)
+                .await
+        } else {
+            Ok(())
+        };
+        let cancel_result = self.cancel(context, reason, cancellation).await;
+        let native_result = self
+            .confirm_local_capture(release, true, cancellation)
+            .await;
+        native_result.and(cancel_result).and(readiness_result)
+    }
+
+    async fn publish_readiness(
+        &self,
+        host: SwitchHost,
+        readiness: PeerBundleReadiness,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError>;
+
+    async fn arm_manual_recovery(
+        &self,
+        target: SwitchHost,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError>;
+}
+
 #[derive(Clone)]
-pub(crate) struct SwitchController {
+pub struct SwitchController {
     config: SwitchControllerConfig,
     http: Client,
     started_at: Instant,
@@ -579,64 +676,52 @@ pub(crate) enum SwitchClientError {
 }
 
 impl SwitchClientError {
-    pub(crate) fn notification_detail(&self, operation: &str) -> (&'static str, String) {
+    pub(crate) fn notification_detail(&self, operation: &str) -> (SwitchFailureReason, String) {
         if let Self::Denied { status, reason } = self {
             return controller_denial_notification(status, reason);
         }
 
         let code = match self {
-            Self::Timeout => "controller_timeout",
-            Self::StaleIdentity => "controller_identity_race",
-            Self::Request(error) if error.is_timeout() => "controller_timeout",
-            Self::Request(error) if error.is_connect() => "controller_unreachable",
-            Self::Cancelled => "controller_cancelled",
-            Self::NativeCaptureRelease => "native_capture_release_failed",
-            Self::ResponseTooLarge => "controller_response_too_large",
-            Self::ProtocolVersion(_) => "controller_protocol_mismatch",
+            Self::Timeout => SwitchFailureReason::ControllerTimeout,
+            Self::StaleIdentity => SwitchFailureReason::ControllerIdentityRace,
+            Self::Request(error) if error.is_timeout() => SwitchFailureReason::ControllerTimeout,
+            Self::Request(error) if error.is_connect() => {
+                SwitchFailureReason::ControllerUnreachable
+            }
+            Self::Cancelled => SwitchFailureReason::ControllerCancelled,
+            Self::NativeCaptureRelease => SwitchFailureReason::NativeCaptureReleaseFailed,
+            Self::ResponseTooLarge => SwitchFailureReason::ControllerResponseTooLarge,
+            Self::ProtocolVersion(_) => SwitchFailureReason::ControllerProtocolMismatch,
             Self::Denied { .. } => unreachable!("handled above"),
-            Self::Http { .. } => "controller_http_error",
-            Self::InvalidBaseUrl | Self::TlsConfig(_) => "controller_configuration_invalid",
-            Self::Request(_) => "controller_request_failed",
-            Self::Json(_) => "controller_response_invalid",
+            Self::Http { .. } => SwitchFailureReason::ControllerHttpError,
+            Self::InvalidBaseUrl | Self::TlsConfig(_) => {
+                SwitchFailureReason::ControllerConfigurationInvalid
+            }
+            Self::Request(_) => SwitchFailureReason::ControllerRequestFailed,
+            Self::Json(_) => SwitchFailureReason::ControllerResponseInvalid,
         };
         (code, format!("{operation}: {self}"))
     }
 }
 
-fn controller_denial_notification(status: &str, reason: &str) -> (&'static str, String) {
-    let (code, detail) = match reason {
-        "target_signal_absent" => (
-            "target_signal_absent",
-            "The TV selected the target input, but did not detect an active HDMI signal before verification timed out",
-        ),
-        "target_signal_stale" => (
-            "target_signal_stale",
-            "The TV returned HDMI signal state from an older switch attempt, so ownership was not transferred",
-        ),
-        "target_signal_not_observed" => (
-            "target_signal_not_observed",
-            "The TV did not return HDMI signal state for the target input before verification timed out",
-        ),
-        "target_input_not_observed" => (
-            "target_input_not_observed",
-            "The TV did not confirm that it reached the target input before verification timed out",
-        ),
-        "target_not_fullscreen" => (
-            "target_not_fullscreen",
-            "The TV did not confirm fullscreen mode before verification timed out",
-        ),
-        "target_verification_timeout" | "observation_timeout" => (
-            "target_verification_timeout",
-            "The TV did not confirm fullscreen mode, the target input, and an active HDMI signal before verification timed out",
-        ),
+fn controller_denial_notification(status: &str, reason: &str) -> (SwitchFailureReason, String) {
+    let code = match reason {
+        "target_signal_absent" => SwitchFailureReason::TargetSignalAbsent,
+        "target_signal_stale" => SwitchFailureReason::TargetSignalStale,
+        "target_signal_not_observed" => SwitchFailureReason::TargetSignalNotObserved,
+        "target_input_not_observed" => SwitchFailureReason::TargetInputNotObserved,
+        "target_not_fullscreen" => SwitchFailureReason::TargetNotFullscreen,
+        "target_verification_timeout" | "observation_timeout" => {
+            SwitchFailureReason::TargetVerificationTimeout
+        }
         _ => {
             return (
-                "controller_denied",
+                SwitchFailureReason::ControllerDenied,
                 format!("The TV controller ended the request as {status}: {reason}"),
             );
         }
     };
-    (code, detail.to_string())
+    (code, code.description().to_string())
 }
 
 #[derive(Debug)]
@@ -741,9 +826,8 @@ impl SwitchController {
             .no_proxy();
 
         if let Some(ref fingerprint) = config.tls_fingerprint {
-            let expected = CertificateFingerprint::parse(fingerprint.trim()).map_err(|_| {
-                SwitchClientError::TlsConfig("invalid tls_fingerprint".to_string())
-            })?;
+            let expected = CertificateFingerprint::parse(fingerprint.trim())
+                .map_err(|_| SwitchClientError::TlsConfig("invalid tls_fingerprint".to_string()))?;
             if let Some(ref cert_path) = config.tls_cert_path {
                 verify_cert_file_matches_fingerprint(cert_path, expected)?;
             }
@@ -818,9 +902,9 @@ impl SwitchController {
             .unwrap_or(u64::MAX)
     }
 
-    pub(crate) async fn confirm_local_capture(
+    pub(crate) async fn confirm_local_capture<R: CaptureReleaser>(
         &self,
-        release: &crate::capture::CaptureReleaseHandle,
+        release: &R,
         force: bool,
         cancellation: &CancellationToken,
     ) -> Result<(), SwitchClientError> {
@@ -861,8 +945,8 @@ impl SwitchController {
         Ok(status.data)
     }
 
-    async fn release_local_capture(
-        release: &crate::capture::CaptureReleaseHandle,
+    async fn release_local_capture<R: CaptureReleaser>(
+        release: &R,
         cancellation: &CancellationToken,
     ) -> Result<(), SwitchClientError> {
         let released = tokio::select! {
@@ -897,11 +981,11 @@ impl SwitchController {
         Ok(())
     }
 
-    pub(crate) async fn prepare_with_local_capture(
+    pub(crate) async fn prepare_with_local_capture<R: CaptureReleaser>(
         &self,
         context: &GateContext,
         readiness: PeerBundleReadiness,
-        release: &crate::capture::CaptureReleaseHandle,
+        release: &R,
         force_capture_release: bool,
         cancellation: &CancellationToken,
     ) -> Result<PreparedGrant, SwitchClientError> {
@@ -917,7 +1001,6 @@ impl SwitchController {
             .await
     }
 
-    #[cfg(test)]
     pub(crate) async fn prepare(
         &self,
         context: &GateContext,
@@ -1138,12 +1221,12 @@ impl SwitchController {
         Ok(())
     }
 
-    pub(crate) async fn cleanup(
+    pub(crate) async fn cleanup<R: CaptureReleaser>(
         &self,
         context: &GateContext,
         readiness: Option<PeerBundleReadiness>,
         reason: &str,
-        release: &crate::capture::CaptureReleaseHandle,
+        release: &R,
         cancellation: &CancellationToken,
     ) -> Result<(), SwitchClientError> {
         let should_confirm_local_capture = self.local_host() == self.server_host();
@@ -1345,6 +1428,123 @@ impl SwitchController {
     }
 }
 
+impl SwitchGateway for SwitchController {
+    fn server_host(&self) -> SwitchHost {
+        SwitchController::server_host(self)
+    }
+
+    fn local_host(&self) -> SwitchHost {
+        SwitchController::local_host(self)
+    }
+
+    fn lease_ttl_ms(&self) -> u64 {
+        SwitchController::lease_ttl_ms(self)
+    }
+
+    fn edge_double_tap_timeout(&self) -> Duration {
+        SwitchController::edge_double_tap_timeout(self)
+    }
+
+    fn renew_interval(&self) -> Duration {
+        SwitchController::renew_interval(self)
+    }
+
+    fn now_ms(&self) -> u64 {
+        SwitchController::now_ms(self)
+    }
+
+    async fn confirm_local_capture<R: CaptureReleaser>(
+        &self,
+        release: &R,
+        force: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError> {
+        SwitchController::confirm_local_capture(self, release, force, cancellation).await
+    }
+
+    async fn prepare_with_local_capture<R: CaptureReleaser>(
+        &self,
+        context: &GateContext,
+        readiness: PeerBundleReadiness,
+        release: &R,
+        force_capture_release: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<PreparedGrant, SwitchClientError> {
+        SwitchController::prepare_with_local_capture(
+            self,
+            context,
+            readiness,
+            release,
+            force_capture_release,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn prepare(
+        &self,
+        context: &GateContext,
+        readiness: PeerBundleReadiness,
+        cancellation: &CancellationToken,
+    ) -> Result<PreparedGrant, SwitchClientError> {
+        SwitchController::prepare(self, context, readiness, cancellation).await
+    }
+
+    async fn commit(
+        &self,
+        context: &GateContext,
+        grant: &GrantIdentity,
+        cancellation: &CancellationToken,
+    ) -> Result<u64, SwitchClientError> {
+        SwitchController::commit(self, context, grant, cancellation).await
+    }
+
+    async fn renew(
+        &self,
+        context: &GateContext,
+        cancellation: &CancellationToken,
+    ) -> Result<u64, SwitchClientError> {
+        SwitchController::renew(self, context, cancellation).await
+    }
+
+    async fn cancel(
+        &self,
+        context: &GateContext,
+        reason: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError> {
+        SwitchController::cancel(self, context, reason, cancellation).await
+    }
+
+    async fn cleanup<R: CaptureReleaser>(
+        &self,
+        context: &GateContext,
+        readiness: Option<PeerBundleReadiness>,
+        reason: &str,
+        release: &R,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError> {
+        SwitchController::cleanup(self, context, readiness, reason, release, cancellation).await
+    }
+
+    async fn publish_readiness(
+        &self,
+        host: SwitchHost,
+        readiness: PeerBundleReadiness,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError> {
+        SwitchController::publish_readiness(self, host, readiness, cancellation).await
+    }
+
+    async fn arm_manual_recovery(
+        &self,
+        target: SwitchHost,
+        cancellation: &CancellationToken,
+    ) -> Result<(), SwitchClientError> {
+        SwitchController::arm_manual_recovery(self, target, cancellation).await
+    }
+}
+
 fn local_deadline(
     request_started_ms: u64,
     server_now_ms: u64,
@@ -1526,12 +1726,12 @@ mod tests {
     #[test]
     fn notification_details_distinguish_timeout_and_identity_race() {
         let timeout = SwitchClientError::Timeout.notification_detail("Switch preparation failed");
-        assert_eq!(timeout.0, "controller_timeout");
+        assert_eq!(timeout.0, SwitchFailureReason::ControllerTimeout);
         assert!(timeout.1.contains("deadline expired"));
 
         let stale =
             SwitchClientError::StaleIdentity.notification_detail("Switch preparation failed");
-        assert_eq!(stale.0, "controller_identity_race");
+        assert_eq!(stale.0, SwitchFailureReason::ControllerIdentityRace);
         assert!(stale.1.contains("stale or conflicting identity"));
     }
 
@@ -1543,7 +1743,7 @@ mod tests {
         }
         .notification_detail("TV switch preparation failed");
 
-        assert_eq!(denied.0, "target_signal_absent");
+        assert_eq!(denied.0, SwitchFailureReason::TargetSignalAbsent);
         assert!(denied.1.contains("did not detect an active HDMI signal"));
         assert!(!denied.1.contains("TV switch preparation failed"));
     }
@@ -2366,6 +2566,122 @@ mod tests {
         )
     }
 
+    enum FakeCaptureReleaserMode {
+        Immediate(bool),
+        Controlled(tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<bool>>),
+    }
+
+    struct FakeCaptureReleaser {
+        mode: FakeCaptureReleaserMode,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    struct FakeCaptureReleaseControl {
+        rx: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<bool>>,
+    }
+
+    impl FakeCaptureReleaser {
+        fn immediate(released: bool) -> Self {
+            Self {
+                mode: FakeCaptureReleaserMode::Immediate(released),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn controlled() -> (Self, FakeCaptureReleaseControl) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (
+                Self {
+                    mode: FakeCaptureReleaserMode::Controlled(tx),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                },
+                FakeCaptureReleaseControl { rx },
+            )
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl FakeCaptureReleaseControl {
+        async fn next_release(&mut self) -> tokio::sync::oneshot::Sender<bool> {
+            self.rx
+                .recv()
+                .await
+                .expect("expected fake capture release request")
+        }
+    }
+
+    impl CaptureReleaser for FakeCaptureReleaser {
+        async fn release(&self) -> bool {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.mode {
+                FakeCaptureReleaserMode::Immediate(released) => *released,
+                FakeCaptureReleaserMode::Controlled(tx) => {
+                    let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+                    if tx.send(completion_tx).is_err() {
+                        return false;
+                    }
+                    completion_rx.await.unwrap_or(false)
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_local_capture_is_noop_on_non_server_host_without_network() {
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: Url::parse("http://127.0.0.1:1/").unwrap(),
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Left,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 100,
+            request_timeout_ms: 200,
+            poll_interval_ms: 10,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+            tls_cert_path: None,
+            tls_fingerprint: None,
+        })
+        .unwrap();
+        let release = FakeCaptureReleaser::immediate(false);
+        let cancellation = CancellationToken::new();
+
+        controller
+            .confirm_local_capture(&release, true, &cancellation)
+            .await
+            .unwrap();
+        assert_eq!(release.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn release_local_capture_reports_failure_and_cancellation_with_fake_releaser() {
+        let failing = FakeCaptureReleaser::immediate(false);
+        let cancellation = CancellationToken::new();
+        let err = SwitchController::release_local_capture(&failing, &cancellation)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SwitchClientError::NativeCaptureRelease));
+        assert_eq!(failing.call_count(), 1);
+
+        let (controlled, mut control) = FakeCaptureReleaser::controlled();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let cancel_driver = async {
+            let completion = control.next_release().await;
+            trigger.cancel();
+            completion
+        };
+        let (result, _completion) = futures::join!(
+            SwitchController::release_local_capture(&controlled, &cancel),
+            cancel_driver,
+        );
+        assert!(matches!(result, Err(SwitchClientError::Cancelled)));
+        assert_eq!(controlled.call_count(), 1);
+    }
+
     #[tokio::test]
     async fn prepare_and_cleanup_parallelism_reduces_latency_under_fixed_handler_delay() {
         use std::sync::{
@@ -2400,7 +2716,7 @@ mod tests {
         let controller = test_controller(base_url);
         let context = test_context();
         let readiness = test_readiness();
-        let release = crate::capture::CaptureReleaseHandle::for_test(true);
+        let release = FakeCaptureReleaser::immediate(true);
         let cancellation = CancellationToken::new();
 
         // Warm up the loopback HTTP client and Tokio runtime before timing.
@@ -2557,8 +2873,7 @@ mod tests {
         let controller = test_controller(base_url);
         let context = test_context();
         let readiness = test_readiness();
-        let (release, mut release_control) =
-            crate::capture::CaptureReleaseHandle::for_test_controlled();
+        let (release, mut release_control) = FakeCaptureReleaser::controlled();
         let cancellation = CancellationToken::new();
 
         let release_driver = async {
@@ -2645,8 +2960,7 @@ mod tests {
         let controller = test_controller(base_url);
         let context = test_context();
         let readiness = test_readiness();
-        let (release, mut release_control) =
-            crate::capture::CaptureReleaseHandle::for_test_controlled();
+        let (release, mut release_control) = FakeCaptureReleaser::controlled();
         let cancellation = CancellationToken::new();
 
         let release_driver = async {
@@ -2735,7 +3049,7 @@ mod tests {
             let controller = test_controller(base_url);
             let context = test_context();
             let readiness = test_readiness();
-            let release = crate::capture::CaptureReleaseHandle::for_test(true);
+            let release = FakeCaptureReleaser::immediate(true);
 
             controller
                 .prepare_with_local_capture(
@@ -2796,7 +3110,7 @@ mod tests {
         let controller = test_controller(base_url);
         let context = test_context();
         let readiness = test_readiness();
-        let release = crate::capture::CaptureReleaseHandle::for_test(true);
+        let release = FakeCaptureReleaser::immediate(true);
 
         controller
             .cleanup(
@@ -2829,7 +3143,7 @@ mod tests {
         let controller = test_controller(base_url);
         let context = test_context();
         let readiness = test_readiness();
-        let release = crate::capture::CaptureReleaseHandle::for_test(true);
+        let release = FakeCaptureReleaser::immediate(true);
 
         // Cancel during prepare.
         let cancel_prepare = CancellationToken::new();
@@ -2917,7 +3231,7 @@ mod tests {
         let cancellation = CancellationToken::new();
 
         // 1. Native error wins over cancel and readiness errors.
-        let failing_release = crate::capture::CaptureReleaseHandle::for_test(false);
+        let failing_release = FakeCaptureReleaser::immediate(false);
         let err = controller
             .cleanup(
                 &context,
@@ -2931,7 +3245,7 @@ mod tests {
         assert!(matches!(err, SwitchClientError::NativeCaptureRelease));
 
         // 2. Cancel error wins over readiness error when native succeeds.
-        let ok_release = crate::capture::CaptureReleaseHandle::for_test(true);
+        let ok_release = FakeCaptureReleaser::immediate(true);
         let err = controller
             .cleanup(
                 &context,
@@ -2976,11 +3290,9 @@ mod tests {
         String,
         tokio::task::JoinHandle<Result<String, std::io::Error>>,
     ) {
-        let certified = rcgen::generate_simple_self_signed([
-            "127.0.0.1".to_string(),
-            "localhost".to_string(),
-        ])
-        .unwrap();
+        let certified =
+            rcgen::generate_simple_self_signed(["127.0.0.1".to_string(), "localhost".to_string()])
+                .unwrap();
         let cert_pem = certified.cert.pem();
         let cert_der = certified.cert.der().to_owned();
         let key_der = rustls::pki_types::PrivateKeyDer::from(
@@ -3067,7 +3379,10 @@ mod tests {
             .await
             .unwrap();
         let req = server.await.unwrap().unwrap();
-        assert!(req.to_ascii_lowercase().contains("authorization: bearer test-token"));
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer test-token")
+        );
 
         // Mismatched fingerprint fails handshake.
         let (base_url, _fingerprint, _cert_pem, server) = spawn_https_once(ok_body).await;

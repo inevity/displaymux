@@ -1,10 +1,6 @@
 use axum::Router;
 use hyper::server::conn::http1;
-use hyper_util::{
-    rt::TokioIo,
-    server::graceful::GracefulShutdown,
-    service::TowerToHyperService,
-};
+use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown, service::TowerToHyperService};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     ServerConfig,
@@ -41,10 +37,11 @@ pub fn load_server_config(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<Arc<ServerConfig>, TlsError> {
-    let cert_iter = CertificateDer::pem_file_iter(cert_path).map_err(|source| TlsError::ReadCert {
-        path: cert_path.to_path_buf(),
-        source,
-    })?;
+    let cert_iter =
+        CertificateDer::pem_file_iter(cert_path).map_err(|source| TlsError::ReadCert {
+            path: cert_path.to_path_buf(),
+            source,
+        })?;
     let mut certs = Vec::new();
     for cert in cert_iter {
         certs.push(cert.map_err(|source| TlsError::ReadCert {
@@ -145,10 +142,7 @@ mod tests {
         http, observability,
         protocol::ProtocolTiming,
     };
-    use rustls::{
-        pki_types::ServerName,
-        ClientConfig, RootCertStore,
-    };
+    use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
     use std::fs;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -158,11 +152,9 @@ mod tests {
     use tokio_rustls::TlsConnector;
 
     fn write_test_cert_and_key(dir: &Path) -> (PathBuf, PathBuf, CertificateDer<'static>) {
-        let certified = rcgen::generate_simple_self_signed([
-            "127.0.0.1".to_string(),
-            "localhost".to_string(),
-        ])
-        .unwrap();
+        let certified =
+            rcgen::generate_simple_self_signed(["127.0.0.1".to_string(), "localhost".to_string()])
+                .unwrap();
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
         fs::write(&cert_path, certified.cert.pem()).unwrap();
@@ -195,10 +187,8 @@ mod tests {
 
     #[tokio::test]
     async fn tls_listener_rejects_plaintext_http_and_serves_https() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "tv-multiview-tls-test-{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("tv-multiview-tls-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
@@ -236,13 +226,12 @@ mod tests {
         // 2. TLS request with trusted controller certificate and valid bearer token succeeds.
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_config = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let client_config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(client_config));
 
         let tcp = TcpStream::connect(addr).await.unwrap();
