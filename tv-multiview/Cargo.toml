@@ -6,7 +6,7 @@ description = "Multi-input display controller for DisplayMux"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 axum = "0.8"
 futures-util = "0.3"
 native-tls = "0.2"

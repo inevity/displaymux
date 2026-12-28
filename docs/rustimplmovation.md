@@ -1,3 +1,5 @@
+> **Superseded:** This historical rationale describes the earlier Python and Rust daemons that shelled out to `bscpylgtvcommand`. See [plan_main_fullscreen_multiview_switch_implementation.md](plan_main_fullscreen_multiview_switch_implementation.md) and the persistent SSAP implementation in `tv-multiview/src/` for the current architecture.
+
 # Rust Implementation Rationale — Replacing `bscpylgtvcommand`
 
 ## Context

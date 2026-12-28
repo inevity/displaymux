@@ -2,11 +2,14 @@
 
 Parent: [Main fenced switch implementation plan](plan_main_fullscreen_multiview_switch_implementation.md)
 
-Status (2026-07-13): source implementation, automated verification, and live
-deployment are complete through parent commit `97d31e1`. Service startup,
-synchronized readiness, and spoke reconnects were observed. The exhaustive TV
-reconnect, signal-loss, and latency matrix is blocked by the explicit
-normal-use-first acceptance decision recorded in the main plan.
+Status (2026-07-13): source implementation and automated verification are
+complete through parent commit `97d31e1`. Live deployment, service startup,
+synchronized readiness, and spoke reconnects were observed, but live-TV
+verification remains incomplete: the child plan is not live-complete until a
+deployed three-host run proves reconnect, signal/fallback behavior, persistent
+forensic logs, and measured production latencies against the physical TV
+(currently blocked by the explicit normal-use-first acceptance decision
+recorded in the main plan).
 
 ## Objective
 
@@ -30,9 +33,11 @@ Transform the current four-module Rust daemon into a bounded, testable protocol 
   queue/drop/reconnect metrics and bounded retained-request occupancy are
   exposed in status and SIGUSR1 state dumps.
 
-## Current Module Map
+## Historical Pre-Refactor Module Map
 
-| File | Current responsibility | Refactoring pressure |
+> Retained as historical context from before the refactor. `src/state.rs` and `src/tv.rs` have been removed; the live modules in `tv-multiview/src/` are `main.rs`, `config.rs`, `domain.rs`, `protocol.rs`, `coordinator.rs`, `http.rs`, `observability.rs`, and `ssap/`.
+
+| File | Historical responsibility | Refactoring pressure |
 |---|---|---|
 | `src/main.rs` | hardcoded config, process lifecycle, reconnect loop, HTTP startup | Configuration, lifecycle, and TV health are coupled; subprocess heartbeat defines health. |
 | `src/state.rs` | domain types, eight independent synchronization fields, transitions, status JSON, unit tests | Lock order is inconsistent; command intent is stored as observed state; transition methods cannot emit typed effects. |
