@@ -203,6 +203,26 @@ type VerifyPeerCertificateFn = Arc<
         + Sync,
 >;
 
+fn verify_peer_certificate(
+    certs: &[Vec<u8>],
+    authorized: &RwLock<HashMap<String, String>>,
+    connection_attempts: &Mutex<VecDeque<String>>,
+) -> Result<(), webrtc_dtls::Error> {
+    let [cert] = certs else {
+        return Err(webrtc_dtls::Error::ErrInvalidCertificate);
+    };
+    let fingerprint = crypto::generate_fingerprint(cert);
+    if authorized.read().expect("lock").contains_key(&fingerprint) {
+        Ok(())
+    } else {
+        connection_attempts
+            .lock()
+            .expect("lock")
+            .push_back(fingerprint);
+        Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+    }
+}
+
 impl LanMouseListener {
     pub(crate) async fn new(
         port: u16,
@@ -219,25 +239,7 @@ impl LanMouseListener {
             let connection_attempts = connection_attempts.clone();
             Some(Arc::new(
                 move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
-                    assert!(certs.len() == 1);
-                    let fingerprints = certs
-                        .iter()
-                        .map(|c| crypto::generate_fingerprint(c))
-                        .collect::<Vec<_>>();
-                    if authorized
-                        .read()
-                        .expect("lock")
-                        .contains_key(&fingerprints[0])
-                    {
-                        Ok(())
-                    } else {
-                        let fingerprint = fingerprints.into_iter().next().expect("fingerprint");
-                        connection_attempts
-                            .lock()
-                            .expect("lock")
-                            .push_back(fingerprint);
-                        Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
-                    }
+                    verify_peer_certificate(certs, &authorized, &connection_attempts)
                 },
             ))
         };
@@ -276,7 +278,13 @@ impl LanMouseListener {
                                 log::info!("dtls client connected, ip: {addr}");
                                 let dtls_conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
                                 let certs = dtls_conn.connection_state().await.peer_certificates;
-                                let cert = certs.first().expect("cert");
+                                let Some(cert) = certs.first() else {
+                                    log::warn!("dtls client {addr} missing peer certificate after accept");
+                                    spawn_local(async move {
+                                        let _ = timeout(LISTENER_SEND_TIMEOUT, conn.close()).await;
+                                    });
+                                    continue;
+                                };
                                 let fingerprint = crypto::generate_fingerprint(cert);
                                 next_connection_id = next_connection_id.checked_add(1).expect("connection identity exhausted");
                                 let connection_id = next_connection_id;
@@ -1206,6 +1214,184 @@ mod tests {
                     "unexpected event for fenced old connection"
                 );
                 assert!(listener.is_current(peer, new_id));
+            })
+            .await;
+    }
+
+    #[test]
+    fn verify_peer_certificate_rejects_empty_and_chained_certs() {
+        let cert_a = vec![1, 2, 3, 4];
+        let cert_b = vec![5, 6, 7, 8];
+        let fp_a = crypto::generate_fingerprint(&cert_a);
+        let fp_b = crypto::generate_fingerprint(&cert_b);
+
+        let authorized = RwLock::new(HashMap::from([(fp_a.clone(), "peer-a".to_string())]));
+        let connection_attempts = Mutex::new(VecDeque::new());
+
+        // 0 certificates -> ErrInvalidCertificate, no recorded attempt.
+        let res = verify_peer_certificate(&[], &authorized, &connection_attempts);
+        assert!(
+            matches!(res, Err(webrtc_dtls::Error::ErrInvalidCertificate)),
+            "expected ErrInvalidCertificate for 0 certs, got {res:?}"
+        );
+        assert!(connection_attempts.lock().expect("lock").is_empty());
+
+        // 2 certificates (even with authorized leaf) -> ErrInvalidCertificate, no recorded attempt.
+        let res = verify_peer_certificate(
+            &[cert_a.clone(), cert_b.clone()],
+            &authorized,
+            &connection_attempts,
+        );
+        assert!(
+            matches!(res, Err(webrtc_dtls::Error::ErrInvalidCertificate)),
+            "expected ErrInvalidCertificate for 2 certs, got {res:?}"
+        );
+        assert!(connection_attempts.lock().expect("lock").is_empty());
+
+        // 1 unauthorized certificate -> ErrVerifyDataMismatch, fingerprint recorded.
+        let res = verify_peer_certificate(&[cert_b], &authorized, &connection_attempts);
+        assert!(
+            matches!(res, Err(webrtc_dtls::Error::ErrVerifyDataMismatch)),
+            "expected ErrVerifyDataMismatch for unauthorized cert, got {res:?}"
+        );
+        assert_eq!(
+            connection_attempts.lock().expect("lock").pop_front(),
+            Some(fp_b)
+        );
+
+        // 1 authorized certificate -> Ok(()), no recorded attempt.
+        let res = verify_peer_certificate(&[cert_a], &authorized, &connection_attempts);
+        assert!(
+            res.is_ok(),
+            "expected Ok(()) for authorized cert, got {res:?}"
+        );
+        assert!(connection_attempts.lock().expect("lock").is_empty());
+    }
+
+    async fn dtls_connect(
+        server_addr: SocketAddr,
+        certificates: Vec<Certificate>,
+    ) -> Result<DTLSConn, webrtc_dtls::Error> {
+        let udp = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind client udp"),
+        );
+        udp.connect(server_addr).await.expect("connect client udp");
+        let cfg = Config {
+            certificates,
+            server_name: "ignored".to_owned(),
+            insecure_skip_verify: true,
+            extended_master_secret: ExtendedMasterSecretType::Require,
+            ..Default::default()
+        };
+        DTLSConn::new(udp, cfg, true, None).await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn listener_rejects_zero_and_chained_certs_and_stays_alive() {
+        LocalSet::new()
+            .run_until(async {
+                let server_cert =
+                    Certificate::generate_self_signed(["server".to_owned()]).expect("server cert");
+                let authorized_client_cert =
+                    Certificate::generate_self_signed(["authorized".to_owned()])
+                        .expect("authorized client cert");
+                let unauthorized_client_cert =
+                    Certificate::generate_self_signed(["unauthorized".to_owned()])
+                        .expect("unauthorized client cert");
+                let extra_cert =
+                    Certificate::generate_self_signed(["extra".to_owned()]).expect("extra cert");
+
+                let authorized_fp = crypto::certificate_fingerprint(&authorized_client_cert);
+                let unauthorized_fp = crypto::certificate_fingerprint(&unauthorized_client_cert);
+
+                let authorized_keys = Arc::new(RwLock::new(HashMap::from([(
+                    authorized_fp.clone(),
+                    "authorized-peer".to_owned(),
+                )])));
+
+                // Pick a free UDP port for the listener.
+                let port = {
+                    let sock =
+                        std::net::UdpSocket::bind("0.0.0.0:0").expect("bind ephemeral udp port");
+                    sock.local_addr().expect("local addr").port()
+                };
+                let server_addr = addr(port);
+
+                let mut listener = LanMouseListener::new(port, server_cert, authorized_keys)
+                    .await
+                    .expect("start listener");
+
+                // 1. Client with a 2-certificate chain must be rejected without panicking the listener.
+                let mut chained_cert = authorized_client_cert.clone();
+                chained_cert
+                    .certificate
+                    .push(extra_cert.certificate[0].clone());
+                let chained_result = timeout(
+                    Duration::from_secs(5),
+                    dtls_connect(server_addr, vec![chained_cert]),
+                )
+                .await
+                .expect("chained cert handshake timed out");
+                assert!(
+                    chained_result.is_err(),
+                    "expected 2-certificate handshake to fail"
+                );
+
+                // 2. Client with 0 certificates must be rejected without panicking the listener.
+                let empty_result =
+                    timeout(Duration::from_secs(5), dtls_connect(server_addr, vec![]))
+                        .await
+                        .expect("empty cert handshake timed out");
+                assert!(
+                    empty_result.is_err(),
+                    "expected 0-certificate handshake to fail"
+                );
+
+                // 3. Unauthorized single-certificate client still emits ListenEvent::Rejected.
+                let unauth_result = timeout(
+                    Duration::from_secs(5),
+                    dtls_connect(server_addr, vec![unauthorized_client_cert]),
+                )
+                .await
+                .expect("unauthorized cert handshake timed out");
+                assert!(
+                    unauth_result.is_err(),
+                    "expected unauthorized single-cert handshake to fail"
+                );
+                let rejected = timeout(Duration::from_secs(5), listener.next())
+                    .await
+                    .expect("missing Rejected event");
+                assert!(
+                    matches!(
+                        rejected,
+                        Some(ListenEvent::Rejected { ref fingerprint })
+                            if fingerprint == &unauthorized_fp
+                    ),
+                    "expected ListenEvent::Rejected for unauthorized peer, got {:?}",
+                    rejected.is_some()
+                );
+
+                // 4. Subsequent authorized single-certificate client connects cleanly.
+                let client_conn = timeout(
+                    Duration::from_secs(5),
+                    dtls_connect(server_addr, vec![authorized_client_cert]),
+                )
+                .await
+                .expect("authorized cert handshake timed out")
+                .expect("authorized client should connect");
+                let accepted = timeout(Duration::from_secs(5), listener.next())
+                    .await
+                    .expect("missing Accept event");
+                assert!(matches!(
+                    accepted,
+                    Some(ListenEvent::Accept { ref fingerprint, .. })
+                        if fingerprint == &authorized_fp
+                ));
+
+                let _ = client_conn.close().await;
+                listener.terminate().await;
             })
             .await;
     }
