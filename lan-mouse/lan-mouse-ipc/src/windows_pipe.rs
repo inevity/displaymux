@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     fs::{File, OpenOptions},
     future::Future,
@@ -11,9 +12,13 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
-use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::{
+    net::windows::named_pipe::{NamedPipeServer, ServerOptions},
+    time::Sleep,
+};
 use windows::{
     Win32::{
         Foundation::{
@@ -28,7 +33,10 @@ use windows::{
             GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
             TOKEN_USER, TokenUser,
         },
-        Storage::FileSystem::{FILE_FLAG_OVERLAPPED, ReadFile, WriteFile},
+        Storage::FileSystem::{
+            FILE_FLAG_OVERLAPPED, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+            WriteFile,
+        },
         System::{
             IO::{GetOverlappedResult, OVERLAPPED},
             Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken},
@@ -40,6 +48,10 @@ use windows::{
 use crate::IpcListenerCreationError;
 
 pub(crate) const WIN32_ERROR_PIPE_BUSY: i32 = ERROR_PIPE_BUSY.0 as i32;
+pub(crate) const PIPE_CLIENT_SQOS_FLAGS: u32 = SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0;
+
+const PIPE_BACKLOG: usize = 8;
+const ACCEPT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
 struct OwnedWinHandle(HANDLE);
 
@@ -75,7 +87,12 @@ impl Drop for OwnedSecurityDescriptor {
 }
 
 fn win32_err(err: windows::core::Error) -> io::Error {
-    io::Error::from_raw_os_error(err.code().0)
+    let code = err.code().0 as u32;
+    if (code & 0xFFFF_0000) == 0x8007_0000 {
+        io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+    } else {
+        io::Error::other(err)
+    }
 }
 
 /// Returns the string SID (e.g. `S-1-5-21-...`) of the current process user.
@@ -176,7 +193,9 @@ type AcceptFuture = Pin<Box<dyn Future<Output = io::Result<NamedPipeServer>> + S
 pub(crate) struct NamedPipeListener {
     pipe_name: String,
     user_sid: String,
+    backlog: VecDeque<NamedPipeServer>,
     accepting: Option<AcceptFuture>,
+    retry_sleep: Option<Pin<Box<Sleep>>>,
 }
 
 impl NamedPipeListener {
@@ -195,11 +214,46 @@ impl NamedPipeListener {
             Err(e) => return Err(IpcListenerCreationError::Bind(e)),
         };
 
+        let mut backlog = VecDeque::with_capacity(PIPE_BACKLOG.saturating_sub(1));
+        for _ in 1..PIPE_BACKLOG {
+            match create_pipe_server(&pipe_name, &user_sid, false) {
+                Ok(server) => backlog.push_back(server),
+                Err(e) => {
+                    log::warn!("failed to pre-create named pipe backlog instance: {e}");
+                    break;
+                }
+            }
+        }
+
         Ok(Self {
             pipe_name,
             user_sid,
+            backlog,
             accepting: Some(Box::pin(accept_next(first_server))),
+            retry_sleep: None,
         })
+    }
+
+    fn replenish_backlog(&mut self) {
+        let target = PIPE_BACKLOG.saturating_sub(1);
+        while self.backlog.len() < target {
+            match create_pipe_server(&self.pipe_name, &self.user_sid, false) {
+                Ok(server) => self.backlog.push_back(server),
+                Err(e) => {
+                    log::warn!("failed to replenish named pipe backlog instance: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn arm_retry_sleep(&mut self, cx: &mut Context<'_>) {
+        let mut sleep = Box::pin(tokio::time::sleep(ACCEPT_RETRY_BACKOFF));
+        if sleep.as_mut().poll(cx).is_pending() {
+            self.retry_sleep = Some(sleep);
+        } else {
+            cx.waker().wake_by_ref();
+        }
     }
 
     pub(crate) fn poll_accept(
@@ -207,9 +261,27 @@ impl NamedPipeListener {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<NamedPipeServer>> {
         if self.accepting.is_none() {
-            match create_pipe_server(&self.pipe_name, &self.user_sid, false) {
-                Ok(server) => self.accepting = Some(Box::pin(accept_next(server))),
-                Err(e) => return Poll::Ready(Err(e)),
+            if let Some(sleep) = self.retry_sleep.as_mut() {
+                if sleep.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.retry_sleep = None;
+            }
+
+            if let Some(server) = self.backlog.pop_front() {
+                self.accepting = Some(Box::pin(accept_next(server)));
+                self.replenish_backlog();
+            } else {
+                match create_pipe_server(&self.pipe_name, &self.user_sid, false) {
+                    Ok(server) => {
+                        self.accepting = Some(Box::pin(accept_next(server)));
+                        self.replenish_backlog();
+                    }
+                    Err(e) => {
+                        self.arm_retry_sleep(cx);
+                        return Poll::Ready(Err(e));
+                    }
+                }
             }
         }
 
@@ -224,14 +296,27 @@ impl NamedPipeListener {
             Poll::Ready(res) => res,
         };
 
-        // Immediately provision the next pipe server instance so subsequent clients can connect.
-        self.accepting = match create_pipe_server(&self.pipe_name, &self.user_sid, false) {
-            Ok(next_server) => Some(Box::pin(accept_next(next_server))),
-            Err(e) => {
-                log::error!("failed to create next named pipe instance: {e}");
-                None
+        self.accepting = None;
+        self.replenish_backlog();
+        if let Some(next_server) = self.backlog.pop_front() {
+            self.accepting = Some(Box::pin(accept_next(next_server)));
+            self.replenish_backlog();
+        } else {
+            match create_pipe_server(&self.pipe_name, &self.user_sid, false) {
+                Ok(next_server) => {
+                    self.accepting = Some(Box::pin(accept_next(next_server)));
+                    self.replenish_backlog();
+                }
+                Err(e) => {
+                    log::error!("failed to create next named pipe instance: {e}");
+                    self.arm_retry_sleep(cx);
+                }
             }
-        };
+        }
+
+        if res.is_err() && self.accepting.is_some() {
+            cx.waker().wake_by_ref();
+        }
 
         Poll::Ready(res)
     }
@@ -264,7 +349,7 @@ pub(crate) fn open_overlapped_pipe(
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(FILE_FLAG_OVERLAPPED.0)
+        .custom_flags(FILE_FLAG_OVERLAPPED.0 | PIPE_CLIENT_SQOS_FLAGS)
         .open(pipe_name)?;
     let shared = Arc::new(file);
     let reader = OverlappedPipe::new(Arc::clone(&shared))?;
@@ -348,5 +433,27 @@ impl Write for OverlappedPipe {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn win32_err_extracts_win32_code_from_win32_hresult() {
+        let err = windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult());
+        let io_err = win32_err(err);
+        assert_eq!(io_err.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
+        assert_eq!(io_err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn win32_err_wraps_non_win32_hresult_as_other() {
+        let err = windows::core::Error::from_hresult(E_FAIL);
+        let io_err = win32_err(err);
+        assert_eq!(io_err.raw_os_error(), None);
+        assert_eq!(io_err.kind(), ErrorKind::Other);
     }
 }

@@ -51,6 +51,7 @@ struct BoundedClientStream<R> {
     client_id: u64,
     reader: Option<BufReader<R>>,
     buf: Vec<u8>,
+    pending_eof: bool,
 }
 
 impl<R: AsyncRead> BoundedClientStream<R> {
@@ -59,6 +60,7 @@ impl<R: AsyncRead> BoundedClientStream<R> {
             client_id,
             reader: Some(BufReader::new(reader)),
             buf: Vec::new(),
+            pending_eof: false,
         }
     }
 }
@@ -70,6 +72,12 @@ impl<R: AsyncRead + Unpin> Stream for BoundedClientStream<R> {
         let this = self.get_mut();
         loop {
             let Some(reader) = this.reader.as_mut() else {
+                if this.pending_eof {
+                    this.pending_eof = false;
+                    return Poll::Ready(Some(ClientStreamEvent::Eof {
+                        client_id: this.client_id,
+                    }));
+                }
                 return Poll::Ready(None);
             };
 
@@ -98,7 +106,10 @@ impl<R: AsyncRead + Unpin> Stream for BoundedClientStream<R> {
                 }
                 let line = std::mem::take(&mut this.buf);
                 return match serde_json::from_slice::<FrontendRequest>(&line) {
-                    Ok(req) => Poll::Ready(Some(ClientStreamEvent::Request(req))),
+                    Ok(req) => {
+                        this.pending_eof = true;
+                        Poll::Ready(Some(ClientStreamEvent::Request(req)))
+                    }
                     Err(e) => Poll::Ready(Some(ClientStreamEvent::Error {
                         client_id: this.client_id,
                         error: e.into(),
@@ -430,7 +441,10 @@ mod tests {
         use tokio::net::windows::named_pipe::ClientOptions;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match ClientOptions::new().open(endpoint) {
+            match ClientOptions::new()
+                .security_qos_flags(windows_pipe::PIPE_CLIENT_SQOS_FLAGS)
+                .open(endpoint)
+            {
                 Ok(client) => return client,
                 Err(e) if e.raw_os_error() == Some(windows_pipe::WIN32_ERROR_PIPE_BUSY) => {
                     assert!(
@@ -768,6 +782,75 @@ mod tests {
             "expected InvalidData error for oversized unterminated stream, got {first:?}"
         );
         assert!(listener.client_senders.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_newline_terminated_request_before_eof_cleans_up_client_sender() {
+        let (mut listener, endpoint) = make_test_listener(DEFAULT_WRITE_TIMEOUT).await;
+        let mut client = connect_test_client(&endpoint).await;
+        accept_clients(&mut listener, 1).await;
+
+        client
+            .write_all(b"\"EnableEmulation\"")
+            .await
+            .expect("write final request without newline");
+        client.flush().await.expect("flush final request");
+        drop(client);
+
+        let req = tokio::time::timeout(Duration::from_secs(2), listener.next())
+            .await
+            .expect("timed out waiting for non-newline final request")
+            .expect("listener stream ended unexpectedly")
+            .expect("valid final request");
+        assert_eq!(req, FrontendRequest::EnableEmulation);
+
+        // Next poll must process the pending EOF and remove the client sender without emitting an error.
+        let after = tokio::time::timeout(Duration::from_millis(100), listener.next()).await;
+        assert!(
+            after.is_err(),
+            "expected listener to remain pending after EOF cleanup, got {after:?}"
+        );
+        assert!(
+            listener.client_senders.is_empty(),
+            "client_senders should be empty after non-newline EOF"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_concurrent_clients_connect_without_pipe_busy_timeout() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let (mut listener, endpoint) = make_test_listener(DEFAULT_WRITE_TIMEOUT).await;
+
+        // Open multiple clients before polling the listener at all to verify the kernel pipe backlog.
+        let mut clients = Vec::new();
+        for i in 0..4 {
+            let client = ClientOptions::new()
+                .security_qos_flags(windows_pipe::PIPE_CLIENT_SQOS_FLAGS)
+                .open(&endpoint)
+                .unwrap_or_else(|e| panic!("concurrent client #{i} failed to open pipe: {e}"));
+            clients.push(client);
+        }
+
+        accept_clients(&mut listener, 4).await;
+
+        for client in &mut clients {
+            client
+                .write_all(b"\"EnableEmulation\"\n")
+                .await
+                .expect("write request");
+            client.flush().await.expect("flush request");
+        }
+
+        for _ in 0..4 {
+            let req = tokio::time::timeout(Duration::from_secs(2), listener.next())
+                .await
+                .expect("timed out waiting for concurrent client request")
+                .expect("listener stream ended")
+                .expect("valid request");
+            assert_eq!(req, FrontendRequest::EnableEmulation);
+        }
     }
 
     #[cfg(windows)]

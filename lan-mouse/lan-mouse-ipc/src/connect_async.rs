@@ -13,7 +13,7 @@ use tokio_stream::wrappers::LinesStream;
 use tokio::net::UnixStream;
 
 #[cfg(windows)]
-use crate::windows_pipe::WIN32_ERROR_PIPE_BUSY;
+use crate::windows_pipe::{PIPE_CLIENT_SQOS_FLAGS, WIN32_ERROR_PIPE_BUSY};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
@@ -101,7 +101,10 @@ async fn wait_for_service() -> Result<NamedPipeClient, ConnectionError> {
     let pipe_name = crate::default_pipe_name()?;
     let mut duration = Duration::from_millis(10);
     loop {
-        match ClientOptions::new().open(&pipe_name) {
+        match ClientOptions::new()
+            .security_qos_flags(PIPE_CLIENT_SQOS_FLAGS)
+            .open(&pipe_name)
+        {
             Ok(client) => break Ok(client),
             Err(e) if e.raw_os_error() == Some(WIN32_ERROR_PIPE_BUSY) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
