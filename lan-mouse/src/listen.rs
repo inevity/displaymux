@@ -38,6 +38,7 @@ pub enum ListenerCreationError {
 type ArcConn = Arc<dyn Conn + Send + Sync>;
 type ConnectionMap = Rc<RefCell<HashMap<SocketAddr, IncomingConnection>>>;
 const LISTENER_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_PENDING_REJECTED_ATTEMPTS: usize = 256;
 #[cfg(test)]
 pub(crate) const LISTENER_SEND_QUEUE_CAPACITY: usize = 32;
 #[cfg(not(test))]
@@ -197,6 +198,13 @@ fn disconnect_connection(
     }
 }
 
+fn record_rejected_attempt(attempts: &mut VecDeque<String>, fingerprint: String) {
+    while attempts.len() >= MAX_PENDING_REJECTED_ATTEMPTS {
+        attempts.pop_front();
+    }
+    attempts.push_back(fingerprint);
+}
+
 type VerifyPeerCertificateFn = Arc<
     dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<(), webrtc_dtls::Error>)
         + Send
@@ -215,10 +223,7 @@ fn verify_peer_certificate(
     if authorized.read().expect("lock").contains_key(&fingerprint) {
         Ok(())
     } else {
-        connection_attempts
-            .lock()
-            .expect("lock")
-            .push_back(fingerprint);
+        record_rejected_attempt(&mut connection_attempts.lock().expect("lock"), fingerprint);
         Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
     }
 }
@@ -1216,6 +1221,23 @@ mod tests {
                 assert!(listener.is_current(peer, new_id));
             })
             .await;
+    }
+
+    #[test]
+    fn rejected_attempt_queue_stays_bounded_under_burst() {
+        let mut attempts = VecDeque::new();
+        let total = MAX_PENDING_REJECTED_ATTEMPTS + 64;
+        for i in 0..total {
+            record_rejected_attempt(&mut attempts, format!("fp-{i:04}"));
+            assert!(attempts.len() <= MAX_PENDING_REJECTED_ATTEMPTS);
+        }
+
+        assert_eq!(attempts.len(), MAX_PENDING_REJECTED_ATTEMPTS);
+        assert_eq!(attempts.front().map(String::as_str), Some("fp-0064"));
+        assert_eq!(
+            attempts.back().map(String::as_str),
+            Some(format!("fp-{:04}", total - 1).as_str())
+        );
     }
 
     #[test]

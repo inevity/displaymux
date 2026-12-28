@@ -186,6 +186,47 @@ struct EmulationPeer {
 
 const ENTER_HANDOFF_TIMEOUT: Duration = Duration::from_secs(2);
 const TRANSIENT_EMULATION_RETRY_DELAY: Duration = Duration::from_secs(1);
+const REJECTED_CONNECTION_DEBOUNCE: Duration = Duration::from_secs(2);
+const MAX_REJECTED_CONNECTIONS: usize = 256;
+
+#[derive(Default)]
+struct RejectedConnections {
+    entries: HashMap<String, Instant>,
+}
+
+impl RejectedConnections {
+    fn record(&mut self, fingerprint: &str, now: Instant) -> bool {
+        if let Some(seen_at) = self.entries.get_mut(fingerprint) {
+            let elapsed = now.saturating_duration_since(*seen_at);
+            *seen_at = now;
+            return elapsed >= REJECTED_CONNECTION_DEBOUNCE;
+        }
+        if self.entries.len() >= MAX_REJECTED_CONNECTIONS {
+            self.prune_expired(now);
+            if self.entries.len() >= MAX_REJECTED_CONNECTIONS {
+                return false;
+            }
+        }
+        self.entries.insert(fingerprint.to_owned(), now);
+        true
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, seen_at| {
+            now.saturating_duration_since(*seen_at) < REJECTED_CONNECTION_DEBOUNCE
+        });
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, fingerprint: &str) -> bool {
+        self.entries.contains_key(fingerprint)
+    }
+}
 
 enum PendingEnterStep {
     Releasing(oneshot::Receiver<bool>),
@@ -331,7 +372,7 @@ impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
-        let mut rejected_connections = HashMap::new();
+        let mut rejected_connections = RejectedConnections::default();
         let mut pending_releases = PendingReleases::default();
         let mut pending_enter = None;
         let mut entered_connections = HashMap::new();
@@ -458,10 +499,9 @@ impl ListenTask {
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
-                        if rejected_connections.insert(fingerprint.clone(), Instant::now())
-                            .is_none_or(|i| i.elapsed() >= Duration::from_secs(2)) {
-                                self.event_tx.send(EmulationEvent::ConnectionAttempt { fingerprint }).expect("channel closed");
-                            }
+                        if rejected_connections.record(&fingerprint, Instant::now()) {
+                            self.event_tx.send(EmulationEvent::ConnectionAttempt { fingerprint }).expect("channel closed");
+                        }
                     }
                     Some(ListenEvent::Disconnected { addr, .. }) => {
                         last_response.remove(&addr);
@@ -568,6 +608,7 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
+                    rejected_connections.prune_expired(Instant::now());
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
@@ -1552,5 +1593,52 @@ mod tests {
         assert_eq!(rx.recv().await, Some("started"));
         drop(rx);
         drop(guard);
+    }
+
+    #[test]
+    fn rejected_connections_debounces_and_prunes_expired_entries() {
+        let mut rejected = RejectedConnections::default();
+        let t0 = Instant::now();
+
+        assert!(rejected.record("fp-a", t0));
+        assert!(!rejected.record("fp-a", t0 + Duration::from_secs(1)));
+        assert!(rejected.contains("fp-a"));
+
+        // After the debounce window expires from the latest attempt, notifications resume
+        // and periodic pruning evicts expired entries.
+        let t_after_debounce = t0 + Duration::from_secs(1) + REJECTED_CONNECTION_DEBOUNCE;
+        assert!(rejected.record("fp-a", t_after_debounce));
+
+        rejected.prune_expired(t_after_debounce + Duration::from_secs(1));
+        assert_eq!(rejected.len(), 1);
+
+        rejected.prune_expired(t_after_debounce + REJECTED_CONNECTION_DEBOUNCE);
+        assert_eq!(rejected.len(), 0);
+        assert!(!rejected.contains("fp-a"));
+    }
+
+    #[test]
+    fn rejected_connections_enforces_cap_and_recovers_after_expiry() {
+        let mut rejected = RejectedConnections::default();
+        let t0 = Instant::now();
+
+        for i in 0..MAX_REJECTED_CONNECTIONS {
+            assert!(rejected.record(&format!("fp-{i:04}"), t0));
+        }
+        assert_eq!(rejected.len(), MAX_REJECTED_CONNECTIONS);
+
+        // Additional unique fingerprints during the active debounce window are dropped
+        // without exceeding the cap.
+        let t1 = t0 + Duration::from_secs(1);
+        for i in 0..32 {
+            assert!(!rejected.record(&format!("overflow-{i:04}"), t1));
+            assert_eq!(rejected.len(), MAX_REJECTED_CONNECTIONS);
+        }
+
+        // Once the initial entries expire, inserting a new fingerprint prunes them and succeeds.
+        let t2 = t0 + REJECTED_CONNECTION_DEBOUNCE;
+        assert!(rejected.record("legitimate-peer", t2));
+        assert_eq!(rejected.len(), 1);
+        assert!(rejected.contains("legitimate-peer"));
     }
 }
