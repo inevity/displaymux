@@ -12,7 +12,7 @@ use std::{
 // not depend on this capacity; it only avoids teardown for a complete burst.
 const SCAN_CODE_SLOTS: usize = 2 * (u8::MAX as usize + 1);
 const POINTER_TRANSITIONS: usize = 16;
-const CRITICAL_EVENT_CAPACITY: usize = 2 * SCAN_CODE_SLOTS + POINTER_TRANSITIONS;
+pub(crate) const CRITICAL_EVENT_CAPACITY: usize = 2 * SCAN_CODE_SLOTS + POINTER_TRANSITIONS;
 
 pub(crate) struct EventQueue {
     inner: Mutex<QueueState>,
