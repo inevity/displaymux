@@ -17,7 +17,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, str::FromStr, sync::Arc};
-use tokio::sync::watch;
 
 const PROTOCOL_VERSION: u16 = 3;
 const AUTHORIZATION: &str = "authorization";
@@ -25,7 +24,6 @@ const AUTHORIZATION: &str = "authorization";
 #[derive(Clone)]
 struct AppState {
     coordinator: CoordinatorHandle,
-    snapshot_rx: watch::Receiver<Arc<ProtocolState>>,
     controller_token: Arc<str>,
     max_lease_ms: u64,
     runtime_metrics: RuntimeMetrics,
@@ -49,10 +47,8 @@ pub fn router(
     max_lease_ms: u64,
     runtime_metrics: RuntimeMetrics,
 ) -> Router {
-    let snapshot_rx = coordinator.subscribe();
     let state = Arc::new(AppState {
         coordinator,
-        snapshot_rx,
         controller_token: controller_token.into(),
         max_lease_ms,
         runtime_metrics,
@@ -109,7 +105,7 @@ struct NativeCaptureStatus {
 }
 
 async fn native_capture_status(State(state): State<Arc<AppState>>) -> Response {
-    let snapshot = state.snapshot_rx.borrow().clone();
+    let snapshot = state.coordinator.snapshot();
     Json(ApiEnvelope::new(
         state.coordinator.now_ms(),
         NativeCaptureStatus {
@@ -145,11 +141,8 @@ async fn native_capture_released(
     }
 }
 
-async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
-    let snapshot = state.snapshot_rx.borrow().clone();
+async fn ready(State(state): State<Arc<AppState>>) -> Response {
+    let snapshot = state.coordinator.snapshot();
     let status = if snapshot.ready() {
         StatusCode::OK
     } else {
@@ -170,12 +163,9 @@ async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         .into_response()
 }
 
-async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
+async fn status(State(state): State<Arc<AppState>>) -> Response {
     let now_ms = state.coordinator.now_ms();
-    let protocol = state.snapshot_rx.borrow().clone();
+    let protocol = state.coordinator.snapshot();
     let runtime = state.runtime_metrics.snapshot();
     let observation_age_ms = protocol.observed_input.and_then(|host| {
         protocol
@@ -291,13 +281,9 @@ fn in_flight_operation(state: &ProtocolState) -> Option<&'static str> {
 
 async fn create_enter(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(target): Path<String>,
     body: Result<Json<CreateEnterRequest>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
     let body = match json_body(body) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -341,28 +327,17 @@ async fn create_enter(
 
 async fn poll_enter(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(request_id): Path<String>,
 ) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
-    request_response(
-        &state.snapshot_rx.borrow(),
-        &request_id,
-        state.coordinator.now_ms(),
-    )
+    let snapshot = state.coordinator.snapshot();
+    request_response(&snapshot, &request_id, state.coordinator.now_ms())
 }
 
 async fn commit_enter(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(request_id): Path<String>,
     body: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
     let body = match json_body(body) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -396,13 +371,9 @@ async fn commit_enter(
 
 async fn cancel_enter(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(request_id): Path<String>,
     body: Result<Json<CancelRequest>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
     let body = match json_body(body) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -429,13 +400,9 @@ async fn cancel_enter(
 
 async fn renew_enter(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(request_id): Path<String>,
     body: Result<Json<RenewRequest>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
     let body = match json_body(body) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -475,13 +442,9 @@ async fn renew_enter(
 
 async fn update_readiness(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(host): Path<String>,
     body: Result<Json<ReadinessRequest>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
     let body = match json_body(body) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
@@ -519,12 +482,8 @@ async fn update_readiness(
 
 async fn arm_manual_recovery(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(target): Path<String>,
 ) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
     let target = match Host::from_str(&target) {
         Ok(target) => target,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, "invalid_host", error.to_string()),
@@ -546,18 +505,15 @@ async fn arm_manual_recovery(
     }
 }
 
-async fn multiview_on(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    multiview(state, headers, true).await
+async fn multiview_on(State(state): State<Arc<AppState>>) -> Response {
+    multiview(state, true).await
 }
 
-async fn multiview_off(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    multiview(state, headers, false).await
+async fn multiview_off(State(state): State<Arc<AppState>>) -> Response {
+    multiview(state, false).await
 }
 
-async fn multiview(state: Arc<AppState>, headers: HeaderMap, enabled: bool) -> Response {
-    if let Err(error) = authorize(&headers, &state.controller_token) {
-        return error.into_response();
-    }
+async fn multiview(state: Arc<AppState>, enabled: bool) -> Response {
     match state
         .coordinator
         .apply_safety(Event::MultiViewRequested { enabled })
@@ -952,18 +908,57 @@ mod tests {
     #[tokio::test]
     async fn mutations_require_bearer_authentication() {
         let (app, _, _) = ready_app().await;
-        let response = app
+        let health = app
+            .clone()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri("/enter/right")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let protected_requests = [
+            ("GET", "/ready", ""),
+            ("GET", "/status", ""),
+            ("GET", "/enter/request/request-1", ""),
+            ("GET", "/internal/capture", ""),
+            ("POST", "/enter/right", "{}"),
+            ("POST", "/enter/request/request-1/commit", "{}"),
+            ("POST", "/internal/enter/request/request-1/cancel", "{}"),
+            ("POST", "/internal/enter/request/request-1/renew", "{}"),
+            ("POST", "/internal/readiness/right", "{}"),
+            ("POST", "/internal/capture/released", "{}"),
+            ("POST", "/internal/manual-recovery/right", ""),
+            ("POST", "/multiview/on", ""),
+            ("POST", "/multiview/off", ""),
+        ];
+
+        for (method, uri, body) in protected_requests {
+            for auth_header in [None, Some("Bearer wrong-token"), Some("Basic test-token")] {
+                let mut builder = Request::builder().method(method).uri(uri);
+                if !body.is_empty() {
+                    builder = builder.header("content-type", "application/json");
+                }
+                if let Some(header) = auth_header {
+                    builder = builder.header("authorization", header);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(builder.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "expected 401 for {method} {uri} with auth {auth_header:?}"
+                );
+                assert_eq!(body_json(response).await["code"], "unauthorized");
+            }
+        }
     }
 
     #[tokio::test]

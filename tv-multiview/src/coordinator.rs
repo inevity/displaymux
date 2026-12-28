@@ -77,10 +77,6 @@ impl CoordinatorHandle {
         self.snapshot_rx.borrow().clone()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<Arc<ProtocolState>> {
-        self.snapshot_rx.clone()
-    }
-
     pub fn now_ms(&self) -> u64 {
         monotonic_ms(self.started)
     }
@@ -685,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn apply_response_and_snapshot_rx_share_arc_and_rejections_preserve_snapshot() {
         let (handle, _effects, task) = spawn(native_local_state(), TIMING, 4, 2);
-        let snapshot_rx = handle.subscribe();
+        let snapshot_rx = handle.snapshot_rx.clone();
 
         let transitioned = handle.apply_safety(synchronized_event()).await.unwrap();
         let watched = snapshot_rx.borrow().clone();

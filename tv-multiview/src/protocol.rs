@@ -659,17 +659,6 @@ pub fn apply(
                 && input == Some(next.server_host)
             {
                 next.manual_recovery_target = None;
-            } else if next.phase == ProtocolPhase::Idle
-                && (mode != TvMode::Fullscreen
-                    || input.is_some_and(|observed| observed != next.server_host))
-            {
-                begin_fallback(
-                    &mut next,
-                    &mut effects,
-                    now_ms,
-                    timing,
-                    "manual_tv_override",
-                );
             }
         }
         Event::Tick => {
@@ -1622,6 +1611,33 @@ mod tests {
         assert_eq!(transition.next.keyboard_owner, Host::Controller);
         assert_eq!(transition.next.pointer_owner, Host::Controller);
         assert!(!transition.next.fallback_required);
+    }
+
+    #[test]
+    fn idle_manual_multiview_or_other_input_never_triggers_fallback() {
+        let state = synchronized();
+        for (mode, input) in [
+            (TvMode::Multiview, Some(Host::Controller)),
+            (TvMode::Fullscreen, Some(Host::Right)),
+            (TvMode::Unknown, None),
+        ] {
+            let transition = apply(
+                &state,
+                Event::SubscriptionObserved { mode, input },
+                10,
+                TIMING,
+            )
+            .unwrap();
+
+            assert!(transition.effects.is_empty());
+            assert_eq!(transition.next.phase, ProtocolPhase::Idle);
+            assert_eq!(transition.next.tv_mode, mode);
+            assert_eq!(transition.next.observed_input, input);
+            assert_eq!(transition.next.keyboard_owner, Host::Controller);
+            assert_eq!(transition.next.pointer_owner, Host::Controller);
+            assert!(!transition.next.fallback_required);
+            assert_eq!(transition.next.fallback_reason, None);
+        }
     }
 
     #[test]
