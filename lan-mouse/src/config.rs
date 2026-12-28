@@ -4,14 +4,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env::{self, VarError};
 use std::fmt::Display;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::{collections::HashSet, io};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use toml;
 use toml_edit::{self, DocumentMut};
@@ -414,6 +414,180 @@ impl Display for EmulationBackend {
     }
 }
 
+#[derive(Clone)]
+struct PendingWrite {
+    seq: u64,
+    config_toml: ConfigToml,
+    serialized: String,
+}
+
+#[derive(Default)]
+struct WriteTracker {
+    /// Snapshots currently being written or recently written by the background writer.
+    active_or_recent: VecDeque<(u64, ConfigToml)>,
+    completed_seq: u64,
+}
+
+impl WriteTracker {
+    fn record_start(&mut self, seq: u64, config_toml: ConfigToml) {
+        self.active_or_recent.push_back((seq, config_toml));
+        while self.active_or_recent.len() > 16
+            && self
+                .active_or_recent
+                .front()
+                .is_some_and(|(s, _)| *s < self.completed_seq)
+        {
+            self.active_or_recent.pop_front();
+        }
+    }
+
+    fn mark_completed(&mut self, seq: u64) {
+        if seq > self.completed_seq {
+            self.completed_seq = seq;
+        }
+    }
+
+    fn contains(&self, config: &ConfigToml) -> bool {
+        self.active_or_recent.iter().any(|(_, snap)| snap == config)
+    }
+
+    fn prune_superseded(&mut self) {
+        while self
+            .active_or_recent
+            .front()
+            .is_some_and(|(s, _)| *s < self.completed_seq)
+        {
+            self.active_or_recent.pop_front();
+        }
+    }
+}
+
+struct ConfigWriter {
+    tx: Option<tokio::sync::watch::Sender<Option<PendingWrite>>>,
+    completed_rx: tokio::sync::watch::Receiver<u64>,
+    tracker: Arc<Mutex<WriteTracker>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    last_enqueued_seq: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct TestIoHooks {
+    write_delay: std::time::Duration,
+    read_delay: std::time::Duration,
+    read_count: Arc<std::sync::atomic::AtomicUsize>,
+    write_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn execute_background_write(
+    snapshot: PendingWrite,
+    config_dir: &Path,
+    config_path: &Path,
+    tracker: &Arc<Mutex<WriteTracker>>,
+    completed_tx: &tokio::sync::watch::Sender<u64>,
+    #[cfg(test)] test_hooks: &TestIoHooks,
+) -> u64 {
+    let seq = snapshot.seq;
+    if let Ok(mut guard) = tracker.lock() {
+        guard.record_start(seq, snapshot.config_toml);
+    }
+    let dir = config_dir.to_path_buf();
+    let path = config_path.to_path_buf();
+    let serialized = snapshot.serialized;
+    #[cfg(test)]
+    let hooks = test_hooks.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        {
+            hooks
+                .write_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !hooks.write_delay.is_zero() {
+                std::thread::sleep(hooks.write_delay);
+            }
+        }
+        atomic_write_config(&dir, &path, &serialized, seq)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            log::warn!("failed to write config to {config_path:?}: {e}");
+        }
+        Err(join_err) => {
+            log::warn!("config writer task failed: {join_err}");
+        }
+    }
+
+    if let Ok(mut guard) = tracker.lock() {
+        guard.mark_completed(seq);
+    }
+    let _ = completed_tx.send(seq);
+    seq
+}
+
+fn atomic_write_config(
+    config_dir: &Path,
+    config_path: &Path,
+    serialized: &str,
+    seq: u64,
+) -> io::Result<()> {
+    fs::create_dir_all(config_dir)?;
+    let file_name = config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(CONFIG_FILE_NAME);
+    let tmp_path = config_dir.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_result = (|| -> io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(serialized.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, config_path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn read_and_validate_config_file(config_path: &Path) -> Result<Option<ConfigToml>, io::Error> {
+    log::info!("reading config from {config_path:?}");
+
+    let current_config = fs::read_to_string(config_path)?;
+    let current_config = match current_config.parse::<DocumentMut>() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("{config_path:?} {e}");
+            return Ok(None);
+        }
+    };
+    match toml_edit::de::from_document::<ConfigToml>(current_config) {
+        Ok(current_config) => {
+            if let Some(controller) = current_config.switch_controller.clone() {
+                if let Err(error) = SwitchControllerConfig::try_from(controller) {
+                    log::warn!("{config_path:?}: {error}");
+                    return Ok(None);
+                }
+            }
+            if let Some(clipboard) = current_config.clipboard {
+                if let Err(error) = ClipboardConfig::try_from(clipboard) {
+                    log::warn!("{config_path:?}: {error}");
+                    return Ok(None);
+                }
+            }
+            Ok(Some(current_config))
+        }
+        Err(e) => {
+            log::warn!("{config_path:?} {e}");
+            Ok(None)
+        }
+    }
+}
+
 pub struct Config {
     /// command line arguments
     args: Args,
@@ -429,6 +603,14 @@ pub struct Config {
     watcher: Option<notify::RecommendedWatcher>,
     // channel for filesystem events
     watch_rx: Option<tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>>,
+    // serialized background writer
+    writer: Option<ConfigWriter>,
+    // in-flight background read task stored on self for cancellation safety in tokio::select!
+    pending_read: Option<tokio::task::JoinHandle<Result<Option<ConfigToml>, io::Error>>>,
+    // set if a relevant watcher event arrives while `pending_read` is in flight
+    reload_pending: bool,
+    #[cfg(test)]
+    test_hooks: TestIoHooks,
 }
 
 #[derive(Clone)]
@@ -555,6 +737,11 @@ impl Config {
             config_toml,
             watcher: None,
             watch_rx: None,
+            writer: None,
+            pending_read: None,
+            reload_pending: false,
+            #[cfg(test)]
+            test_hooks: TestIoHooks::default(),
         })
     }
 
@@ -585,41 +772,147 @@ impl Config {
         Ok(())
     }
 
-    fn watch(&mut self) -> Result<(), notify::Error> {
-        if let Some(watcher) = self.watcher.as_mut() {
-            watcher.watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
-        }
-        Ok(())
+    fn is_relevant_watch_event(&self, event: &notify::Event) -> bool {
+        event.paths.contains(&self.config_path)
+            && matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Modify(ModifyKind::Data(_))
+                    | EventKind::Modify(ModifyKind::Name(_))
+                    | EventKind::Remove(_)
+            )
     }
 
-    fn unwatch(&mut self) -> Result<(), notify::Error> {
-        if let Some(watcher) = self.watcher.as_mut() {
-            watcher.unwatch(&self.config_dir)?;
+    fn start_background_read(&mut self) {
+        let config_path = self.config_path.clone();
+        #[cfg(test)]
+        let test_hooks = self.test_hooks.clone();
+        self.pending_read = Some(tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                test_hooks
+                    .read_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !test_hooks.read_delay.is_zero() {
+                    std::thread::sleep(test_hooks.read_delay);
+                }
+            }
+            read_and_validate_config_file(&config_path)
+        }));
+    }
+
+    fn apply_loaded_config(&mut self, loaded: Option<ConfigToml>) -> bool {
+        let changed = match loaded {
+            Some(current_config) => {
+                let matches_current = self
+                    .config_toml
+                    .as_ref()
+                    .is_some_and(|c| c == &current_config);
+                let matches_self_write = self
+                    .writer
+                    .as_ref()
+                    .and_then(|writer| writer.tracker.lock().ok())
+                    .is_some_and(|tracker| tracker.contains(&current_config));
+
+                if matches_current || matches_self_write {
+                    false
+                } else {
+                    self.config_toml.replace(current_config);
+                    true
+                }
+            }
+            None => false,
+        };
+
+        if !self.reload_pending {
+            if let Some(writer) = &self.writer {
+                if let Ok(mut tracker) = writer.tracker.lock() {
+                    tracker.prune_superseded();
+                }
+            }
         }
-        Ok(())
+
+        if changed {
+            log::info!("config changed");
+        } else {
+            log::info!("config unchanged");
+        }
+        changed
     }
 
     pub async fn changed(&mut self) -> Result<(), notify::Error> {
         loop {
-            let Some(watch_rx) = self.watch_rx.as_mut() else {
-                return futures::future::pending().await;
-            };
-            let Some(event) = watch_rx.recv().await else {
-                self.watch_rx = None;
-                self.watcher = None;
-                return Err(notify::Error::generic("config watcher channel closed"));
-            };
-            let event = event?;
-            if event.paths.contains(&self.config_path)
-                && matches!(
-                    event.kind,
-                    EventKind::Create(_)
-                        | EventKind::Modify(ModifyKind::Data(_))
-                        | EventKind::Remove(_)
-                )
-                && self.read_from_disk()?
-            {
-                return Ok(());
+            if self.pending_read.is_none() && self.reload_pending {
+                self.reload_pending = false;
+                self.start_background_read();
+            }
+
+            if self.pending_read.is_some() {
+                let read_handle = self.pending_read.as_mut().expect("pending read");
+                let watch_rx = &mut self.watch_rx;
+                let config_path = &self.config_path;
+
+                tokio::select! {
+                    res = read_handle => {
+                        self.pending_read = None;
+                        match res {
+                            Ok(Ok(loaded)) => {
+                                if self.apply_loaded_config(loaded) {
+                                    return Ok(());
+                                }
+                            }
+                            Ok(Err(io_err)) => {
+                                return Err(notify::Error::io(io_err));
+                            }
+                            Err(join_err) => {
+                                return Err(notify::Error::generic(&format!(
+                                    "config reload task failed: {join_err}"
+                                )));
+                            }
+                        }
+                    }
+                    maybe_event = async {
+                        match watch_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => futures::future::pending().await,
+                        }
+                    } => {
+                        match maybe_event {
+                            Some(Ok(event)) => {
+                                if event.paths.contains(config_path)
+                                    && matches!(
+                                        event.kind,
+                                        EventKind::Create(_)
+                                            | EventKind::Modify(ModifyKind::Data(_))
+                                            | EventKind::Modify(ModifyKind::Name(_))
+                                            | EventKind::Remove(_)
+                                    )
+                                {
+                                    self.reload_pending = true;
+                                }
+                            }
+                            Some(Err(err)) => return Err(err),
+                            None => {
+                                self.watch_rx = None;
+                                self.watcher = None;
+                                return Err(notify::Error::generic("config watcher channel closed"));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let Some(watch_rx) = self.watch_rx.as_mut() else {
+                    return futures::future::pending().await;
+                };
+                let Some(event) = watch_rx.recv().await else {
+                    self.watch_rx = None;
+                    self.watcher = None;
+                    return Err(notify::Error::generic("config watcher channel closed"));
+                };
+                let event = event?;
+                if self.is_relevant_watch_event(&event) {
+                    self.start_background_read();
+                }
             }
         }
     }
@@ -736,53 +1029,96 @@ impl Config {
             .authorized_fingerprints = Some(fingerprints);
     }
 
-    pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
-        log::info!("reading config from {:?}", &self.config_path);
-
-        let current_config = fs::read_to_string(&self.config_path)?;
-        let current_config = match current_config.parse::<DocumentMut>() {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("{:?} {e}", self.config_path());
-                return Ok(false);
-            }
-        };
-        let mut changed = false;
-        match toml_edit::de::from_document::<ConfigToml>(current_config) {
-            Ok(current_config) => {
-                if let Some(controller) = current_config.switch_controller.clone() {
-                    if let Err(error) = SwitchControllerConfig::try_from(controller) {
-                        log::warn!("{:?}: {error}", self.config_path());
-                        return Ok(false);
-                    }
+    pub async fn read_from_disk(&mut self) -> Result<bool, io::Error> {
+        let config_path = self.config_path.clone();
+        #[cfg(test)]
+        let test_hooks = self.test_hooks.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                test_hooks
+                    .read_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !test_hooks.read_delay.is_zero() {
+                    std::thread::sleep(test_hooks.read_delay);
                 }
-                if let Some(clipboard) = current_config.clipboard {
-                    if let Err(error) = ClipboardConfig::try_from(clipboard) {
-                        log::warn!("{:?}: {error}", self.config_path());
-                        return Ok(false);
-                    }
-                }
-                changed = self
-                    .config_toml
-                    .as_ref()
-                    .is_none_or(|c| c != &current_config);
-                self.config_toml.replace(current_config);
             }
-            Err(e) => log::warn!("{:?} {e}", self.config_path()),
-        };
-        if changed {
-            log::info!("config changed");
-        } else {
-            log::info!("config unchanged");
-        }
-        Ok(changed)
+            read_and_validate_config_file(&config_path)
+        })
+        .await
+        .map_err(|join_err| io::Error::other(format!("config reload task failed: {join_err}")))??;
+        Ok(self.apply_loaded_config(loaded))
     }
 
-    pub fn write_back(&mut self) -> Result<(), ConfigError> {
+    fn ensure_writer(&mut self, handle: &tokio::runtime::Handle) -> &mut ConfigWriter {
+        if self.writer.is_none() {
+            let (tx, mut rx) = tokio::sync::watch::channel::<Option<PendingWrite>>(None);
+            let (completed_tx, completed_rx) = tokio::sync::watch::channel(0u64);
+            let tracker = Arc::new(Mutex::new(WriteTracker::default()));
+            let tracker_task = tracker.clone();
+            let config_dir = self.config_dir.clone();
+            let config_path = self.config_path.clone();
+            #[cfg(test)]
+            let test_hooks = self.test_hooks.clone();
+
+            let task = handle.spawn(async move {
+                let mut last_processed_seq = 0u64;
+                loop {
+                    let pending = rx.borrow_and_update().clone();
+                    if let Some(snapshot) = pending {
+                        if snapshot.seq > last_processed_seq {
+                            last_processed_seq = execute_background_write(
+                                snapshot,
+                                &config_dir,
+                                &config_path,
+                                &tracker_task,
+                                &completed_tx,
+                                #[cfg(test)]
+                                &test_hooks,
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+
+                    if rx.changed().await.is_err() {
+                        let final_pending = rx.borrow_and_update().clone();
+                        if let Some(snapshot) = final_pending {
+                            if snapshot.seq > last_processed_seq {
+                                let _ = execute_background_write(
+                                    snapshot,
+                                    &config_dir,
+                                    &config_path,
+                                    &tracker_task,
+                                    &completed_tx,
+                                    #[cfg(test)]
+                                    &test_hooks,
+                                )
+                                .await;
+                            }
+                        }
+                        break;
+                    }
+                }
+            });
+
+            self.writer = Some(ConfigWriter {
+                tx: Some(tx),
+                completed_rx,
+                tracker,
+                task: Some(task),
+                last_enqueued_seq: 0,
+            });
+        }
+
+        self.writer.as_mut().expect("config writer initialized")
+    }
+
+    pub fn enqueue_write(&mut self) -> Result<(), ConfigError> {
         log::info!("writing config to {:?}", &self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
-        let new_config = toml_edit::ser::to_string_pretty(&new_config).expect("config");
+        let serialized = toml_edit::ser::to_string_pretty(&new_config).expect("config");
 
         /*
          * TODO merge with current config file to preserve comments
@@ -793,22 +1129,55 @@ impl Config {
          * For now we just override the config file.
          */
 
-        self.unwatch()?;
-        /* write new config to file */
-        let write_result = (|| -> io::Result<()> {
-            if let Some(p) = self.config_path().parent() {
-                fs::create_dir_all(p)?;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let writer = self.ensure_writer(&handle);
+            writer.last_enqueued_seq += 1;
+            let seq = writer.last_enqueued_seq;
+            if let Some(tx) = writer.tx.as_ref() {
+                tx.send_replace(Some(PendingWrite {
+                    seq,
+                    config_toml: new_config,
+                    serialized,
+                }));
             }
-            let mut f = File::create(self.config_path())?;
-            f.write_all(new_config.as_bytes())?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        let watch_result = self.watch();
-        write_result?;
-        watch_result?;
+            return Ok(());
+        }
 
+        atomic_write_config(&self.config_dir, &self.config_path, &serialized, 0)?;
         Ok(())
+    }
+
+    pub fn write_back(&mut self) -> Result<(), ConfigError> {
+        self.enqueue_write()
+    }
+
+    pub async fn flush_writes(&mut self) {
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        let target = writer.last_enqueued_seq;
+        if target == 0 {
+            return;
+        }
+        let _ = writer.completed_rx.wait_for(|&done| done >= target).await;
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Some(handle) = self.pending_read.take() {
+            handle.abort();
+        }
+        self.reload_pending = false;
+        self.watch_rx = None;
+        self.watcher = None;
+        if let Some(mut writer) = self.writer.take() {
+            // Dropping `tx` signals the writer loop to drain any final unseen snapshot and exit.
+            writer.tx.take();
+            if let Some(task) = writer.task.take() {
+                if let Err(e) = task.await {
+                    log::warn!("config writer shutdown join error: {e}");
+                }
+            }
+        }
     }
 }
 
@@ -1031,5 +1400,444 @@ mod tests {
             .expect_err("closed watcher channel should return an error instead of panicking");
         assert!(err.to_string().contains("closed"));
         assert!(config.watch_rx.is_none());
+    }
+
+    #[test]
+    fn background_write_and_reload_do_not_stall_local_set_ticker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+
+        local.block_on(&rt, async {
+            let root = TestDir::new("non-blocking-ticker");
+            let config_path = root.path().join(CONFIG_FILE_NAME);
+            let cert_path = root.path().join(CERT_FILE_NAME);
+            let mut config =
+                Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+            let injected_latency = Duration::from_millis(60);
+            config.test_hooks.write_delay = injected_latency;
+            config.test_hooks.read_delay = injected_latency;
+            config.enable_watching().unwrap();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_tick = stop.clone();
+            let ticker = tokio::task::spawn_local(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                let mut last = Instant::now();
+                let mut max_lag = Duration::ZERO;
+                while !stop_tick.load(Ordering::Relaxed) {
+                    interval.tick().await;
+                    let now = Instant::now();
+                    let delta = now.saturating_duration_since(last);
+                    let lag = delta.saturating_sub(Duration::from_millis(1));
+                    if lag > max_lag {
+                        max_lag = lag;
+                    }
+                    last = now;
+                }
+                max_lag
+            });
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // Background write with 60ms simulated disk flush
+            let mut keys = HashMap::new();
+            keys.insert("fp-slow".to_string(), "host-slow".to_string());
+            config.set_authorized_keys(keys);
+            config.write_back().unwrap();
+            config.flush_writes().await;
+
+            // External edit + background live reload with 60ms simulated read latency
+            let write_path = config_path.clone();
+            tokio::task::spawn_blocking(move || {
+                fs::write(
+                    &write_path,
+                    "port = 4321\n[clipboard]\nenabled = true\nmax_bytes = 3145728\n",
+                )
+                .unwrap();
+            })
+            .await
+            .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(2), config.changed())
+                .await
+                .expect("reload timed out")
+                .expect("reload failed");
+            assert_eq!(config.port(), 4321);
+
+            stop.store(true, Ordering::Relaxed);
+            let max_lag = ticker.await.unwrap();
+            println!(
+                "DELAYED_IO_MAX_TICK_LAG_US={} ({:.3} ms)",
+                max_lag.as_micros(),
+                max_lag.as_secs_f64() * 1000.0
+            );
+            assert!(
+                max_lag < Duration::from_millis(25),
+                "LocalSet ticker stalled by {max_lag:?} during {injected_latency:?} disk I/O"
+            );
+
+            config.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn rapid_burst_of_ten_updates_persists_tenth_snapshot_in_order() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+
+        local.block_on(&rt, async {
+            let root = TestDir::new("burst-ordering");
+            let config_path = root.path().join(CONFIG_FILE_NAME);
+            let cert_path = root.path().join(CERT_FILE_NAME);
+            let mut config =
+                Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+            config.test_hooks.write_delay = Duration::from_millis(15);
+
+            for i in 1..=10u16 {
+                let mut keys = HashMap::new();
+                keys.insert(format!("fp-{i}"), format!("host-{i}"));
+                config.set_authorized_keys(keys);
+                config.set_clients(vec![ConfigClient {
+                    ips: HashSet::new(),
+                    hostname: Some(format!("peer-{i}.local")),
+                    port: 4242 + i,
+                    pos: Position::Left,
+                    active: i % 2 == 0,
+                    switch_target: None,
+                }]);
+                config.write_back().unwrap();
+            }
+
+            config.flush_writes().await;
+
+            let persisted = ConfigToml::new(&config_path).expect("persisted config must be valid TOML");
+            let expected_keys = HashMap::from([("fp-10".to_string(), "host-10".to_string())]);
+            assert_eq!(persisted.authorized_fingerprints, Some(expected_keys));
+            let clients = persisted.clients.expect("clients must be persisted");
+            assert_eq!(clients.len(), 1);
+            assert_eq!(clients[0].hostname.as_deref(), Some("peer-10.local"));
+            assert_eq!(clients[0].port, Some(4252));
+            assert_eq!(clients[0].activate_on_startup, Some(true));
+
+            // Coalescing should have collapsed intermediate writes while first write was in flight.
+            let writes = config.test_hooks.write_count.load(Ordering::SeqCst);
+            assert!(
+                (1..10).contains(&writes),
+                "expected coalesced writes, got {writes}"
+            );
+
+            // Ensure no leftover temporary files remain in config_dir.
+            let entries: Vec<_> = fs::read_dir(root.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec![CONFIG_FILE_NAME.to_string()]);
+
+            config.shutdown().await;
+        });
+    }
+
+    #[tokio::test]
+    async fn self_writes_do_not_trigger_reload_while_external_inplace_and_atomic_rename_edits_do() {
+        use std::time::Duration;
+
+        let root = TestDir::new("reload-coordination");
+        let config_path = root.path().join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+        let mut config =
+            Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.enable_watching().unwrap();
+
+        // 1. Self-initiated write must NOT trigger `changed()`.
+        let mut keys = HashMap::new();
+        keys.insert("fp-self".to_string(), "self-host".to_string());
+        config.set_authorized_keys(keys);
+        config.write_back().unwrap();
+        config.flush_writes().await;
+
+        let self_reload = tokio::time::timeout(Duration::from_millis(250), config.changed()).await;
+        assert!(
+            self_reload.is_err(),
+            "self-initiated write must not trigger reload"
+        );
+
+        // 2. External in-place edit MUST trigger `changed()`.
+        let inplace_path = config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            fs::write(
+                &inplace_path,
+                "port = 4250\n[clipboard]\nenabled = true\nmax_bytes = 3145728\n",
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), config.changed())
+            .await
+            .expect("in-place reload timed out")
+            .expect("in-place reload failed");
+        assert_eq!(config.port(), 4250);
+
+        // 3. External atomic-rename edit MUST trigger `changed()`.
+        let rename_dir = root.path().to_path_buf();
+        let rename_target = config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let tmp = rename_dir.join(".external-editor.tmp");
+            fs::write(
+                &tmp,
+                "port = 4251\n[clipboard]\nenabled = true\nmax_bytes = 3145728\n",
+            )
+            .unwrap();
+            fs::rename(&tmp, &rename_target).unwrap();
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), config.changed())
+            .await
+            .expect("atomic-rename reload timed out")
+            .expect("atomic-rename reload failed");
+        assert_eq!(config.port(), 4251);
+
+        config.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn self_write_suppression_preserves_newer_memory_state_and_allows_later_external_revert() {
+        use std::time::Duration;
+
+        let root = TestDir::new("self-write-revert");
+        let config_path = root.path().join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+        let mut config =
+            Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.test_hooks.write_delay = Duration::from_millis(20);
+        config.enable_watching().unwrap();
+
+        // Write C1 then immediately C2 so C1 completes while C2 is in memory.
+        let c1_keys = HashMap::from([("fp-1".to_string(), "host-1".to_string())]);
+        config.set_authorized_keys(c1_keys.clone());
+        let c1_toml = toml_edit::ser::to_string_pretty(
+            config.config_toml.as_ref().expect("c1 config"),
+        )
+        .unwrap();
+        config.write_back().unwrap();
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let c2_keys = HashMap::from([("fp-2".to_string(), "host-2".to_string())]);
+        config.set_authorized_keys(c2_keys.clone());
+        config.write_back().unwrap();
+        config.flush_writes().await;
+
+        // Self-triggered events from C1/C2 must not trigger reload or revert memory to C1.
+        let self_reload = tokio::time::timeout(Duration::from_millis(250), config.changed()).await;
+        assert!(self_reload.is_err(), "self writes must be suppressed");
+        assert_eq!(config.authorized_fingerprints(), c2_keys);
+
+        // Later external edit reverting disk back to C1 MUST trigger reload.
+        let revert_path = config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            fs::write(&revert_path, c1_toml).unwrap();
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), config.changed())
+            .await
+            .expect("external revert reload timed out")
+            .expect("external revert reload failed");
+        assert_eq!(config.authorized_fingerprints(), c1_keys);
+
+        config.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changed_is_cancellation_safe_under_select_and_avoids_duplicate_reads() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let root = TestDir::new("cancel-safe-select");
+        let config_path = root.path().join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+        fs::write(
+            &config_path,
+            "port = 4260\n[clipboard]\nenabled = true\nmax_bytes = 3145728\n",
+        )
+        .unwrap();
+
+        let mut config =
+            Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.test_hooks.read_delay = Duration::from_millis(40);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        config.watch_rx = Some(rx);
+
+        // Update file on disk and inject a watcher event.
+        fs::write(
+            &config_path,
+            "port = 4261\n[clipboard]\nenabled = true\nmax_bytes = 3145728\n",
+        )
+        .unwrap();
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(config_path.clone());
+        tx.send(Ok(event)).await.unwrap();
+
+        // Repeatedly cancel and re-poll `config.changed()` in a `tokio::select!` loop.
+        let mut cancel_ticks = 0usize;
+        let mut ticker = tokio::time::interval(Duration::from_millis(1));
+        loop {
+            tokio::select! {
+                res = config.changed() => {
+                    res.expect("reload should succeed after repeated select! cancellations");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    cancel_ticks += 1;
+                    assert!(cancel_ticks < 1000, "changed() never completed");
+                }
+            }
+        }
+
+        assert!(
+            cancel_ticks >= 3,
+            "expected multiple select! cancellations while read was in flight, got {cancel_ticks}"
+        );
+        assert_eq!(config.port(), 4261);
+        assert_eq!(
+            config.test_hooks.read_count.load(Ordering::SeqCst),
+            1,
+            "cancellation must not spawn duplicate blocking reads"
+        );
+
+        config.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_queued_write_before_returning() {
+        use std::time::Duration;
+
+        let root = TestDir::new("shutdown-drain");
+        let config_path = root.path().join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+        let mut config =
+            Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.test_hooks.write_delay = Duration::from_millis(50);
+
+        let expected_keys = HashMap::from([("fp-final".to_string(), "final-host".to_string())]);
+        config.set_authorized_keys(expected_keys.clone());
+        config.write_back().unwrap();
+
+        // Write was offloaded and should not have finished synchronously yet.
+        assert!(
+            !config_path.exists(),
+            "write_back must not synchronously write on caller thread"
+        );
+
+        config.shutdown().await;
+
+        let persisted = ConfigToml::new(&config_path)
+            .expect("shutdown must drain pending write before returning");
+        assert_eq!(persisted.authorized_fingerprints, Some(expected_keys));
+    }
+
+    #[test]
+    fn bench_event_loop_tick_lag_after() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+
+        local.block_on(&rt, async {
+            let root = TestDir::new("bench-after");
+            let config_path = root.path().join(CONFIG_FILE_NAME);
+            let cert_path = root.path().join(CERT_FILE_NAME);
+            let mut config =
+                Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+            config.enable_watching().unwrap();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_tick = stop.clone();
+            let ticker = tokio::task::spawn_local(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                let mut last = Instant::now();
+                let mut max_lag = Duration::ZERO;
+                while !stop_tick.load(Ordering::Relaxed) {
+                    interval.tick().await;
+                    let now = Instant::now();
+                    let delta = now.saturating_duration_since(last);
+                    let lag = delta.saturating_sub(Duration::from_millis(1));
+                    if lag > max_lag {
+                        max_lag = lag;
+                    }
+                    last = now;
+                }
+                max_lag
+            });
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // Measure 10 write_back calls + background flush
+            for i in 0..10u16 {
+                let mut keys = HashMap::new();
+                keys.insert(format!("fp-{i}"), format!("host-{i}"));
+                config.set_authorized_keys(keys);
+                config.write_back().unwrap();
+                tokio::task::yield_now().await;
+            }
+            config.flush_writes().await;
+
+            // Measure 5 live reloads from external edits
+            for i in 0..5u16 {
+                let content = format!(
+                    "port = {}\n[clipboard]\nenabled = true\nmax_bytes = 3145728\n",
+                    4243 + i
+                );
+                let write_path = config_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    fs::write(&write_path, content).unwrap();
+                })
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), config.changed())
+                    .await
+                    .expect("reload timed out")
+                    .expect("reload failed");
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            let max_lag = ticker.await.unwrap();
+            println!(
+                "AFTER_MAX_TICK_LAG_US={} ({:.3} ms)",
+                max_lag.as_micros(),
+                max_lag.as_secs_f64() * 1000.0
+            );
+            config.shutdown().await;
+        });
     }
 }
