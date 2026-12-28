@@ -17,7 +17,7 @@ pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
 pub mod error;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod event_queue;
 
 #[cfg(libei)]
@@ -638,5 +638,96 @@ mod observation_tests {
         assert_eq!(observation.event, CaptureEvent::Begin);
         assert!(context.is_current(observation.context_epoch));
         assert_ne!(observation.context_epoch, old.context_epoch);
+    }
+
+    #[test]
+    fn event_queue_coalesces_1000_motion_burst_without_blocking_or_overflow() {
+        use crate::event_queue::{CRITICAL_EVENT_CAPACITY, EventQueue, PushOutcome, QueuePoll};
+        use input_event::{BTN_LEFT, PointerEvent};
+        use std::task::{Context, Wake, Waker};
+
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let context = CaptureContext::default();
+        let source = context.source(Position::Left, 1);
+        let queue = EventQueue::new();
+
+        for sample in 1..=1000 {
+            assert_eq!(
+                queue.push(
+                    source,
+                    CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+                        time: 0,
+                        dx: sample as f64,
+                        dy: 0.0,
+                    })),
+                ),
+                PushOutcome::Queued
+            );
+        }
+
+        assert_eq!(
+            queue.push(
+                source,
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
+                    time: 0,
+                    button: BTN_LEFT,
+                    state: 1,
+                })),
+            ),
+            PushOutcome::Queued
+        );
+
+        let Poll::Ready(QueuePoll::Event((
+            _,
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, .. })),
+        ))) = queue.poll(&mut cx)
+        else {
+            panic!("expected coalesced motion event");
+        };
+        assert_eq!(dx, 1000.0);
+
+        assert!(matches!(
+            queue.poll(&mut cx),
+            Poll::Ready(QueuePoll::Event((
+                _,
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Button { state: 1, .. })),
+            )))
+        ));
+        assert!(queue.poll(&mut cx).is_pending());
+
+        for idx in 0..CRITICAL_EVENT_CAPACITY {
+            assert_eq!(
+                queue.push(
+                    source,
+                    CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
+                        time: 0,
+                        button: BTN_LEFT,
+                        state: (idx & 1) as u32,
+                    })),
+                ),
+                PushOutcome::Queued
+            );
+        }
+        assert_eq!(
+            queue.push(
+                source,
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
+                    time: 0,
+                    button: BTN_LEFT,
+                    state: 1,
+                })),
+            ),
+            PushOutcome::Overflow
+        );
+        assert!(matches!(
+            queue.poll(&mut cx),
+            Poll::Ready(QueuePoll::Overflow)
+        ));
     }
 }
