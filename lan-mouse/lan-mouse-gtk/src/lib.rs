@@ -322,3 +322,73 @@ fn build_ui(app: &Application) {
         window.present();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use adw::prelude::*;
+    use adw::subclass::prelude::*;
+    use gtk::gio;
+    use lan_mouse_ipc::{ClientConfig, ClientState, DEFAULT_PORT};
+
+    use crate::{
+        client_object::ClientObject, client_row::ClientRow, fingerprint_window::FingerprintWindow,
+        window::Window,
+    };
+
+    #[test]
+    fn gtk_templates_bind_adw_entry_rows_and_accessible_labels() {
+        if adw::init().is_err() {
+            // Skip GUI template instantiation in headless environments without a display.
+            return;
+        }
+        gio::resources_register_include!("lan-mouse.gresource")
+            .expect("Failed to register resources.");
+
+        // Verify FingerprintWindow (manual + prefilled read-only mode)
+        let manual = FingerprintWindow::new(None);
+        assert_eq!(manual.imp().description.title(), "Description");
+        assert_eq!(manual.imp().fingerprint.title(), "SHA-256 Fingerprint");
+        assert!(manual.imp().description.is_editable());
+        assert!(manual.imp().fingerprint.is_editable());
+
+        let prefilled = FingerprintWindow::new(Some("aa:bb:cc".to_string()));
+        assert_eq!(prefilled.imp().fingerprint.text(), "aa:bb:cc");
+        assert!(!prefilled.imp().fingerprint.is_editable());
+
+        // Verify ClientRow
+        let client_obj = ClientObject::new(0, ClientConfig::default(), ClientState::default());
+        let client_row = ClientRow::new(&client_obj);
+        client_row.bind(&client_obj);
+        assert_eq!(client_row.imp().hostname.title(), "Hostname");
+        assert_eq!(client_row.imp().port.title(), "Port");
+        assert_eq!(client_row.imp().port.text(), DEFAULT_PORT.to_string());
+        assert_eq!(
+            client_row.imp().delete_button.tooltip_text().as_deref(),
+            Some("Delete client")
+        );
+
+        // Verify LanMouseWindow
+        let window: Window = gtk::glib::Object::builder().build();
+        assert_eq!(window.imp().port_entry.title(), "Port");
+        assert_eq!(window.imp().port_entry.text(), DEFAULT_PORT.to_string());
+        assert!(!window.imp().port_edit_apply.get_visible());
+        assert!(!window.imp().port_edit_cancel.get_visible());
+        assert_eq!(
+            window.imp().port_edit_apply.tooltip_text().as_deref(),
+            Some("Apply port change")
+        );
+        assert_eq!(
+            window.imp().port_edit_cancel.tooltip_text().as_deref(),
+            Some("Cancel port change")
+        );
+
+        // Editing the port reveals Apply/Cancel buttons; Cancel restores the previous port.
+        window.imp().port_entry.set_text("5050");
+        assert!(window.imp().port_edit_apply.get_visible());
+        assert!(window.imp().port_edit_cancel.get_visible());
+        window.imp().port_edit_cancel.emit_clicked();
+        assert_eq!(window.imp().port_entry.text(), DEFAULT_PORT.to_string());
+        assert!(!window.imp().port_edit_apply.get_visible());
+        assert!(!window.imp().port_edit_cancel.get_visible());
+    }
+}

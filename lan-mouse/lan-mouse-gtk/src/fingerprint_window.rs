@@ -1,7 +1,8 @@
 mod imp;
 
+use adw::prelude::EditableExt;
 use glib::Object;
-use gtk::{gio, glib, prelude::ObjectExt, subclass::prelude::ObjectSubclassIsExt};
+use gtk::{gio, glib, subclass::prelude::ObjectSubclassIsExt};
 
 glib::wrapper! {
     pub struct FingerprintWindow(ObjectSubclass<imp::FingerprintWindow>)
@@ -14,8 +15,8 @@ impl FingerprintWindow {
     pub(crate) fn new(fingerprint: Option<String>) -> Self {
         let window: Self = Object::builder().build();
         if let Some(fp) = fingerprint {
-            window.imp().fingerprint.set_property("text", fp);
-            window.imp().fingerprint.set_property("editable", false);
+            window.imp().fingerprint.set_text(&fp);
+            window.imp().fingerprint.set_editable(false);
         }
         window
     }

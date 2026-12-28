@@ -4,7 +4,7 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::glib::{self, Object};
 
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use lan_mouse_ipc::Position;
 
 use super::ClientObject;
 
@@ -63,13 +63,7 @@ impl ClientRow {
         // bind port to port edit field
         let port_binding = client_object
             .bind_property("port", &self.imp().port.get(), "text")
-            .transform_to(|_, v: u32| {
-                if v == DEFAULT_PORT as u32 {
-                    Some("".to_string())
-                } else {
-                    Some(v.to_string())
-                }
-            })
+            .transform_to(|_, v: u32| Some(v.to_string()))
             .sync_create()
             .build();
 

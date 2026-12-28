@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
 
 use adw::subclass::prelude::*;
-use adw::{ActionRow, PreferencesGroup, ToastOverlay, prelude::*};
+use adw::{ActionRow, EntryRow, PreferencesGroup, ToastOverlay, prelude::*};
 use glib::subclass::InitializingObject;
 use gtk::glib::clone;
-use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, glib};
+use gtk::{Button, CompositeTemplate, Image, Label, ListBox, gdk, gio, glib};
 
 use lan_mouse_ipc::{DEFAULT_PORT, FrontendRequestWriter};
 
@@ -26,7 +26,7 @@ pub struct Window {
     #[template_child]
     pub client_placeholder: TemplateChild<ActionRow>,
     #[template_child]
-    pub port_entry: TemplateChild<Entry>,
+    pub port_entry: TemplateChild<EntryRow>,
     #[template_child]
     pub hostname_copy_icon: TemplateChild<Image>,
     #[template_child]
@@ -121,7 +121,7 @@ impl Window {
     }
 
     #[template_callback]
-    fn handle_port_changed(&self, _entry: &Entry) {
+    fn handle_port_changed(&self, _entry: &EntryRow) {
         self.port_edit_apply.set_visible(true);
         self.port_edit_cancel.set_visible(true);
     }
@@ -178,11 +178,7 @@ impl Window {
 
     pub fn set_port(&self, port: u16) {
         self.port.set(port);
-        if port == DEFAULT_PORT {
-            self.port_entry.set_text("");
-        } else {
-            self.port_entry.set_text(format!("{port}").as_str());
-        }
+        self.port_entry.set_text(&port.to_string());
         self.port_edit_apply.set_visible(false);
         self.port_edit_cancel.set_visible(false);
     }
