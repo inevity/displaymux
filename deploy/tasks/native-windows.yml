@@ -782,10 +782,13 @@
         $ip = $Matches[1]
         $prefix = [int]$Matches[2]
         if ($prefix -ge 0 -and $prefix -le 32) {
+          if ($prefix -eq 32) {
+            return $ip.ToLowerInvariant()
+          }
           $maskInt = if ($prefix -eq 0) {
             [uint32]0
           } else {
-            [uint32](([uint64]0xFFFFFFFF -shl (32 - $prefix)) -band 0xFFFFFFFF)
+            [uint32](([uint64][uint32]::MaxValue -shl (32 - $prefix)) -band [uint64][uint32]::MaxValue)
           }
           $bytes = [BitConverter]::GetBytes([uint32]$maskInt)
           [Array]::Reverse($bytes)
