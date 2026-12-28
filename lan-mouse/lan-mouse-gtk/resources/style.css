@@ -10,3 +10,10 @@
 .peer-unknown > box > list .subtitle {
     color: @warning_color;
 }
+
+label.hostname-fallback,
+.hostname-fallback > box > list label.title {
+    font-style: italic;
+    font-weight: normal;
+    opacity: 0.75;
+}

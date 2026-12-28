@@ -1,5 +1,6 @@
 mod imp;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use adw::prelude::*;
@@ -105,7 +106,19 @@ impl Window {
                             move |row: KeyRow| {
                                 if let Some(key_obj) = window.authorized_by_idx(row.index() as u32)
                                 {
-                                    window.request_fingerprint_remove(key_obj.get_fingerprint());
+                                    let description = key_obj.get_description();
+                                    let fingerprint = key_obj.get_fingerprint();
+                                    let body = format_key_revoke_body(&description, &fingerprint);
+                                    let window_for_confirm = window.clone();
+                                    window.confirm_destructive_action(
+                                        "Revoke Authorization?",
+                                        &body,
+                                        "Revoke",
+                                        move || {
+                                            window_for_confirm
+                                                .request_fingerprint_remove(fingerprint);
+                                        },
+                                    );
                                 }
                             }
                         ),
@@ -196,7 +209,19 @@ impl Window {
                             window,
                             move |row: ClientRow| {
                                 if let Some(client) = window.client_by_idx(row.index() as u32) {
-                                    window.request(FrontendRequest::Delete(client.handle()));
+                                    let handle = client.handle();
+                                    let hostname = client.get_data().hostname;
+                                    let body = format_client_delete_body(hostname.as_deref());
+                                    let window_for_confirm = window.clone();
+                                    window.confirm_destructive_action(
+                                        "Delete Client?",
+                                        &body,
+                                        "Delete",
+                                        move || {
+                                            window_for_confirm
+                                                .request(FrontendRequest::Delete(handle));
+                                        },
+                                    );
                                 }
                             }
                         ),
@@ -432,6 +457,17 @@ impl Window {
         window.present();
     }
 
+    fn confirm_destructive_action(
+        &self,
+        heading: &str,
+        body: &str,
+        confirm_label: &str,
+        on_confirm: impl FnOnce() + 'static,
+    ) {
+        let dialog = build_confirm_dialog(Some(self), heading, body, confirm_label, on_confirm);
+        dialog.present();
+    }
+
     fn request_fingerprint_add(&self, desc: String, fp: String) {
         self.request(FrontendRequest::AuthorizeKey(desc, fp));
     }
@@ -568,5 +604,168 @@ impl Window {
         );
         window.present();
         self.imp().authorization_window.replace(Some(window));
+    }
+}
+
+fn build_confirm_dialog(
+    parent: Option<&impl IsA<gtk::Window>>,
+    heading: &str,
+    body: &str,
+    confirm_label: &str,
+    on_confirm: impl FnOnce() + 'static,
+) -> adw::MessageDialog {
+    let dialog = adw::MessageDialog::new(parent, Some(heading), Some(body));
+    dialog.set_modal(true);
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("confirm", confirm_label);
+    dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let on_confirm = Cell::new(Some(on_confirm));
+    dialog.connect_response(Some("confirm"), move |_, _| {
+        if let Some(cb) = on_confirm.take() {
+            cb();
+        }
+    });
+
+    dialog
+}
+
+fn format_client_delete_body(hostname: Option<&str>) -> String {
+    let target = hostname
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unnamed client");
+    format!("Delete \"{target}\"? This action cannot be undone.")
+}
+
+fn format_key_revoke_body(description: &str, fingerprint: &str) -> String {
+    let description = description.trim();
+    if description.is_empty() {
+        format!(
+            "Revoke authorization for device with fingerprint {fingerprint}? This device will need to be re-authorized to connect."
+        )
+    } else {
+        format!(
+            "Revoke authorization for \"{description}\" ({fingerprint})? This device will need to be re-authorized to connect."
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_delete_body_uses_hostname_when_present() {
+        assert_eq!(
+            format_client_delete_body(Some("workstation.local")),
+            "Delete \"workstation.local\"? This action cannot be undone."
+        );
+    }
+
+    #[test]
+    fn client_delete_body_falls_back_to_unnamed_client() {
+        assert_eq!(
+            format_client_delete_body(None),
+            "Delete \"unnamed client\"? This action cannot be undone."
+        );
+        assert_eq!(
+            format_client_delete_body(Some("   ")),
+            "Delete \"unnamed client\"? This action cannot be undone."
+        );
+    }
+
+    #[test]
+    fn key_revoke_body_includes_description_and_fingerprint() {
+        let body = format_key_revoke_body("MacBook Pro", "aa:bb:cc:dd");
+        assert!(body.contains("MacBook Pro"));
+        assert!(body.contains("aa:bb:cc:dd"));
+    }
+
+    #[test]
+    fn key_revoke_body_handles_empty_description() {
+        let body = format_key_revoke_body("  ", "aa:bb:cc:dd");
+        assert!(body.contains("aa:bb:cc:dd"));
+        assert!(!body.contains("\"\""));
+    }
+
+    #[test]
+    #[ignore = "requires a graphical display (run under xvfb-run -a)"]
+    fn confirm_dialog_configuration_and_responses() {
+        use std::rc::Rc;
+
+        adw::init().expect("failed to init libadwaita");
+
+        // 1. Verify Delete Client dialog properties and cancel path
+        let parent = adw::Window::builder()
+            .title("Lan Mouse")
+            .default_width(520)
+            .default_height(360)
+            .build();
+        parent.present();
+
+        let confirmed = Rc::new(Cell::new(0usize));
+        let confirmed_clone = Rc::clone(&confirmed);
+        let body = format_client_delete_body(Some("workstation.local"));
+        let dialog = build_confirm_dialog(
+            Some(&parent),
+            "Delete Client?",
+            &body,
+            "Delete",
+            move || {
+                confirmed_clone.set(confirmed_clone.get() + 1);
+            },
+        );
+
+        assert!(dialog.is_modal());
+        assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
+        assert_eq!(dialog.close_response().as_str(), "cancel");
+        assert_eq!(
+            dialog.response_appearance("confirm"),
+            adw::ResponseAppearance::Destructive
+        );
+        assert_eq!(dialog.response_label("cancel").as_str(), "Cancel");
+        assert_eq!(dialog.response_label("confirm").as_str(), "Delete");
+
+        // Cancel must NOT invoke on_confirm
+        dialog.response("cancel");
+        assert_eq!(confirmed.get(), 0);
+
+        // 2. Verify Revoke Authorization dialog properties and confirm path
+        let confirmed_revoke = Rc::new(Cell::new(0usize));
+        let confirmed_revoke_clone = Rc::clone(&confirmed_revoke);
+        let revoke_body = format_key_revoke_body(
+            "MacBook Pro",
+            "3f:8a:1c:92:4e:7b:05:a1:c9:e2:84:10:6d:5f:d4:0b",
+        );
+        let revoke_dialog = build_confirm_dialog(
+            Some(&parent),
+            "Revoke Authorization?",
+            &revoke_body,
+            "Revoke",
+            move || {
+                confirmed_revoke_clone.set(confirmed_revoke_clone.get() + 1);
+            },
+        );
+
+        assert!(revoke_dialog.is_modal());
+        assert_eq!(revoke_dialog.default_response().as_deref(), Some("cancel"));
+        assert_eq!(revoke_dialog.close_response().as_str(), "cancel");
+        assert_eq!(
+            revoke_dialog.response_appearance("confirm"),
+            adw::ResponseAppearance::Destructive
+        );
+        assert_eq!(revoke_dialog.response_label("cancel").as_str(), "Cancel");
+        assert_eq!(revoke_dialog.response_label("confirm").as_str(), "Revoke");
+
+        // Confirm invokes callback once, and a second emit is a no-op
+        revoke_dialog.response("confirm");
+        assert_eq!(confirmed_revoke.get(), 1);
+        revoke_dialog.response("confirm");
+        assert_eq!(confirmed_revoke.get(), 1);
+
+        parent.close();
     }
 }

@@ -194,16 +194,207 @@ fn recover_from_begin_overflow(
     current_pos: &mut Option<Position>,
     rearm_pos: &mut Option<Position>,
     lan_mouse_event: bool,
-    show_cursor: impl FnOnce() -> Result<(), CaptureError>,
+    restore_cursor: impl FnOnce() -> Result<(), CaptureError>,
 ) {
     if current_pos.is_some() {
-        if let Err(error) = show_cursor() {
-            tracing::warn!(%error, "Could not show cursor after capture begin overflow");
+        if let Err(error) = restore_cursor() {
+            tracing::warn!(%error, "Could not restore cursor after capture begin overflow");
         }
         *current_pos = None;
     }
     if lan_mouse_event {
         *rearm_pos = None;
+    }
+}
+
+trait CursorOps {
+    fn warp(&mut self, pos: CGPoint) -> Result<(), CaptureError>;
+    fn disassociate(&mut self) -> Result<(), CaptureError>;
+    fn reassociate(&mut self) -> Result<(), CaptureError>;
+    fn hide(&mut self) -> Result<(), CaptureError>;
+    fn show(&mut self) -> Result<(), CaptureError>;
+}
+
+struct NativeCursorOps<'a> {
+    context: &'a CaptureContext,
+    cursor_disassociated_flag: &'a AtomicBool,
+}
+
+impl CursorOps for NativeCursorOps<'_> {
+    fn warp(&mut self, pos: CGPoint) -> Result<(), CaptureError> {
+        log::trace!("Resetting cursor position to: {}, {}", pos.x, pos.y);
+        CGDisplay::warp_mouse_cursor_position(pos).map_err(CaptureError::WarpCursor)
+    }
+
+    fn disassociate(&mut self) -> Result<(), CaptureError> {
+        let err = unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+        if err != kCGErrorSuccess {
+            return Err(CaptureError::CoreGraphics(err));
+        }
+        self.cursor_disassociated_flag
+            .store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn reassociate(&mut self) -> Result<(), CaptureError> {
+        let err = unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+        if err != kCGErrorSuccess {
+            return Err(CaptureError::CoreGraphics(err));
+        }
+        self.cursor_disassociated_flag
+            .store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn hide(&mut self) -> Result<(), CaptureError> {
+        CGDisplay::hide_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)?;
+        self.context.set_cursor_hidden(true);
+        Ok(())
+    }
+
+    fn show(&mut self) -> Result<(), CaptureError> {
+        CGDisplay::show_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)?;
+        self.context.set_cursor_hidden(false);
+        Ok(())
+    }
+}
+
+struct CursorLifecycleState<'a> {
+    current_pos: &'a mut Option<Position>,
+    rearm_pos: &'a mut Option<Position>,
+    cursor_hidden: &'a mut bool,
+    cursor_disassociated: &'a mut bool,
+}
+
+impl CursorLifecycleState<'_> {
+    fn disassociate(&mut self, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        if !*self.cursor_disassociated {
+            ops.disassociate()?;
+            *self.cursor_disassociated = true;
+        }
+        Ok(())
+    }
+
+    fn reassociate(&mut self, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        if *self.cursor_disassociated {
+            ops.reassociate()?;
+            *self.cursor_disassociated = false;
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        if !*self.cursor_hidden {
+            ops.hide()?;
+            *self.cursor_hidden = true;
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        if *self.cursor_hidden {
+            ops.show()?;
+            *self.cursor_hidden = false;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        let reassociate_result = self.reassociate(ops);
+        let show_result = self.show(ops);
+        reassociate_result.and(show_result)
+    }
+
+    fn start(
+        &mut self,
+        pos: Position,
+        enter_position: CGPoint,
+        ops: &mut impl CursorOps,
+    ) -> Result<(), CaptureError> {
+        ops.warp(enter_position)?;
+        self.disassociate(ops)?;
+        if let Err(err) = self.hide(ops) {
+            if let Err(reassoc_err) = self.reassociate(ops) {
+                log::warn!(
+                    "failed to reassociate cursor after hide_cursor error during start: {reassoc_err}"
+                );
+            }
+            return Err(err);
+        }
+        // Complete the native grab in the callback before publishing Begin.
+        // A queued Grab could otherwise execute after a completed Release.
+        *self.current_pos = Some(pos);
+        *self.rearm_pos = None;
+        Ok(())
+    }
+
+    fn on_motion(
+        &mut self,
+        geometry_valid: bool,
+        ops: &mut impl CursorOps,
+    ) -> Result<Option<Position>, CaptureError> {
+        if !geometry_valid {
+            *self.current_pos = None;
+            self.restore(ops)?;
+            return Ok(None);
+        }
+        Ok(*self.current_pos)
+    }
+
+    fn release(&mut self, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        let released_pos = *self.current_pos;
+        let result = self.restore(ops);
+        *self.current_pos = None;
+        if result.is_ok() && released_pos.is_some() {
+            *self.rearm_pos = released_pos;
+        }
+        result
+    }
+
+    fn destroy(&mut self, pos: Position, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        let mut result = Ok(());
+        if *self.current_pos == Some(pos) {
+            result = self.restore(ops);
+            *self.current_pos = None;
+        }
+        if *self.rearm_pos == Some(pos) {
+            *self.rearm_pos = None;
+        }
+        result
+    }
+
+    fn resume(
+        &mut self,
+        pos: Position,
+        ops: &mut impl CursorOps,
+        publish_begin: impl FnOnce() -> Result<(), CaptureError>,
+    ) -> Result<(), CaptureError> {
+        self.disassociate(ops)?;
+        if let Err(err) = self.hide(ops) {
+            if let Err(reassoc_err) = self.reassociate(ops) {
+                log::warn!(
+                    "failed to reassociate cursor after hide_cursor error during resume: {reassoc_err}"
+                );
+            }
+            return Err(err);
+        }
+        *self.current_pos = Some(pos);
+        *self.rearm_pos = None;
+        if let Err(err) = publish_begin() {
+            let restore_result = self.restore(ops);
+            *self.current_pos = None;
+            *self.rearm_pos = Some(pos);
+            restore_result?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn disable_tap(&mut self, ops: &mut impl CursorOps) -> Result<(), CaptureError> {
+        let result = self.restore(ops);
+        *self.current_pos = None;
+        *self.rearm_pos = None;
+        result
     }
 }
 
@@ -217,8 +408,6 @@ struct InputCaptureState {
     bounds_dirty: Arc<AtomicBool>,
     /// the currently entered capture position, if any
     current_pos: Option<Position>,
-    /// position where the cursor was captured
-    enter_position: Option<CGPoint>,
     /// released edge waiting for authoritative inward pointer motion
     rearm_pos: Option<Position>,
     /// bounds of the input capture area
@@ -226,6 +415,8 @@ struct InputCaptureState {
     display_geometry: Vec<(u32, (f64, f64, f64, f64))>,
     bounds_ready: bool,
     cursor_hidden: bool,
+    cursor_disassociated: bool,
+    cursor_disassociated_flag: Arc<AtomicBool>,
     /// current state of modifier keys
     modifier_state: XMods,
 }
@@ -250,12 +441,13 @@ impl InputCaptureState {
             display_changing: Arc::new(AtomicBool::new(false)),
             bounds_dirty: Arc::new(AtomicBool::new(true)),
             current_pos: None,
-            enter_position: None,
             rearm_pos: None,
             bounds: Bounds::default(),
             display_geometry: Vec::new(),
             bounds_ready: false,
             cursor_hidden,
+            cursor_disassociated: false,
+            cursor_disassociated_flag: Arc::new(AtomicBool::new(false)),
             modifier_state: Default::default(),
         };
         res.update_bounds()?;
@@ -390,7 +582,21 @@ impl InputCaptureState {
         self.context.is_current(epoch) && !self.display_changing.load(Ordering::Acquire)
     }
 
-    /// start the input capture by
+    fn lifecycle_and_ops(&mut self) -> (CursorLifecycleState<'_>, NativeCursorOps<'_>) {
+        let lifecycle = CursorLifecycleState {
+            current_pos: &mut self.current_pos,
+            rearm_pos: &mut self.rearm_pos,
+            cursor_hidden: &mut self.cursor_hidden,
+            cursor_disassociated: &mut self.cursor_disassociated,
+        };
+        let ops = NativeCursorOps {
+            context: &self.context,
+            cursor_disassociated_flag: &self.cursor_disassociated_flag,
+        };
+        (lifecycle, ops)
+    }
+
+    /// start the input capture by warping once to the edge, decoupling cursor motion, and hiding the cursor
     fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
         let mut location = event.location();
         let edge_offset = 1.0;
@@ -401,39 +607,18 @@ impl InputCaptureState {
             Position::Top => location.y = self.bounds.ymin + edge_offset,
             Position::Bottom => location.y = self.bounds.ymax - edge_offset,
         };
-        self.enter_position = Some(location);
-        self.reset_cursor()?;
-        self.hide_cursor()?;
-        // Complete the native grab in the callback before publishing Begin.
-        // A queued Grab could otherwise execute after a completed Release.
-        self.current_pos = Some(position);
-        self.rearm_pos = None;
-        Ok(())
+        let (mut lifecycle, mut ops) = self.lifecycle_and_ops();
+        lifecycle.start(position, location, &mut ops)
     }
 
-    /// resets the cursor to the position, where the capture started
-    fn reset_cursor(&mut self) -> Result<(), CaptureError> {
-        let pos = self.enter_position.expect("capture active");
-        log::trace!("Resetting cursor position to: {}, {}", pos.x, pos.y);
-        CGDisplay::warp_mouse_cursor_position(pos).map_err(CaptureError::WarpCursor)
+    fn reassociate_cursor(&mut self) -> Result<(), CaptureError> {
+        let (mut lifecycle, mut ops) = self.lifecycle_and_ops();
+        lifecycle.reassociate(&mut ops)
     }
 
-    fn hide_cursor(&mut self) -> Result<(), CaptureError> {
-        if !self.cursor_hidden {
-            CGDisplay::hide_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)?;
-            self.cursor_hidden = true;
-            self.context.set_cursor_hidden(true);
-        }
-        Ok(())
-    }
-
-    fn show_cursor(&mut self) -> Result<(), CaptureError> {
-        if self.cursor_hidden {
-            CGDisplay::show_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)?;
-            self.cursor_hidden = false;
-            self.context.set_cursor_hidden(false);
-        }
-        Ok(())
+    fn restore_cursor(&mut self) -> Result<(), CaptureError> {
+        let (mut lifecycle, mut ops) = self.lifecycle_and_ops();
+        lifecycle.restore(&mut ops)
     }
 
     fn handle_producer_event(
@@ -444,13 +629,11 @@ impl InputCaptureState {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
             ProducerEvent::Release(completion) => {
-                let released_pos = self.current_pos;
-                let result = self.show_cursor();
-                self.current_pos = None;
+                let result = {
+                    let (mut lifecycle, mut ops) = self.lifecycle_and_ops();
+                    lifecycle.release(&mut ops)
+                };
                 self.context.release_delivery();
-                if result.is_ok() && released_pos.is_some() {
-                    self.rearm_pos = released_pos;
-                }
                 let _ = completion.send(result.is_ok());
                 result?;
             }
@@ -465,25 +648,20 @@ impl InputCaptureState {
                     && self.rearm_pos == Some(pos)
                     && self.active_clients.contains_key(&pos)
                 {
-                    self.hide_cursor()?;
-                    self.current_pos = Some(pos);
-                    self.rearm_pos = None;
-                    match event_tx.try_send((
-                        self.source(pos, context_epoch)
-                            .expect("registered position"),
-                        CaptureEvent::Begin,
-                    )) {
-                        Ok(()) => Ok(true),
-                        Err(error) => {
-                            log::error!(
-                                "failed to queue resumed capture for {pos}: {error}; staying local"
-                            );
-                            self.show_cursor()?;
-                            self.current_pos = None;
-                            self.rearm_pos = Some(pos);
-                            Err(CaptureError::CriticalQueueOverflow)
-                        }
-                    }
+                    let source = self
+                        .source(pos, context_epoch)
+                        .expect("registered position");
+                    let (mut lifecycle, mut ops) = self.lifecycle_and_ops();
+                    lifecycle
+                        .resume(pos, &mut ops, || {
+                            event_tx.try_send((source, CaptureEvent::Begin)).map_err(|error| {
+                                log::error!(
+                                    "failed to queue resumed capture for {pos}: {error}; staying local"
+                                );
+                                CaptureError::CriticalQueueOverflow
+                            })
+                        })
+                        .map(|()| true)
                 } else {
                     Ok(false)
                 };
@@ -498,30 +676,24 @@ impl InputCaptureState {
                 let _ = completion.send(true);
             }
             ProducerEvent::Destroy(p, completion) => {
-                let mut result = Ok(());
-                if let Some(current) = self.current_pos {
-                    if current == p {
-                        result = self.show_cursor();
-                        self.current_pos = None;
-                    };
-                }
+                let result = {
+                    let (mut lifecycle, mut ops) = self.lifecycle_and_ops();
+                    lifecycle.destroy(p, &mut ops)
+                };
                 self.active_clients.remove(&p);
-                if self.rearm_pos == Some(p) {
-                    self.rearm_pos = None;
-                }
                 let _ = completion.send(result.is_ok());
                 result?;
             }
             ProducerEvent::EventTapDisabled => {
                 // Tap death can happen mid-capture (TCC Accessibility
                 // revoked, tap-timeout, etc). Release state so we
-                // don't leave the cursor hidden even if the outer
-                // task only logs this error rather than propagating.
-                if self.current_pos.is_some() {
-                    self.show_cursor()?;
-                    self.current_pos = None;
-                }
-                self.rearm_pos = None;
+                // don't leave the cursor hidden or disassociated even if
+                // the outer task only logs this error rather than propagating.
+                let result = {
+                    let (mut lifecycle, mut ops) = self.lifecycle_and_ops();
+                    lifecycle.disable_tap(&mut ops)
+                };
+                result?;
                 return Err(CaptureError::EventTapDisabled);
             }
             ProducerEvent::DisplayReconfigured => {
@@ -819,8 +991,8 @@ fn create_event_tap<'a>(
             // notify the producer loop so the service can tear
             // down cleanly.
             log::error!("CGEventTap disabled by user input, releasing capture state");
-            if state.current_pos.is_some() {
-                let _ = state.show_cursor();
+            if state.current_pos.is_some() || state.cursor_disassociated || state.cursor_hidden {
+                let _ = state.restore_cursor();
                 state.current_pos = None;
             }
             state.context.invalidate();
@@ -854,13 +1026,18 @@ fn create_event_tap<'a>(
                 | CGEventType::LeftMouseDragged
                 | CGEventType::RightMouseDragged
                 | CGEventType::OtherMouseDragged
-        ) && !state.refresh_for_motion()
-        {
-            state.current_pos = None;
-            if let Err(error) = state.show_cursor() {
-                tracing::warn!(%error, "Could not show cursor after geometry invalidation");
+        ) {
+            let geometry_valid = state.refresh_for_motion();
+            let motion_result = {
+                let (mut lifecycle, mut ops) = state.lifecycle_and_ops();
+                lifecycle.on_motion(geometry_valid, &mut ops)
+            };
+            if !geometry_valid {
+                if let Err(error) = motion_result {
+                    tracing::warn!(%error, "Could not restore cursor after geometry invalidation");
+                }
+                return CallbackResult::Keep;
             }
-            return CallbackResult::Keep;
         }
 
         // Are we in a client?
@@ -875,17 +1052,6 @@ fn create_event_tap<'a>(
             .unwrap_or_else(|e| {
                 log::error!("Failed to get events: {e}");
             });
-
-            // Keep (hidden) cursor at the edge of the screen
-            if matches!(
-                event_type,
-                CGEventType::MouseMoved
-                    | CGEventType::LeftMouseDragged
-                    | CGEventType::RightMouseDragged
-                    | CGEventType::OtherMouseDragged
-            ) {
-                state.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
-            }
         } else if matches!(event_type, CGEventType::MouseMoved) {
             if let Some(rearm_pos) = state.rearm_pos {
                 if state.retreated_from_edge(cg_ev, rearm_pos) {
@@ -976,7 +1142,7 @@ fn create_event_tap<'a>(
             let mut current_pos = state.current_pos;
             let mut rearm_pos = state.rearm_pos;
             recover_from_begin_overflow(&mut current_pos, &mut rearm_pos, lan_mouse_event, || {
-                state.show_cursor()
+                state.restore_cursor()
             });
             state.current_pos = current_pos;
             state.rearm_pos = rearm_pos;
@@ -1083,6 +1249,15 @@ fn event_tap_thread(
     CFRunLoop::run_current();
     log::debug!("event tap thread exiting!...");
 
+    {
+        let mut state = client_state.blocking_lock();
+        if state.cursor_disassociated {
+            if let Err(error) = state.reassociate_cursor() {
+                log::error!("failed to reassociate mouse cursor on event tap exit: {error}");
+            }
+        }
+    }
+
     unsafe {
         let removed = CGDisplayRemoveReconfigurationCallback(
             display_reconfiguration_callback,
@@ -1146,6 +1321,7 @@ pub struct MacOSInputCapture {
     notify_tx: UnboundedSender<ProducerEvent>,
     run_loop: CFRunLoop,
     task: tokio::task::JoinHandle<()>,
+    cursor_disassociated: Arc<AtomicBool>,
 }
 
 impl MacOSInputCapture {
@@ -1173,6 +1349,7 @@ impl MacOSInputCapture {
                 Err(error) => return Err(error),
             }
         };
+        let cursor_disassociated = state.cursor_disassociated_flag.clone();
         let state = Arc::new(Mutex::new(state));
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let producer_event_tx = event_tx.clone();
@@ -1215,8 +1392,8 @@ impl MacOSInputCapture {
                     _ = &mut tap_exit_rx => break,
                 }
             }
-            // show cursor
-            let _ = state.lock().await.show_cursor();
+            // restore cursor association and visibility
+            let _ = state.lock().await.restore_cursor();
         });
 
         Ok(Self {
@@ -1224,6 +1401,7 @@ impl MacOSInputCapture {
             notify_tx,
             run_loop,
             task,
+            cursor_disassociated,
         })
     }
 }
@@ -1263,6 +1441,14 @@ fn request_input_monitoring_permission() -> bool {
 impl Drop for MacOSInputCapture {
     fn drop(&mut self) {
         self.run_loop.stop();
+        if self.cursor_disassociated.load(Ordering::Acquire) {
+            let err = unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+            if err == kCGErrorSuccess {
+                self.cursor_disassociated.store(false, Ordering::Release);
+            } else {
+                log::error!("failed to reassociate mouse cursor on drop: {err}");
+            }
+        }
     }
 }
 
@@ -1378,6 +1564,9 @@ extern "C" {
         callback: extern "C" fn(u32, u32, *mut c_void),
         user_info: *mut c_void,
     ) -> CGError;
+    /// Decouple (`connected == 0`) or re-couple (`connected != 0`) the local
+    /// mouse cursor position from mouse movement deltas.
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> CGError;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -1594,7 +1783,6 @@ mod tests {
             display_changing: Arc::new(AtomicBool::new(false)),
             bounds_dirty: Arc::new(AtomicBool::new(bounds_dirty)),
             current_pos: None,
-            enter_position: None,
             rearm_pos: None,
             bounds: Bounds {
                 xmin: 0.0,
@@ -1605,7 +1793,76 @@ mod tests {
             display_geometry: vec![(1, (0.0, 0.0, 1920.0, 1080.0))],
             bounds_ready,
             cursor_hidden: false,
+            cursor_disassociated: false,
+            cursor_disassociated_flag: Arc::new(AtomicBool::new(false)),
             modifier_state: Default::default(),
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockCursorOps {
+        warps: Vec<CGPoint>,
+        disassociates: usize,
+        reassociates: usize,
+        hides: usize,
+        shows: usize,
+        fail_hide: bool,
+        fail_disassociate: bool,
+    }
+
+    impl CursorOps for MockCursorOps {
+        fn warp(&mut self, pos: CGPoint) -> Result<(), CaptureError> {
+            self.warps.push(pos);
+            Ok(())
+        }
+
+        fn disassociate(&mut self) -> Result<(), CaptureError> {
+            if self.fail_disassociate {
+                return Err(CaptureError::CoreGraphics(1));
+            }
+            self.disassociates += 1;
+            Ok(())
+        }
+
+        fn reassociate(&mut self) -> Result<(), CaptureError> {
+            self.reassociates += 1;
+            Ok(())
+        }
+
+        fn hide(&mut self) -> Result<(), CaptureError> {
+            if self.fail_hide {
+                return Err(CaptureError::CoreGraphics(2));
+            }
+            self.hides += 1;
+            Ok(())
+        }
+
+        fn show(&mut self) -> Result<(), CaptureError> {
+            self.shows += 1;
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct LifecycleHarness {
+        current_pos: Option<Position>,
+        rearm_pos: Option<Position>,
+        cursor_hidden: bool,
+        cursor_disassociated: bool,
+        ops: MockCursorOps,
+    }
+
+    impl LifecycleHarness {
+        fn state(&mut self) -> (CursorLifecycleState<'_>, &mut MockCursorOps) {
+            (
+                CursorLifecycleState {
+                    current_pos: &mut self.current_pos,
+                    rearm_pos: &mut self.rearm_pos,
+                    cursor_hidden: &mut self.cursor_hidden,
+                    cursor_disassociated: &mut self.cursor_disassociated,
+                },
+                &mut self.ops,
+            )
         }
     }
 
@@ -1742,16 +1999,193 @@ mod tests {
             EventSendOutcome::BeginOverflow
         );
 
-        // Verify recovery clears current_pos and restores cursor visibility.
+        // Verify recovery clears current_pos and restores cursor state.
         let mut current_pos = Some(Position::Left);
         let mut rearm_pos = None;
-        let mut cursor_shown = false;
+        let mut cursor_restored = false;
         recover_from_begin_overflow(&mut current_pos, &mut rearm_pos, false, || {
-            cursor_shown = true;
+            cursor_restored = true;
             Ok(())
         });
-        assert!(cursor_shown);
+        assert!(cursor_restored);
         assert_eq!(current_pos, None);
+    }
+
+    #[test]
+    fn start_motion_and_release_warp_once_and_restore_cursor() {
+        let mut harness = LifecycleHarness::default();
+        let enter = CGPoint::new(1.0, 500.0);
+
+        {
+            let (mut state, ops) = harness.state();
+            state.start(Position::Left, enter, ops).unwrap();
+        }
+        assert_eq!(harness.current_pos, Some(Position::Left));
+        assert_eq!(harness.rearm_pos, None);
+        assert!(harness.cursor_hidden);
+        assert!(harness.cursor_disassociated);
+        assert_eq!(harness.ops.warps.len(), 1);
+        assert_eq!(harness.ops.disassociates, 1);
+        assert_eq!(harness.ops.hides, 1);
+
+        // Captured motion events must not issue additional cursor warps.
+        for _ in 0..10 {
+            let (mut state, ops) = harness.state();
+            assert_eq!(state.on_motion(true, ops).unwrap(), Some(Position::Left));
+        }
+        assert_eq!(harness.ops.warps.len(), 1);
+        assert!(harness.cursor_disassociated);
+        assert!(harness.cursor_hidden);
+
+        // Release reassociates and shows the cursor and arms the released edge.
+        {
+            let (mut state, ops) = harness.state();
+            state.release(ops).unwrap();
+        }
+        assert_eq!(harness.current_pos, None);
+        assert_eq!(harness.rearm_pos, Some(Position::Left));
+        assert!(!harness.cursor_hidden);
+        assert!(!harness.cursor_disassociated);
+        assert_eq!(harness.ops.reassociates, 1);
+        assert_eq!(harness.ops.shows, 1);
+    }
+
+    #[test]
+    fn start_rolls_back_disassociation_when_hide_fails() {
+        let mut harness = LifecycleHarness::default();
+        harness.ops.fail_hide = true;
+
+        {
+            let (mut state, ops) = harness.state();
+            assert!(
+                state
+                    .start(Position::Right, CGPoint::new(1919.0, 200.0), ops)
+                    .is_err()
+            );
+        }
+        assert_eq!(harness.current_pos, None);
+        assert!(!harness.cursor_hidden);
+        assert!(!harness.cursor_disassociated);
+        assert_eq!(harness.ops.disassociates, 1);
+        assert_eq!(harness.ops.reassociates, 1);
+    }
+
+    #[test]
+    fn destroy_restores_cursor_only_for_active_position() {
+        let mut harness = LifecycleHarness::default();
+        {
+            let (mut state, ops) = harness.state();
+            state
+                .start(Position::Right, CGPoint::new(1919.0, 400.0), ops)
+                .unwrap();
+        }
+
+        // Destroying an inactive edge leaves active capture intact.
+        {
+            let (mut state, ops) = harness.state();
+            state.destroy(Position::Left, ops).unwrap();
+        }
+        assert_eq!(harness.current_pos, Some(Position::Right));
+        assert!(harness.cursor_disassociated);
+        assert!(harness.cursor_hidden);
+
+        // Destroying the active edge restores cursor association and visibility.
+        {
+            let (mut state, ops) = harness.state();
+            state.destroy(Position::Right, ops).unwrap();
+        }
+        assert_eq!(harness.current_pos, None);
+        assert_eq!(harness.rearm_pos, None);
+        assert!(!harness.cursor_disassociated);
+        assert!(!harness.cursor_hidden);
+        assert_eq!(harness.ops.reassociates, 1);
+        assert_eq!(harness.ops.shows, 1);
+    }
+
+    #[test]
+    fn resume_rolls_back_on_hide_or_queue_failure() {
+        let mut harness = LifecycleHarness {
+            rearm_pos: Some(Position::Top),
+            ops: MockCursorOps {
+                fail_hide: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        {
+            let (mut state, ops) = harness.state();
+            assert!(state.resume(Position::Top, ops, || Ok(())).is_err());
+        }
+        assert_eq!(harness.current_pos, None);
+        assert_eq!(harness.rearm_pos, Some(Position::Top));
+        assert!(!harness.cursor_disassociated);
+        assert!(!harness.cursor_hidden);
+        assert_eq!(harness.ops.disassociates, 1);
+        assert_eq!(harness.ops.reassociates, 1);
+
+        harness.ops.fail_hide = false;
+        {
+            let (mut state, ops) = harness.state();
+            assert!(matches!(
+                state.resume(Position::Top, ops, || Err(
+                    CaptureError::CriticalQueueOverflow
+                )),
+                Err(CaptureError::CriticalQueueOverflow)
+            ));
+        }
+        assert_eq!(harness.current_pos, None);
+        assert_eq!(harness.rearm_pos, Some(Position::Top));
+        assert!(!harness.cursor_disassociated);
+        assert!(!harness.cursor_hidden);
+        assert_eq!(harness.ops.disassociates, 2);
+        assert_eq!(harness.ops.reassociates, 2);
+        assert_eq!(harness.ops.hides, 1);
+        assert_eq!(harness.ops.shows, 1);
+
+        // Successful resume re-decouples and hides the cursor without warping.
+        {
+            let (mut state, ops) = harness.state();
+            state.resume(Position::Top, ops, || Ok(())).unwrap();
+        }
+        assert_eq!(harness.current_pos, Some(Position::Top));
+        assert_eq!(harness.rearm_pos, None);
+        assert!(harness.cursor_disassociated);
+        assert!(harness.cursor_hidden);
+        assert!(harness.ops.warps.is_empty());
+        assert_eq!(harness.ops.disassociates, 3);
+        assert_eq!(harness.ops.hides, 2);
+    }
+
+    #[test]
+    fn tap_disable_and_geometry_invalidation_restore_cursor() {
+        let mut harness = LifecycleHarness::default();
+        {
+            let (mut state, ops) = harness.state();
+            state
+                .start(Position::Bottom, CGPoint::new(500.0, 1079.0), ops)
+                .unwrap();
+            state.disable_tap(ops).unwrap();
+        }
+        assert_eq!(harness.current_pos, None);
+        assert_eq!(harness.rearm_pos, None);
+        assert!(!harness.cursor_disassociated);
+        assert!(!harness.cursor_hidden);
+        assert_eq!(harness.ops.reassociates, 1);
+        assert_eq!(harness.ops.shows, 1);
+
+        {
+            let (mut state, ops) = harness.state();
+            state
+                .start(Position::Left, CGPoint::new(1.0, 300.0), ops)
+                .unwrap();
+            assert_eq!(state.on_motion(false, ops).unwrap(), None);
+        }
+        assert_eq!(harness.current_pos, None);
+        assert!(!harness.cursor_disassociated);
+        assert!(!harness.cursor_hidden);
+        assert_eq!(harness.ops.reassociates, 2);
+        assert_eq!(harness.ops.shows, 2);
     }
 }
 
