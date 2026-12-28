@@ -12,6 +12,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{
+    sync::{mpsc, oneshot},
     task::{JoinHandle, spawn_local},
     time::timeout,
 };
@@ -35,7 +36,18 @@ pub enum ListenerCreationError {
 }
 
 type ArcConn = Arc<dyn Conn + Send + Sync>;
+type ConnectionMap = Rc<RefCell<HashMap<SocketAddr, IncomingConnection>>>;
 const LISTENER_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+pub(crate) const LISTENER_SEND_QUEUE_CAPACITY: usize = 32;
+#[cfg(not(test))]
+const LISTENER_SEND_QUEUE_CAPACITY: usize = 32;
+
+struct OutboundFrame {
+    buf: [u8; MAX_EVENT_SIZE],
+    len: usize,
+    ack: Option<oneshot::Sender<bool>>,
+}
 
 pub(crate) enum ListenEvent {
     Msg {
@@ -62,36 +74,126 @@ pub(crate) struct LanMouseListener {
     listen_tx: Sender<ListenEvent>,
     listen_task: JoinHandle<()>,
     shutdown: CancellationToken,
-    conns: Rc<RefCell<HashMap<SocketAddr, IncomingConnection>>>,
+    conns: ConnectionMap,
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
+    #[cfg(test)]
+    next_test_connection_id: std::cell::Cell<u64>,
 }
 
 struct IncomingConnection {
     id: u64,
     conn: ArcConn,
     fingerprint: String,
+    tx: mpsc::Sender<OutboundFrame>,
     reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
     cancellation: CancellationToken,
 }
 
 impl Drop for IncomingConnection {
     fn drop(&mut self) {
-        self.cancellation.cancel();
-        self.reader.abort();
+        self.cancel();
     }
 }
 
 impl IncomingConnection {
-    async fn close(mut self) {
+    fn cancel(&self) {
         self.cancellation.cancel();
         self.reader.abort();
+        self.writer.abort();
+    }
+
+    async fn close(mut self) {
+        self.cancel();
         let _ = (&mut self.reader).await;
+        let _ = (&mut self.writer).await;
         match timeout(LISTENER_SEND_TIMEOUT, self.conn.close()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "Incoming DTLS close failed"),
             Err(_) => tracing::warn!("Incoming DTLS close timed out"),
         }
+    }
+}
+
+fn register_connection(
+    conns: &ConnectionMap,
+    listen_tx: &Sender<ListenEvent>,
+    addr: SocketAddr,
+    connection_id: u64,
+    conn: ArcConn,
+    fingerprint: String,
+) -> bool {
+    let cancellation = CancellationToken::new();
+    let (tx, rx) = mpsc::channel(LISTENER_SEND_QUEUE_CAPACITY);
+    let reader = spawn_local(read_loop(
+        addr,
+        connection_id,
+        conn.clone(),
+        conns.clone(),
+        listen_tx.clone(),
+        cancellation.clone(),
+    ));
+    let writer = spawn_local(write_loop(
+        addr,
+        connection_id,
+        conn.clone(),
+        rx,
+        conns.clone(),
+        listen_tx.clone(),
+        cancellation.clone(),
+    ));
+    let previous = conns.borrow_mut().insert(
+        addr,
+        IncomingConnection {
+            id: connection_id,
+            conn,
+            fingerprint: fingerprint.clone(),
+            tx,
+            reader,
+            writer,
+            cancellation,
+        },
+    );
+    if let Some(previous) = previous {
+        previous.cancellation.cancel();
+        spawn_local(previous.close());
+    }
+    listen_tx
+        .send(ListenEvent::Accept {
+            addr,
+            fingerprint,
+            connection_id,
+        })
+        .is_ok()
+}
+
+fn disconnect_connection(
+    conns: &ConnectionMap,
+    listen_tx: &Sender<ListenEvent>,
+    addr: SocketAddr,
+    connection_id: u64,
+) {
+    let connection = {
+        let mut conns = conns.borrow_mut();
+        if conns
+            .get(&addr)
+            .is_none_or(|connection| connection.id != connection_id)
+        {
+            return;
+        }
+        conns.remove(&addr)
+    };
+    if let Some(connection) = connection {
+        let connection_id = connection.id;
+        connection.cancellation.cancel();
+        spawn_local(connection.close());
+        // Explicit removal must still publish the lifecycle event. It is
+        // accepted only while no replacement occupies this address.
+        let _ = listen_tx.send(ListenEvent::Disconnected {
+            addr,
+            connection_id,
+        });
     }
 }
 
@@ -178,20 +280,15 @@ impl LanMouseListener {
                                 let fingerprint = crypto::generate_fingerprint(cert);
                                 next_connection_id = next_connection_id.checked_add(1).expect("connection identity exhausted");
                                 let connection_id = next_connection_id;
-                                let cancellation = CancellationToken::new();
-                                let reader = spawn_local(read_loop(addr, connection_id, conn.clone(), listen_tx.clone(), cancellation.clone()));
-                                let previous = conns_clone.borrow_mut().insert(addr, IncomingConnection {
-                                    id: connection_id,
+                                if !register_connection(
+                                    &conns_clone,
+                                    &listen_tx,
+                                    addr,
+                                    connection_id,
                                     conn,
-                                    fingerprint: fingerprint.clone(),
-                                    reader,
-                                    cancellation,
-                                });
-                                if listen_tx.send(ListenEvent::Accept { addr, fingerprint, connection_id }).is_err() {
+                                    fingerprint,
+                                ) {
                                     break;
-                                }
-                                if let Some(previous) = previous {
-                                    previous.close().await;
                                 }
                             },
                             Err(e) => {
@@ -250,6 +347,8 @@ impl LanMouseListener {
             shutdown,
             port_changed,
             request_port_change,
+            #[cfg(test)]
+            next_test_connection_id: std::cell::Cell::new(0),
         })
     }
 
@@ -271,63 +370,89 @@ impl LanMouseListener {
         self.listen_tx.close();
     }
 
-    pub(crate) async fn reply(&self, addr: SocketAddr, event: ProtoEvent) -> bool {
+    pub(crate) fn reply(&self, addr: SocketAddr, event: ProtoEvent) -> bool {
         log::trace!("reply {event} >=>=>=>=>=> {addr}");
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        let conn = self
-            .conns
-            .borrow()
-            .get(&addr)
-            .map(|connection| (connection.id, connection.conn.clone()));
-        if let Some((connection_id, conn)) = conn {
-            match timeout(LISTENER_SEND_TIMEOUT, conn.send(&buf[..len])).await {
-                Ok(Ok(_)) => return true,
-                Ok(Err(error)) => log::warn!("reply to {addr} failed: {error}"),
-                Err(_) => log::warn!("reply to {addr} timed out"),
-            }
-            self.disconnect(addr, connection_id).await;
-        }
-        false
-    }
-
-    pub(crate) async fn disconnect(&self, addr: SocketAddr, connection_id: u64) {
-        let connection = {
-            let mut conns = self.conns.borrow_mut();
-            if conns
-                .get(&addr)
-                .is_none_or(|connection| connection.id != connection_id)
-            {
-                return;
-            }
-            conns.remove(&addr)
+        let result = {
+            let conns = self.conns.borrow();
+            conns.get(&addr).map(|connection| {
+                let frame = OutboundFrame {
+                    buf,
+                    len,
+                    ack: None,
+                };
+                (connection.id, connection.tx.try_send(frame))
+            })
         };
-        if let Some(connection) = connection {
-            let connection_id = connection.id;
-            connection.close().await;
-            // Explicit removal must still publish the lifecycle event. It is
-            // accepted only while no replacement occupies this address.
-            let _ = self.listen_tx.send(ListenEvent::Disconnected {
-                addr,
-                connection_id,
-            });
+        match result {
+            Some((_, Ok(()))) => true,
+            Some((connection_id, Err(error))) => {
+                log::warn!("reply to {addr} failed: {error}");
+                self.disconnect(addr, connection_id);
+                false
+            }
+            None => false,
         }
     }
 
-    pub(crate) async fn broadcast(&self, event: ProtoEvent) {
+    pub(crate) fn reply_with_ack(
+        &self,
+        addr: SocketAddr,
+        connection_id: u64,
+        event: ProtoEvent,
+    ) -> oneshot::Receiver<bool> {
+        log::trace!("reply {event} >=>=>=>=>=> {addr}");
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        let conns = self
-            .conns
-            .borrow()
-            .iter()
-            .map(|(&addr, connection)| (addr, connection.id, connection.conn.clone()))
-            .collect::<Vec<_>>();
-        for (addr, connection_id, conn) in conns {
-            match timeout(LISTENER_SEND_TIMEOUT, conn.send(&buf[..len])).await {
-                Ok(Ok(_)) => continue,
-                Ok(Err(error)) => log::warn!("readiness broadcast failed: {error}"),
-                Err(_) => log::warn!("readiness broadcast timed out"),
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let result = {
+            let conns = self.conns.borrow();
+            conns
+                .get(&addr)
+                .filter(|connection| connection.id == connection_id)
+                .map(|connection| {
+                    let frame = OutboundFrame {
+                        buf,
+                        len,
+                        ack: Some(ack_tx),
+                    };
+                    connection.tx.try_send(frame)
+                })
+        };
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                log::warn!("reply to {addr} failed: {error}");
+                self.disconnect(addr, connection_id);
             }
-            self.disconnect(addr, connection_id).await;
+            None => {}
+        }
+        ack_rx
+    }
+
+    pub(crate) fn disconnect(&self, addr: SocketAddr, connection_id: u64) {
+        disconnect_connection(&self.conns, &self.listen_tx, addr, connection_id);
+    }
+
+    pub(crate) fn broadcast(&self, event: ProtoEvent) {
+        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+        let failed = {
+            let conns = self.conns.borrow();
+            let mut failed = Vec::new();
+            for (&addr, connection) in conns.iter() {
+                let frame = OutboundFrame {
+                    buf,
+                    len,
+                    ack: None,
+                };
+                if let Err(error) = connection.tx.try_send(frame) {
+                    log::warn!("readiness broadcast to {addr} failed: {error}");
+                    failed.push((addr, connection.id));
+                }
+            }
+            failed
+        };
+        for (addr, connection_id) in failed {
+            self.disconnect(addr, connection_id);
         }
     }
 
@@ -400,9 +525,63 @@ impl Stream for LanMouseListener {
 impl Drop for LanMouseListener {
     fn drop(&mut self) {
         self.shutdown.cancel();
+        self.listen_task.abort();
         for connection in self.conns.borrow().values() {
-            connection.cancellation.cancel();
-            connection.reader.abort();
+            connection.cancel();
+        }
+    }
+}
+
+async fn write_loop(
+    addr: SocketAddr,
+    connection_id: u64,
+    conn: ArcConn,
+    mut rx: mpsc::Receiver<OutboundFrame>,
+    conns: ConnectionMap,
+    listen_tx: Sender<ListenEvent>,
+    cancellation: CancellationToken,
+) {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return,
+            frame = rx.recv() => match frame {
+                Some(frame) => frame,
+                None => return,
+            },
+        };
+        let send_result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                if let Some(ack) = frame.ack {
+                    let _ = ack.send(false);
+                }
+                return;
+            }
+            result = timeout(LISTENER_SEND_TIMEOUT, conn.send(&frame.buf[..frame.len])) => result,
+        };
+        match send_result {
+            Ok(Ok(_)) => {
+                if let Some(ack) = frame.ack {
+                    let _ = ack.send(true);
+                }
+            }
+            Ok(Err(error)) => {
+                log::warn!("write to {addr} failed: {error}");
+                if let Some(ack) = frame.ack {
+                    let _ = ack.send(false);
+                }
+                disconnect_connection(&conns, &listen_tx, addr, connection_id);
+                return;
+            }
+            Err(_) => {
+                log::warn!("write to {addr} timed out");
+                if let Some(ack) = frame.ack {
+                    let _ = ack.send(false);
+                }
+                disconnect_connection(&conns, &listen_tx, addr, connection_id);
+                return;
+            }
         }
     }
 }
@@ -411,6 +590,7 @@ async fn read_loop(
     addr: SocketAddr,
     connection_id: u64,
     conn: ArcConn,
+    conns: ConnectionMap,
     dtls_tx: Sender<ListenEvent>,
     cancellation: CancellationToken,
 ) {
@@ -452,8 +632,581 @@ async fn read_loop(
         }
     }
     log::info!("dtls client disconnected {addr:?}");
-    let _ = dtls_tx.send(ListenEvent::Disconnected {
-        addr,
-        connection_id,
-    });
+    disconnect_connection(&conns, &dtls_tx, addr, connection_id);
+}
+
+#[cfg(test)]
+impl LanMouseListener {
+    pub(crate) fn new_for_test() -> Self {
+        let (listen_tx, listen_rx) = channel();
+        let (request_port_change, _request_port_change_rx) = channel();
+        let (_port_changed_tx, port_changed) = channel();
+        let conns: ConnectionMap = Rc::new(RefCell::new(HashMap::new()));
+        let shutdown = CancellationToken::new();
+        let listen_task = {
+            let conns = conns.clone();
+            let shutdown = shutdown.clone();
+            spawn_local(async move {
+                shutdown.cancelled().await;
+                let connections = std::mem::take(&mut *conns.borrow_mut());
+                for (_, connection) in connections {
+                    connection.close().await;
+                }
+            })
+        };
+        Self {
+            listen_rx,
+            listen_tx,
+            listen_task,
+            shutdown,
+            conns,
+            request_port_change,
+            port_changed,
+            next_test_connection_id: std::cell::Cell::new(0),
+        }
+    }
+
+    pub(crate) fn insert_test_connection(
+        &self,
+        addr: SocketAddr,
+        conn: ArcConn,
+        fingerprint: String,
+    ) -> u64 {
+        let next = self
+            .next_test_connection_id
+            .get()
+            .checked_add(1)
+            .expect("connection identity exhausted");
+        self.next_test_connection_id.set(next);
+        register_connection(&self.conns, &self.listen_tx, addr, next, conn, fingerprint);
+        next
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::{any::Any, future::Future, pin::Pin};
+    use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc as tokio_mpsc};
+
+    #[derive(Clone)]
+    pub(crate) enum SendBehavior {
+        Immediate,
+        StallForever,
+        FailOnAck,
+        GateOnAck {
+            entered: Arc<Notify>,
+            release: Arc<AsyncMutex<Option<oneshot::Receiver<bool>>>>,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum CloseBehavior {
+        Immediate,
+        StallForever,
+    }
+
+    pub(crate) struct MockConn {
+        addr: SocketAddr,
+        inbound_rx: AsyncMutex<tokio_mpsc::UnboundedReceiver<Vec<u8>>>,
+        outbound_tx: tokio_mpsc::UnboundedSender<ProtoEvent>,
+        send_behavior: SendBehavior,
+        close_behavior: CloseBehavior,
+    }
+
+    pub(crate) struct MockPeerHandle {
+        pub(crate) inbound_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
+        pub(crate) outbound_rx: tokio_mpsc::UnboundedReceiver<ProtoEvent>,
+    }
+
+    impl MockPeerHandle {
+        pub(crate) fn send_to_listener(&self, event: ProtoEvent) {
+            let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+            self.inbound_tx
+                .send(buf[..len].to_vec())
+                .expect("mock inbound channel closed");
+        }
+
+        pub(crate) async fn recv_from_listener(&mut self) -> ProtoEvent {
+            self.outbound_rx
+                .recv()
+                .await
+                .expect("mock outbound channel closed")
+        }
+    }
+
+    impl MockConn {
+        pub(crate) fn pair(
+            addr: SocketAddr,
+            send_behavior: SendBehavior,
+            close_behavior: CloseBehavior,
+        ) -> (ArcConn, MockPeerHandle) {
+            let (inbound_tx, inbound_rx) = tokio_mpsc::unbounded_channel();
+            let (outbound_tx, outbound_rx) = tokio_mpsc::unbounded_channel();
+            let conn = Arc::new(Self {
+                addr,
+                inbound_rx: AsyncMutex::new(inbound_rx),
+                outbound_tx,
+                send_behavior,
+                close_behavior,
+            });
+            (
+                conn,
+                MockPeerHandle {
+                    inbound_tx,
+                    outbound_rx,
+                },
+            )
+        }
+    }
+
+    fn closed_error() -> Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "mock closed").into()
+    }
+
+    impl Conn for MockConn {
+        fn connect<'life0, 'async_trait>(
+            &'life0 self,
+            _addr: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = webrtc_util::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            buf: &'life1 mut [u8],
+        ) -> Pin<Box<dyn Future<Output = webrtc_util::Result<usize>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let mut rx = self.inbound_rx.lock().await;
+                match rx.recv().await {
+                    Some(bytes) => {
+                        let len = bytes.len().min(buf.len());
+                        buf[..len].copy_from_slice(&bytes[..len]);
+                        Ok(len)
+                    }
+                    None => Err(closed_error()),
+                }
+            })
+        }
+
+        fn recv_from<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            buf: &'life1 mut [u8],
+        ) -> Pin<
+            Box<
+                dyn Future<Output = webrtc_util::Result<(usize, SocketAddr)>> + Send + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let len = self.recv(buf).await?;
+                Ok((len, self.addr))
+            })
+        }
+
+        fn send<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            buf: &'life1 [u8],
+        ) -> Pin<Box<dyn Future<Output = webrtc_util::Result<usize>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let bytes = buf.to_vec();
+            Box::pin(async move {
+                let parsed = ProtoEvent::try_from(bytes.as_slice()).ok();
+                match &self.send_behavior {
+                    SendBehavior::Immediate => {}
+                    SendBehavior::StallForever => {
+                        std::future::pending::<()>().await;
+                    }
+                    SendBehavior::FailOnAck => {
+                        if matches!(parsed, Some(ProtoEvent::Ack { .. })) {
+                            return Err(closed_error());
+                        }
+                    }
+                    SendBehavior::GateOnAck { entered, release } => {
+                        if matches!(parsed, Some(ProtoEvent::Ack { .. })) {
+                            entered.notify_one();
+                            let rx = release.lock().await.take();
+                            if let Some(rx) = rx {
+                                if !rx.await.unwrap_or(false) {
+                                    return Err(closed_error());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(event) = parsed {
+                    let _ = self.outbound_tx.send(event);
+                }
+                Ok(bytes.len())
+            })
+        }
+
+        fn send_to<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            buf: &'life1 [u8],
+            _target: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = webrtc_util::Result<usize>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.send(buf)
+        }
+
+        fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+            Ok(self.addr)
+        }
+
+        fn remote_addr(&self) -> Option<SocketAddr> {
+            Some(self.addr)
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = webrtc_util::Result<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                match self.close_behavior {
+                    CloseBehavior::Immediate => Ok(()),
+                    CloseBehavior::StallForever => {
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                }
+            })
+        }
+
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::{Event, PointerEvent};
+    use lan_mouse_proto::Ownership;
+    use std::time::Instant;
+    use test_support::{CloseBehavior, MockConn, SendBehavior};
+    use tokio::task::LocalSet;
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unresponsive_peer_does_not_stall_healthy_peer_input() {
+        LocalSet::new()
+            .run_until(async {
+                let mut listener = LanMouseListener::new_for_test();
+                let peer_a = addr(5001);
+                let peer_b = addr(5002);
+
+                let (conn_a, _handle_a) = MockConn::pair(
+                    peer_a,
+                    SendBehavior::StallForever,
+                    CloseBehavior::StallForever,
+                );
+                let (conn_b, mut handle_b) =
+                    MockConn::pair(peer_b, SendBehavior::Immediate, CloseBehavior::Immediate);
+
+                let id_a = listener.insert_test_connection(peer_a, conn_a, "fp-a".into());
+                let id_b = listener.insert_test_connection(peer_b, conn_b, "fp-b".into());
+                assert!(matches!(
+                    listener.next().await,
+                    Some(ListenEvent::Accept { addr, connection_id, .. }) if addr == peer_a && connection_id == id_a
+                ));
+                assert!(matches!(
+                    listener.next().await,
+                    Some(ListenEvent::Accept { addr, connection_id, .. }) if addr == peer_b && connection_id == id_b
+                ));
+
+                let start = Instant::now();
+                listener.broadcast(ProtoEvent::Readiness {
+                    keyboard_ready: true,
+                    pointer_ready: true,
+                    session_epoch: 1,
+                });
+                assert!(listener.reply(peer_a, ProtoEvent::Pong(true)));
+
+                let input = ProtoEvent::Input {
+                    event: Event::Pointer(PointerEvent::Motion {
+                        time: 1,
+                        dx: 4.0,
+                        dy: -2.0,
+                    }),
+                    ownership: Ownership {
+                        source_epoch: 1,
+                        receiver_epoch: 1,
+                        lease_epoch: 1,
+                    },
+                };
+                handle_b.send_to_listener(input);
+
+                let received = timeout(Duration::from_millis(100), listener.next())
+                    .await
+                    .expect("healthy peer input timed out");
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(10),
+                    "healthy peer input was delayed by {elapsed:?}"
+                );
+                assert!(matches!(
+                    received,
+                    Some(ListenEvent::Msg { addr, connection_id, event })
+                        if addr == peer_b && connection_id == id_b && event == input
+                ));
+                assert!(matches!(
+                    timeout(Duration::from_millis(50), handle_b.recv_from_listener())
+                        .await
+                        .expect("healthy peer did not receive broadcast"),
+                    ProtoEvent::Readiness {
+                        keyboard_ready: true,
+                        pointer_ready: true,
+                        session_epoch: 1
+                    }
+                ));
+
+                // Peer A disconnects asynchronously after its send timeout.
+                let disconnected = timeout(Duration::from_secs(2), listener.next())
+                    .await
+                    .expect("stalled peer did not disconnect");
+                assert!(matches!(
+                    disconnected,
+                    Some(ListenEvent::Disconnected { addr, connection_id })
+                        if addr == peer_a && connection_id == id_a
+                ));
+                assert!(!listener.is_current(peer_a, id_a));
+                assert!(listener.is_current(peer_b, id_b));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn broadcast_is_non_blocking_with_multiple_unresponsive_peers() {
+        LocalSet::new()
+            .run_until(async {
+                let mut listener = LanMouseListener::new_for_test();
+                let peer_a = addr(5011);
+                let peer_b = addr(5012);
+                let peer_c = addr(5013);
+
+                let (conn_a, _handle_a) = MockConn::pair(
+                    peer_a,
+                    SendBehavior::StallForever,
+                    CloseBehavior::StallForever,
+                );
+                let (conn_b, _handle_b) = MockConn::pair(
+                    peer_b,
+                    SendBehavior::StallForever,
+                    CloseBehavior::StallForever,
+                );
+                let (conn_c, mut handle_c) =
+                    MockConn::pair(peer_c, SendBehavior::Immediate, CloseBehavior::Immediate);
+
+                listener.insert_test_connection(peer_a, conn_a, "fp-a".into());
+                listener.insert_test_connection(peer_b, conn_b, "fp-b".into());
+                listener.insert_test_connection(peer_c, conn_c, "fp-c".into());
+                for _ in 0..3 {
+                    assert!(matches!(
+                        listener.next().await,
+                        Some(ListenEvent::Accept { .. })
+                    ));
+                }
+
+                let readiness = ProtoEvent::Readiness {
+                    keyboard_ready: true,
+                    pointer_ready: false,
+                    session_epoch: 42,
+                };
+                let start = Instant::now();
+                listener.broadcast(readiness);
+                let broadcast_elapsed = start.elapsed();
+                assert!(
+                    broadcast_elapsed < Duration::from_millis(50),
+                    "broadcast blocked for {broadcast_elapsed:?}"
+                );
+
+                let delivered = timeout(Duration::from_millis(50), handle_c.recv_from_listener())
+                    .await
+                    .expect("healthy peer did not receive broadcast immediately");
+                assert_eq!(delivered, readiness);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reply_preserves_fifo_order_and_queue_overflow_disconnects_stalled_peer() {
+        LocalSet::new()
+            .run_until(async {
+                let mut listener = LanMouseListener::new_for_test();
+                let healthy = addr(5021);
+                let stalled = addr(5022);
+
+                let (healthy_conn, mut healthy_handle) =
+                    MockConn::pair(healthy, SendBehavior::Immediate, CloseBehavior::Immediate);
+                let (stalled_conn, _stalled_handle) = MockConn::pair(
+                    stalled,
+                    SendBehavior::StallForever,
+                    CloseBehavior::StallForever,
+                );
+
+                let healthy_id =
+                    listener.insert_test_connection(healthy, healthy_conn, "fp-h".into());
+                let stalled_id =
+                    listener.insert_test_connection(stalled, stalled_conn, "fp-s".into());
+                for _ in 0..2 {
+                    assert!(matches!(
+                        listener.next().await,
+                        Some(ListenEvent::Accept { .. })
+                    ));
+                }
+
+                // Back-to-back replies to a healthy peer arrive in exact FIFO order.
+                let expected = [
+                    ProtoEvent::Pong(true),
+                    ProtoEvent::Readiness {
+                        keyboard_ready: true,
+                        pointer_ready: true,
+                        session_epoch: 7,
+                    },
+                    ProtoEvent::Hello { commit: [1; 8] },
+                    ProtoEvent::ReleaseRequest {
+                        ownership: Ownership {
+                            source_epoch: 2,
+                            receiver_epoch: 7,
+                            lease_epoch: 3,
+                        },
+                        release_epoch: 9,
+                    },
+                ];
+                for event in expected {
+                    assert!(listener.reply(healthy, event));
+                }
+                for event in expected {
+                    let received = timeout(
+                        Duration::from_millis(50),
+                        healthy_handle.recv_from_listener(),
+                    )
+                    .await
+                    .expect("healthy peer missed FIFO frame");
+                    assert_eq!(received, event);
+                }
+
+                // Overflowing the stalled peer's bounded queue triggers disconnect without blocking.
+                let start = Instant::now();
+                let mut overflowed = false;
+                for _ in 0..(LISTENER_SEND_QUEUE_CAPACITY + 2) {
+                    if !listener.reply(stalled, ProtoEvent::Pong(true)) {
+                        overflowed = true;
+                        break;
+                    }
+                }
+                assert!(overflowed, "bounded send queue did not overflow");
+                assert!(
+                    start.elapsed() < Duration::from_millis(50),
+                    "overflow disconnect blocked"
+                );
+                assert!(!listener.is_current(stalled, stalled_id));
+                assert!(listener.is_current(healthy, healthy_id));
+
+                let event = timeout(Duration::from_millis(50), listener.next())
+                    .await
+                    .expect("missing disconnect after queue overflow");
+                assert!(matches!(
+                    event,
+                    Some(ListenEvent::Disconnected { addr, connection_id })
+                        if addr == stalled && connection_id == stalled_id
+                ));
+
+                // Healthy peer still receives frames immediately.
+                assert!(listener.reply(healthy, ProtoEvent::Pong(false)));
+                assert_eq!(
+                    timeout(
+                        Duration::from_millis(50),
+                        healthy_handle.recv_from_listener()
+                    )
+                    .await
+                    .expect("healthy peer stalled after overflow"),
+                    ProtoEvent::Pong(false)
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn accept_replacement_fences_old_connection_disconnect() {
+        LocalSet::new()
+            .run_until(async {
+                let mut listener = LanMouseListener::new_for_test();
+                let peer = addr(5031);
+
+                let (old_conn, _old_handle) = MockConn::pair(
+                    peer,
+                    SendBehavior::StallForever,
+                    CloseBehavior::StallForever,
+                );
+                let old_id = listener.insert_test_connection(peer, old_conn, "fp-old".into());
+                assert!(matches!(
+                    listener.next().await,
+                    Some(ListenEvent::Accept { connection_id, .. }) if connection_id == old_id
+                ));
+                assert!(listener.reply(peer, ProtoEvent::Pong(true)));
+                tokio::task::yield_now().await;
+
+                let (new_conn, mut new_handle) =
+                    MockConn::pair(peer, SendBehavior::Immediate, CloseBehavior::Immediate);
+                let start = Instant::now();
+                let new_id = listener.insert_test_connection(peer, new_conn, "fp-new".into());
+                assert!(
+                    start.elapsed() < Duration::from_millis(50),
+                    "Accept replacement blocked closing old connection"
+                );
+                assert!(matches!(
+                    listener.next().await,
+                    Some(ListenEvent::Accept { connection_id, .. }) if connection_id == new_id
+                ));
+                assert!(!listener.is_current(peer, old_id));
+                assert!(listener.is_current(peer, new_id));
+
+                assert!(listener.reply(peer, ProtoEvent::Pong(true)));
+                assert_eq!(
+                    timeout(Duration::from_millis(50), new_handle.recv_from_listener())
+                        .await
+                        .expect("replacement peer did not receive reply"),
+                    ProtoEvent::Pong(true)
+                );
+
+                // Even after the old connection's close timeout, the replacement stays current.
+                let late_event = timeout(Duration::from_millis(1200), listener.next()).await;
+                assert!(
+                    late_event.is_err(),
+                    "unexpected event for fenced old connection"
+                );
+                assert!(listener.is_current(peer, new_id));
+            })
+            .await;
+    }
 }

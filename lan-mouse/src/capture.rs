@@ -49,6 +49,45 @@ impl CaptureReleaseHandle {
         }
         result.await.unwrap_or(false)
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(native_released: bool) -> Self {
+        let (request_tx, request_rx) = channel();
+        drop(request_rx);
+        Self {
+            gate: Rc::new(RefCell::new(CaptureGate::default())),
+            request_tx,
+            native_released: Rc::new(Cell::new(native_released)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_controlled() -> (Self, TestCaptureReleaseControl) {
+        let (request_tx, request_rx) = channel();
+        (
+            Self {
+                gate: Rc::new(RefCell::new(CaptureGate::default())),
+                request_tx,
+                native_released: Rc::new(Cell::new(false)),
+            },
+            TestCaptureReleaseControl { request_rx },
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestCaptureReleaseControl {
+    request_rx: Receiver<CaptureRequest>,
+}
+
+#[cfg(test)]
+impl TestCaptureReleaseControl {
+    pub(crate) async fn next_release(&mut self) -> oneshot::Sender<bool> {
+        match self.request_rx.recv().await {
+            Some(CaptureRequest::Release(Some(completion))) => completion,
+            _ => panic!("expected release request with completion channel"),
+        }
+    }
 }
 
 pub(crate) enum ICaptureEvent {
@@ -965,9 +1004,9 @@ impl<T> DropGuard<T> {
 
 impl<T> Drop for DropGuard<T> {
     fn drop(&mut self) {
-        self.tx
-            .send(self.on_drop.take().expect("item"))
-            .expect("channel closed");
+        if let Some(item) = self.on_drop.take() {
+            let _ = self.tx.send(item);
+        }
     }
 }
 
@@ -1137,5 +1176,14 @@ mod tests {
 
         let (authorized, ()) = futures::join!(request, decision);
         assert!(!authorized);
+    }
+
+    #[tokio::test]
+    async fn drop_guard_does_not_panic_when_receiver_is_closed() {
+        let (tx, mut rx) = channel();
+        let guard = DropGuard::new(tx, "started", "stopped");
+        assert_eq!(rx.recv().await, Some("started"));
+        drop(rx);
+        drop(guard);
     }
 }

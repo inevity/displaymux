@@ -1,9 +1,7 @@
 use super::{Emulation, EmulationHandle, error::EmulationError};
 use bitflags::bitflags;
-use core_graphics::base::CGFloat;
-use core_graphics::display::{
-    CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
-};
+use core_graphics::base::{CGError, CGFloat, kCGErrorSuccess};
+use core_graphics::display::{CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGPoint};
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
     ScrollEventUnit,
@@ -16,9 +14,11 @@ use input_event::{
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::{
@@ -31,9 +31,127 @@ use super::error::MacOSEmulationCreationError;
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+const PERMISSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const POINTER_LOCATION_BURST_WINDOW: Duration = Duration::from_millis(50);
+
+type DisplayBounds = (CGFloat, CGFloat, CGFloat, CGFloat);
 
 fn request_repeat_stop(notify: &Notify) {
     notify.notify_one();
+}
+
+struct DisplayBoundsCache {
+    displays: Vec<(CGDirectDisplayID, DisplayBounds)>,
+    dirty: Arc<AtomicBool>,
+}
+
+impl DisplayBoundsCache {
+    fn new(displays: Vec<(CGDirectDisplayID, DisplayBounds)>, dirty: Arc<AtomicBool>) -> Self {
+        Self { displays, dirty }
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn displays(&self) -> &[(CGDirectDisplayID, DisplayBounds)] {
+        &self.displays
+    }
+
+    /// Refreshes cached display bounds when marked dirty (or still empty).
+    /// Returns `true` if a refresh was triggered due to display reconfiguration.
+    fn refresh_if_dirty<F>(&mut self, fetch_displays: F) -> bool
+    where
+        F: FnOnce() -> Option<Vec<(CGDirectDisplayID, DisplayBounds)>>,
+    {
+        let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
+        if !was_dirty && !self.displays.is_empty() {
+            return false;
+        }
+        match fetch_displays() {
+            Some(displays) if !displays.is_empty() => {
+                self.displays = displays;
+            }
+            _ => {
+                // Retry on the next motion event while retaining any prior bounds.
+                self.dirty.store(true, Ordering::Release);
+            }
+        }
+        was_dirty
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PermissionCheckCache {
+    last_verified: Rc<Cell<Option<Instant>>>,
+}
+
+impl PermissionCheckCache {
+    fn new(verified_at: Option<Instant>) -> Self {
+        Self {
+            last_verified: Rc::new(Cell::new(verified_at)),
+        }
+    }
+
+    fn ensure_permitted_at<F>(&self, now: Instant, check: F) -> Result<(), EmulationError>
+    where
+        F: FnOnce() -> bool,
+    {
+        if self
+            .last_verified
+            .get()
+            .is_some_and(|last| now.saturating_duration_since(last) < PERMISSION_CHECK_INTERVAL)
+        {
+            return Ok(());
+        }
+
+        if check() {
+            self.last_verified.set(Some(now));
+            Ok(())
+        } else {
+            self.last_verified.set(None);
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "macOS input control permission was revoked",
+            )
+            .into())
+        }
+    }
+
+    fn ensure_permitted(&self) -> Result<(), EmulationError> {
+        self.ensure_permitted_at(Instant::now(), request_input_control_permission)
+    }
+}
+
+fn resolve_pointer_location<F>(
+    last_pointer_location: &mut Option<(CGPoint, Instant)>,
+    now: Instant,
+    force_resync: bool,
+    query_location: F,
+) -> Option<CGPoint>
+where
+    F: FnOnce() -> Option<CGPoint>,
+{
+    if !force_resync {
+        if let Some((location, updated_at)) = *last_pointer_location {
+            if now.saturating_duration_since(updated_at) <= POINTER_LOCATION_BURST_WINDOW {
+                return Some(location);
+            }
+        }
+    }
+    let location = query_location()?;
+    *last_pointer_location = Some((location, now));
+    Some(location)
+}
+
+extern "C" fn display_reconfiguration_callback(_display: u32, _flags: u32, user_info: *mut c_void) {
+    if user_info.is_null() {
+        return;
+    }
+    // SAFETY: MacOSEmulation retains this Arc refcount until
+    // CGDisplayRemoveReconfigurationCallback succeeds in Drop.
+    let dirty = unsafe { &*(user_info as *const AtomicBool) };
+    dirty.store(true, Ordering::Release);
 }
 
 pub(crate) struct MacOSEmulation {
@@ -58,6 +176,14 @@ pub(crate) struct MacOSEmulation {
     notify_repeat_task: Arc<Notify>,
     /// Stable vendor:model:serial identity for the shared display.
     display_selector: Option<MacDisplaySelector>,
+    /// Cached active display rectangles invalidated by Quartz reconfiguration callbacks.
+    display_bounds_cache: DisplayBoundsCache,
+    /// Context pointer passed to `CGDisplayRegisterReconfigurationCallback`.
+    display_reconfig_user_info: Option<*mut c_void>,
+    /// Throttled TCC post-event permission check shared with key-repeat tasks.
+    permission_cache: PermissionCheckCache,
+    /// Last known cursor location and timestamp for contiguous motion bursts.
+    last_pointer_location: Option<(CGPoint, Instant)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,6 +240,7 @@ unsafe impl Send for MacOSEmulation {}
 impl MacOSEmulation {
     pub(crate) fn new(display_selector: Option<&str>) -> Result<Self, MacOSEmulationCreationError> {
         request_macos_emulation_permissions()?;
+        let permission_verified_at = Instant::now();
 
         let display_selector = display_selector
             .map(MacDisplaySelector::parse)
@@ -122,6 +249,37 @@ impl MacOSEmulation {
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
         let (error_tx, error_rx) = mpsc::unbounded_channel();
+
+        let display_bounds_dirty = Arc::new(AtomicBool::new(false));
+        let user_info = Arc::into_raw(Arc::clone(&display_bounds_dirty)) as *mut c_void;
+        let registered = unsafe {
+            CGDisplayRegisterReconfigurationCallback(display_reconfiguration_callback, user_info)
+        };
+        let display_reconfig_user_info = if registered == kCGErrorSuccess {
+            Some(user_info)
+        } else {
+            // No registration owns this pointer when registration fails.
+            unsafe {
+                drop(Arc::from_raw(user_info as *const AtomicBool));
+            }
+            tracing::warn!(
+                error = registered,
+                "Could not register display reconfiguration callback; display bounds cache will refresh on demand"
+            );
+            display_bounds_dirty.store(true, Ordering::Release);
+            None
+        };
+
+        // Populate the initial snapshot after registering the callback so no
+        // reconfiguration between snapshot and subscription can be missed.
+        let initial_displays = match fetch_active_display_bounds() {
+            Some(displays) if !displays.is_empty() => displays,
+            _ => {
+                display_bounds_dirty.store(true, Ordering::Release);
+                Vec::new()
+            }
+        };
+
         Ok(Self {
             event_source,
             pressed_buttons: HashMap::new(),
@@ -135,12 +293,24 @@ impl MacOSEmulation {
             error_tx,
             error_rx,
             display_selector,
+            display_bounds_cache: DisplayBoundsCache::new(initial_displays, display_bounds_dirty),
+            display_reconfig_user_info,
+            permission_cache: PermissionCheckCache::new(Some(permission_verified_at)),
+            last_pointer_location: None,
         })
     }
 
     fn get_mouse_location(&self) -> Option<CGPoint> {
         let event: CGEvent = CGEvent::new(self.event_source.clone()).ok()?;
         Some(event.location())
+    }
+
+    fn refresh_display_bounds_if_dirty(&mut self) -> bool {
+        if self.display_reconfig_user_info.is_none() {
+            self.display_bounds_cache.mark_dirty();
+        }
+        self.display_bounds_cache
+            .refresh_if_dirty(fetch_active_display_bounds)
     }
 
     async fn spawn_repeat_task(
@@ -152,7 +322,13 @@ impl MacOSEmulation {
         // always the last to be pressed
         self.cancel_repeat_task().await?;
         // initial key event
-        key_event(self.event_source.clone(), key, 1, self.modifier_state.get())?;
+        key_event(
+            self.event_source.clone(),
+            key,
+            1,
+            self.modifier_state.get(),
+            &self.permission_cache,
+        )?;
         // repeat task
         let event_source = self.event_source.clone();
         // A finished task may leave a cancellation permit behind. Each repeat
@@ -160,6 +336,7 @@ impl MacOSEmulation {
         let notify = Arc::new(Notify::new());
         self.notify_repeat_task = notify.clone();
         let modifiers = self.modifier_state.clone();
+        let permission_cache = self.permission_cache.clone();
         let error_tx = self.error_tx.clone();
         let repeat_task = tokio::task::spawn_local(async move {
             let stop = tokio::select! {
@@ -168,7 +345,13 @@ impl MacOSEmulation {
             };
             if !stop {
                 loop {
-                    if let Err(error) = key_event(event_source.clone(), key, 1, modifiers.get()) {
+                    if let Err(error) = key_event(
+                        event_source.clone(),
+                        key,
+                        1,
+                        modifiers.get(),
+                        &permission_cache,
+                    ) {
                         let _ = error_tx.send(error);
                         break;
                     }
@@ -212,17 +395,31 @@ impl Drop for MacOSEmulation {
         if let Some((_, _, task)) = self.repeat_task.take() {
             task.abort();
         }
+        if let Some(user_info) = self.display_reconfig_user_info.take() {
+            let removed = unsafe {
+                CGDisplayRemoveReconfigurationCallback(display_reconfiguration_callback, user_info)
+            };
+            if removed == kCGErrorSuccess {
+                // SAFETY: Quartz no longer holds this pointer; reclaim the Arc refcount.
+                unsafe {
+                    drop(Arc::from_raw(user_info as *const AtomicBool));
+                }
+            } else {
+                // Quartz may still invoke the callback; retain the Arc to avoid UAF.
+                tracing::error!(
+                    error = removed,
+                    "Could not unregister display reconfiguration callback; retaining its context"
+                );
+            }
+        }
     }
 }
 
-fn post_event(event: &CGEvent) -> Result<(), EmulationError> {
-    if !request_input_control_permission() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "macOS input control permission was revoked",
-        )
-        .into());
-    }
+fn post_event(
+    event: &CGEvent,
+    permission_cache: &PermissionCheckCache,
+) -> Result<(), EmulationError> {
+    permission_cache.ensure_permitted()?;
     event.set_integer_value_field(
         EventField::EVENT_SOURCE_USER_DATA,
         LAN_MOUSE_EVENT_SOURCE_USER_DATA,
@@ -293,6 +490,14 @@ fn request_input_control_permission() -> bool {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGDisplayRegisterReconfigurationCallback(
+        callback: extern "C" fn(u32, u32, *mut c_void),
+        user_info: *mut c_void,
+    ) -> CGError;
+    fn CGDisplayRemoveReconfigurationCallback(
+        callback: extern "C" fn(u32, u32, *mut c_void),
+        user_info: *mut c_void,
+    ) -> CGError;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -318,6 +523,7 @@ fn key_event(
     key: u16,
     state: u8,
     modifiers: XMods,
+    permission_cache: &PermissionCheckCache,
 ) -> Result<(), EmulationError> {
     let event = CGEvent::new_keyboard_event(event_source, key, state != 0)
         .map_err(|_| io::Error::other("unable to create key event"))?;
@@ -330,50 +536,56 @@ fn key_event(
         flags |= CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn;
     }
     event.set_flags(flags);
-    post_event(&event)?;
+    post_event(&event, permission_cache)?;
     log::trace!("key event: {key} {state}");
     Ok(())
 }
 
-fn modifier_event(event_source: CGEventSource, depressed: XMods) -> Result<(), EmulationError> {
+fn modifier_event(
+    event_source: CGEventSource,
+    depressed: XMods,
+    permission_cache: &PermissionCheckCache,
+) -> Result<(), EmulationError> {
     let event = CGEvent::new(event_source)
         .map_err(|_| io::Error::other("could not create modifier event"))?;
     let flags = to_cgevent_flags(depressed);
     event.set_type(CGEventType::FlagsChanged);
     event.set_flags(flags);
-    post_event(&event)?;
+    post_event(&event, permission_cache)?;
     log::trace!("modifiers updated: {depressed:?}");
     Ok(())
 }
 
-fn get_display_at_point(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
-    let mut displays: [CGDirectDisplayID; 16] = [0; 16];
-    let mut display_count: u32 = 0;
-    let rect = CGRect::new(&CGPoint::new(x, y), &CGSize::new(0.0, 0.0));
-
-    let error = unsafe {
-        CGGetDisplaysWithRect(
-            rect,
-            1,
-            displays.as_mut_ptr(),
-            &mut display_count as *mut u32,
-        )
+fn fetch_active_display_bounds() -> Option<Vec<(CGDirectDisplayID, DisplayBounds)>> {
+    let active = match CGDisplay::active_displays() {
+        Ok(displays) => displays,
+        Err(error) => {
+            log::warn!("could not list active displays: {error}");
+            return None;
+        }
     };
-
-    if error != 0 {
-        log::warn!("error getting displays at point ({x}, {y}): {error}");
-        return Option::None;
-    }
-
-    if display_count == 0 {
-        log::debug!("no displays found at point ({x}, {y})");
-        return Option::None;
-    }
-
-    displays.first().copied()
+    Some(
+        active
+            .into_iter()
+            .map(|display| (display, get_display_bounds(display)))
+            .collect(),
+    )
 }
 
-fn get_display_bounds(display: CGDirectDisplayID) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+fn find_display_at_point(
+    displays: &[(CGDirectDisplayID, DisplayBounds)],
+    x: CGFloat,
+    y: CGFloat,
+) -> Option<(CGDirectDisplayID, DisplayBounds)> {
+    displays
+        .iter()
+        .copied()
+        .find(|&(_, (min_x, min_y, max_x, max_y))| {
+            x >= min_x && x < max_x && y >= min_y && y < max_y
+        })
+}
+
+fn get_display_bounds(display: CGDirectDisplayID) -> DisplayBounds {
     unsafe {
         let bounds = CGDisplayBounds(display);
         let min_x = bounds.origin.x;
@@ -384,12 +596,13 @@ fn get_display_bounds(display: CGDirectDisplayID) -> (CGFloat, CGFloat, CGFloat,
     }
 }
 
-fn display_center(bounds: (CGFloat, CGFloat, CGFloat, CGFloat)) -> CGPoint {
+fn display_center(bounds: DisplayBounds) -> CGPoint {
     let (min_x, min_y, max_x, max_y) = bounds;
     CGPoint::new(min_x + (max_x - min_x) / 2.0, min_y + (max_y - min_y) / 2.0)
 }
 
 fn clamp_to_screen_space(
+    displays: &[(CGDirectDisplayID, DisplayBounds)],
     current_x: CGFloat,
     current_y: CGFloat,
     dx: CGFloat,
@@ -402,7 +615,7 @@ fn clamp_to_screen_space(
     //   Clamp the mouse to the current display
     // Else If the point is on a display
     //   Clamp the mouse to the new display
-    let current_display = match get_display_at_point(current_x, current_y) {
+    let (_, current_bounds) = match find_display_at_point(displays, current_x, current_y) {
         Some(display) => display,
         None => {
             log::warn!("could not get current display!");
@@ -413,12 +626,13 @@ fn clamp_to_screen_space(
     let new_x = current_x + dx;
     let new_y = current_y + dy;
 
-    let final_display = get_display_at_point(new_x, new_y).unwrap_or(current_display);
-    let (min_x, min_y, max_x, max_y) = get_display_bounds(final_display);
+    let (min_x, min_y, max_x, max_y) = find_display_at_point(displays, new_x, new_y)
+        .map(|(_, bounds)| bounds)
+        .unwrap_or(current_bounds);
 
     (
-        new_x.clamp(min_x, max_x - 1.),
-        new_y.clamp(min_y, max_y - 1.),
+        new_x.clamp(min_x, (max_x - 1.).max(min_x)),
+        new_y.clamp(min_y, (max_y - 1.).max(min_y)),
     )
 }
 
@@ -433,15 +647,31 @@ impl Emulation for MacOSEmulation {
             Event::Pointer(pointer_event) => {
                 match pointer_event {
                     PointerEvent::Motion { time: _, dx, dy } => {
-                        let mut mouse_location = match self.get_mouse_location() {
+                        let reconfigured = self.refresh_display_bounds_if_dirty();
+                        let now = Instant::now();
+                        let event_source = self.event_source.clone();
+                        let mut mouse_location = match resolve_pointer_location(
+                            &mut self.last_pointer_location,
+                            now,
+                            reconfigured,
+                            || {
+                                let event: CGEvent = CGEvent::new(event_source).ok()?;
+                                Some(event.location())
+                            },
+                        ) {
                             Some(l) => l,
                             None => {
                                 return Err(io::Error::other("could not get mouse location").into());
                             }
                         };
 
-                        let (new_mouse_x, new_mouse_y) =
-                            clamp_to_screen_space(mouse_location.x, mouse_location.y, dx, dy);
+                        let (new_mouse_x, new_mouse_y) = clamp_to_screen_space(
+                            self.display_bounds_cache.displays(),
+                            mouse_location.x,
+                            mouse_location.y,
+                            dx,
+                            dy,
+                        );
 
                         mouse_location.x = new_mouse_x;
                         mouse_location.y = new_mouse_y;
@@ -468,7 +698,8 @@ impl Emulation for MacOSEmulation {
                         };
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
                         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
-                        post_event(&event)?;
+                        post_event(&event, &self.permission_cache)?;
+                        self.last_pointer_location = Some((mouse_location, now));
                     }
                     PointerEvent::Button {
                         time: _,
@@ -524,6 +755,7 @@ impl Emulation for MacOSEmulation {
                         let location = self.get_mouse_location().ok_or_else(|| {
                             io::Error::other("could not get mouse location for button event")
                         })?;
+                        self.last_pointer_location = Some((location, Instant::now()));
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
@@ -546,7 +778,7 @@ impl Emulation for MacOSEmulation {
                                 btn_num,
                             );
                         }
-                        post_event(&event)?;
+                        post_event(&event, &self.permission_cache)?;
                         let buttons = self.pressed_buttons.entry(handle).or_default();
                         if state == 1 {
                             buttons.insert(button);
@@ -571,7 +803,7 @@ impl Emulation for MacOSEmulation {
                                 return Err(io::Error::other("scroll event creation failed").into());
                             }
                         };
-                        post_event(&event)?;
+                        post_event(&event, &self.permission_cache)?;
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         const LINES_PER_STEP: i32 = 3;
@@ -586,7 +818,7 @@ impl Emulation for MacOSEmulation {
                                 return Err(io::Error::other("scroll event creation failed").into());
                             }
                         };
-                        post_event(&event)?;
+                        post_event(&event, &self.permission_cache)?;
                     }
                 }
 
@@ -616,7 +848,11 @@ impl Emulation for MacOSEmulation {
                     self.modifiers_by_handle.insert(handle, modifiers.get());
                     self.refresh_modifiers();
                     if is_modifier {
-                        modifier_event(self.event_source.clone(), self.modifier_state.get())?;
+                        modifier_event(
+                            self.event_source.clone(),
+                            self.modifier_state.get(),
+                            &self.permission_cache,
+                        )?;
                     }
                     match state {
                         // pressed
@@ -634,6 +870,7 @@ impl Emulation for MacOSEmulation {
                                 code,
                                 0,
                                 self.modifier_state.get(),
+                                &self.permission_cache,
                             )?;
                         }
                     }
@@ -648,7 +885,11 @@ impl Emulation for MacOSEmulation {
                     set_modifiers(&modifiers, depressed, latched, locked, group);
                     self.modifiers_by_handle.insert(handle, modifiers.get());
                     self.refresh_modifiers();
-                    modifier_event(self.event_source.clone(), self.modifier_state.get())?;
+                    modifier_event(
+                        self.event_source.clone(),
+                        self.modifier_state.get(),
+                        &self.permission_cache,
+                    )?;
                 }
             },
         }
@@ -663,6 +904,7 @@ impl Emulation for MacOSEmulation {
         if !center.x.is_finite() || !center.y.is_finite() {
             return Err(io::Error::other("invalid display geometry for pointer centering").into());
         }
+        self.last_pointer_location = None;
         // Quartz moves the cursor synchronously without posting a motion event.
         // There is no queued centering effect left behind when Enter is cancelled.
         CGDisplay::warp_mouse_cursor_position(center)
@@ -676,6 +918,7 @@ impl Emulation for MacOSEmulation {
         {
             return Err(io::Error::other("pointer or display changed while centering").into());
         }
+        self.last_pointer_location = Some((observed, Instant::now()));
         Ok(())
     }
 
@@ -873,5 +1116,276 @@ mod tests {
             .await
             .expect("repeat cancellation was lost")
             .expect("repeat waiter panicked");
+    }
+
+    #[test]
+    fn cached_multi_display_clamping_crosses_and_clamps_edges() {
+        let displays = vec![
+            (1, (0.0, 0.0, 1920.0, 1080.0)),
+            (2, (1920.0, 0.0, 3840.0, 1080.0)),
+        ];
+
+        // Normal move within primary display.
+        assert_eq!(
+            clamp_to_screen_space(&displays, 100.0, 200.0, 25.0, -50.0),
+            (125.0, 150.0)
+        );
+        // Crossing from display 1 into display 2.
+        assert_eq!(
+            clamp_to_screen_space(&displays, 1915.0, 500.0, 20.0, 0.0),
+            (1935.0, 500.0)
+        );
+        // Crossing back from display 2 into display 1.
+        assert_eq!(
+            clamp_to_screen_space(&displays, 1925.0, 500.0, -30.0, 0.0),
+            (1895.0, 500.0)
+        );
+        // Clamping past outer right/bottom edge of display 2.
+        assert_eq!(
+            clamp_to_screen_space(&displays, 3830.0, 1070.0, 50.0, 50.0),
+            (3839.0, 1079.0)
+        );
+        // Clamping past outer left/top edge of display 1.
+        assert_eq!(
+            clamp_to_screen_space(&displays, 10.0, 10.0, -50.0, -50.0),
+            (0.0, 0.0)
+        );
+        // Point not on any display returns unchanged.
+        assert_eq!(
+            clamp_to_screen_space(&displays, 5000.0, 5000.0, 10.0, 10.0),
+            (5000.0, 5000.0)
+        );
+    }
+
+    #[test]
+    fn cached_clamping_handles_negative_desktop_coordinates() {
+        let displays = vec![
+            (1, (-1920.0, -1080.0, 0.0, 0.0)),
+            (2, (0.0, -1080.0, 1920.0, 0.0)),
+        ];
+
+        // Stay within negative display and clamp at its outer edges.
+        assert_eq!(
+            clamp_to_screen_space(&displays, -1910.0, -1070.0, -50.0, -50.0),
+            (-1920.0, -1080.0)
+        );
+        assert_eq!(
+            clamp_to_screen_space(&displays, -100.0, -10.0, 0.0, 50.0),
+            (-100.0, -1.0)
+        );
+        // Cross from negative-x display onto positive-x display.
+        assert_eq!(
+            clamp_to_screen_space(&displays, -5.0, -500.0, 20.0, 0.0),
+            (15.0, -500.0)
+        );
+        // Cross from positive-x display back onto negative-x display.
+        assert_eq!(
+            clamp_to_screen_space(&displays, 5.0, -500.0, -10.0, 0.0),
+            (-5.0, -500.0)
+        );
+    }
+
+    #[test]
+    fn dirty_display_cache_refreshes_only_when_invalidated() {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut cache =
+            DisplayBoundsCache::new(vec![(1, (0.0, 0.0, 1920.0, 1080.0))], Arc::clone(&dirty));
+
+        let mut fetch_calls = 0usize;
+        assert!(!cache.refresh_if_dirty(|| {
+            fetch_calls += 1;
+            Some(vec![(1, (0.0, 0.0, 2560.0, 1440.0))])
+        }));
+        assert_eq!(fetch_calls, 0);
+        assert_eq!(cache.displays(), &[(1, (0.0, 0.0, 1920.0, 1080.0))]);
+
+        // Simulate Quartz invoking the reconfiguration callback.
+        let user_info = Arc::into_raw(Arc::clone(&dirty)) as *mut c_void;
+        display_reconfiguration_callback(1, 0, user_info);
+        unsafe {
+            drop(Arc::from_raw(user_info as *const AtomicBool));
+        }
+
+        // Failed refresh retains prior bounds and leaves cache dirty for retry.
+        assert!(cache.refresh_if_dirty(|| {
+            fetch_calls += 1;
+            None
+        }));
+        assert_eq!(fetch_calls, 1);
+        assert_eq!(cache.displays(), &[(1, (0.0, 0.0, 1920.0, 1080.0))]);
+
+        // Subsequent retry refreshes bounds and clears dirty flag.
+        assert!(cache.refresh_if_dirty(|| {
+            fetch_calls += 1;
+            Some(vec![(1, (0.0, 0.0, 2560.0, 1440.0))])
+        }));
+        assert_eq!(fetch_calls, 2);
+        assert_eq!(cache.displays(), &[(1, (0.0, 0.0, 2560.0, 1440.0))]);
+
+        // Steady-state call does not re-fetch.
+        assert!(!cache.refresh_if_dirty(|| {
+            fetch_calls += 1;
+            Some(vec![])
+        }));
+        assert_eq!(fetch_calls, 2);
+    }
+
+    #[test]
+    fn permission_check_cache_throttles_and_detects_revocation() {
+        let start = Instant::now();
+        let cache = PermissionCheckCache::new(Some(start));
+        let shared = cache.clone();
+        let mut checks = 0usize;
+
+        // Within 1 second window: skips TCC query.
+        cache
+            .ensure_permitted_at(start + Duration::from_millis(500), || {
+                checks += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(checks, 0);
+
+        // At 1 second: re-queries TCC and updates shared timestamp.
+        let t1 = start + PERMISSION_CHECK_INTERVAL;
+        shared
+            .ensure_permitted_at(t1, || {
+                checks += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(checks, 1);
+
+        // Original handle sees updated timestamp from shared clone.
+        cache
+            .ensure_permitted_at(t1 + Duration::from_millis(250), || {
+                checks += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(checks, 1);
+
+        // Revocation detected once the window expires.
+        let t2 = t1 + PERMISSION_CHECK_INTERVAL;
+        let err = cache
+            .ensure_permitted_at(t2, || {
+                checks += 1;
+                false
+            })
+            .unwrap_err();
+        assert_eq!(checks, 2);
+        assert!(matches!(
+            err,
+            EmulationError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied
+        ));
+
+        // After revocation, cache is cleared so the next call checks immediately.
+        let err = shared
+            .ensure_permitted_at(t2 + Duration::from_millis(10), || {
+                checks += 1;
+                false
+            })
+            .unwrap_err();
+        assert_eq!(checks, 3);
+        assert!(matches!(
+            err,
+            EmulationError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[test]
+    fn cursor_location_reuses_burst_and_resyncs_on_idle_or_reconfiguration() {
+        let t0 = Instant::now();
+        let mut last_location = None;
+        let mut queries = 0usize;
+
+        // Initial motion queries Quartz.
+        let loc = resolve_pointer_location(&mut last_location, t0, false, || {
+            queries += 1;
+            Some(CGPoint::new(100.0, 200.0))
+        })
+        .unwrap();
+        assert_eq!((loc.x, loc.y), (100.0, 200.0));
+        assert_eq!(queries, 1);
+
+        // Simulate posting a clamped motion update.
+        last_location = Some((CGPoint::new(110.0, 205.0), t0));
+
+        // Within 50ms window: reuses cached location without querying Quartz.
+        let t1 = t0 + Duration::from_millis(20);
+        let loc = resolve_pointer_location(&mut last_location, t1, false, || {
+            queries += 1;
+            Some(CGPoint::new(999.0, 999.0))
+        })
+        .unwrap();
+        assert_eq!((loc.x, loc.y), (110.0, 205.0));
+        assert_eq!(queries, 1);
+
+        // After >50ms idle gap: resyncs from Quartz.
+        let t2 = t0 + POINTER_LOCATION_BURST_WINDOW + Duration::from_millis(1);
+        let loc = resolve_pointer_location(&mut last_location, t2, false, || {
+            queries += 1;
+            Some(CGPoint::new(300.0, 400.0))
+        })
+        .unwrap();
+        assert_eq!((loc.x, loc.y), (300.0, 400.0));
+        assert_eq!(queries, 2);
+
+        // Display reconfiguration forces immediate resync even within 50ms.
+        let t3 = t2 + Duration::from_millis(5);
+        let loc = resolve_pointer_location(&mut last_location, t3, true, || {
+            queries += 1;
+            Some(CGPoint::new(50.0, 60.0))
+        })
+        .unwrap();
+        assert_eq!((loc.x, loc.y), (50.0, 60.0));
+        assert_eq!(queries, 3);
+    }
+
+    #[test]
+    fn steady_state_motion_burst_performs_zero_synchronous_queries() {
+        let start = Instant::now();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let mut display_cache = DisplayBoundsCache::new(
+            vec![
+                (1, (0.0, 0.0, 1920.0, 1080.0)),
+                (2, (1920.0, 0.0, 3840.0, 1080.0)),
+            ],
+            dirty,
+        );
+        let permission_cache = PermissionCheckCache::new(Some(start));
+        let mut last_location = Some((CGPoint::new(500.0, 500.0), start));
+
+        let mut display_queries = 0usize;
+        let mut cursor_queries = 0usize;
+        let mut permission_queries = 0usize;
+
+        // 10,000 contiguous motion events spaced 50us apart (500ms total < 1s permission TTL).
+        for i in 0..10_000u64 {
+            let now = start + Duration::from_micros(i * 50);
+            let reconfigured = display_cache.refresh_if_dirty(|| {
+                display_queries += 1;
+                None
+            });
+            let loc = resolve_pointer_location(&mut last_location, now, reconfigured, || {
+                cursor_queries += 1;
+                Some(CGPoint::new(500.0, 500.0))
+            })
+            .unwrap();
+            let (nx, ny) = clamp_to_screen_space(display_cache.displays(), loc.x, loc.y, 1.0, 0.0);
+            permission_cache
+                .ensure_permitted_at(now, || {
+                    permission_queries += 1;
+                    true
+                })
+                .unwrap();
+            last_location = Some((CGPoint::new(nx, ny), now));
+        }
+
+        assert_eq!(display_queries, 0);
+        assert_eq!(cursor_queries, 0);
+        assert_eq!(permission_queries, 0);
+        assert_eq!(last_location.unwrap().0.x, 3839.0);
+        assert_eq!(last_location.unwrap().0.y, 500.0);
     }
 }

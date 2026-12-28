@@ -418,7 +418,7 @@ async fn start_effect<S: SsapSocket>(
                     .map_err(|_| SsapError::CoordinatorClosed)?;
                 return Ok(());
             };
-            let id = allocate_request_id(next_id);
+            let id = next_request_id(next_id);
             send_json(
                 socket,
                 codec::request(&id, codec::SET_INPUT, json!({"inputId": input_id})),
@@ -440,8 +440,8 @@ async fn start_effect<S: SsapSocket>(
                 Some(false) => TvMode::Fullscreen,
                 None => snapshot.tv_mode,
             };
-            let current_app_id = allocate_request_id(next_id);
-            let inputs_id = allocate_request_id(next_id);
+            let current_app_id = next_request_id(next_id);
+            let inputs_id = next_request_id(next_id);
             send_json(
                 socket,
                 codec::request(&current_app_id, codec::GET_CURRENT_APP, json!({})),
@@ -459,7 +459,7 @@ async fn start_effect<S: SsapSocket>(
             enabled,
             switch_epoch,
         } => {
-            let id = allocate_request_id(next_id);
+            let id = next_request_id(next_id);
             send_json(
                 socket,
                 codec::request(&id, codec::CREATE_ALERT, create_alert_payload(enabled)),
@@ -530,7 +530,7 @@ async fn handle_incoming_value<S: SsapSocket>(
                     return notify_codec_failure(coordinator, switch_epoch, codec_error).await;
                 }
             };
-            let close_id = allocate_request_id(next_id);
+            let close_id = next_request_id(next_id);
             send_json(
                 socket,
                 codec::request(&close_id, codec::CLOSE_ALERT, json!({"alertId": alert_id})),
@@ -649,12 +649,6 @@ async fn notify_codec_failure(
         .map_err(|_| SsapError::CoordinatorClosed)
 }
 
-fn allocate_request_id(next_id: &mut u64) -> String {
-    let id = format!("request-{}", *next_id);
-    *next_id = next_id.saturating_add(1);
-    id
-}
-
 fn create_alert_payload(enabled: bool) -> Value {
     let value = if enabled { "on" } else { "off" };
     let luna_uri = "luna://com.webos.settingsservice/setSystemSettings";
@@ -711,30 +705,60 @@ async fn observe<S: SsapSocket>(
     config: &DaemonConfig,
     coordinator: &CoordinatorHandle,
 ) -> Result<(Option<Host>, BTreeMap<Host, bool>), SsapError> {
-    let current_app = request_payload(
+    let current_app_id = next_request_id(next_id);
+    let inputs_id = next_request_id(next_id);
+    send_json(
         socket,
-        next_id,
-        codec::GET_CURRENT_APP,
-        json!({}),
-        config.timeouts.observation_ms,
-        coordinator,
-        &config.inputs,
+        codec::request(&current_app_id, codec::GET_CURRENT_APP, json!({})),
     )
     .await?;
-    let inputs = request_payload(
+    send_json(
         socket,
-        next_id,
-        codec::GET_INPUTS,
-        json!({}),
-        config.timeouts.observation_ms,
-        coordinator,
-        &config.inputs,
+        codec::request(&inputs_id, codec::GET_INPUTS, json!({})),
     )
     .await?;
+
+    let (current_app, inputs) = tokio::time::timeout(
+        Duration::from_millis(config.timeouts.observation_ms),
+        async {
+            let mut current_app = None;
+            let mut inputs = None;
+            loop {
+                let value = receive_json(socket).await?;
+                match codec::response_id(&value) {
+                    Some(id) if id == current_app_id && current_app.is_none() => {
+                        current_app = Some(codec::successful_payload(&value)?.clone());
+                    }
+                    Some(id) if id == inputs_id && inputs.is_none() => {
+                        inputs = Some(codec::successful_payload(&value)?.clone());
+                    }
+                    _ => handle_unsolicited(value, coordinator, &config.inputs).await?,
+                }
+                match (current_app, inputs) {
+                    (Some(current_app), Some(inputs)) => {
+                        return Ok::<_, SsapError>((current_app, inputs));
+                    }
+                    (app, inp) => {
+                        current_app = app;
+                        inputs = inp;
+                    }
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|_| SsapError::Timeout("observation"))??;
+
     Ok((
         codec::parse_current_input(&current_app, &config.inputs)?,
         codec::parse_signals(&inputs, &config.inputs)?,
     ))
+}
+
+fn next_request_id(next_id: &mut u64) -> String {
+    let id = format!("request-{}", *next_id);
+    *next_id = next_id.saturating_add(1);
+    id
 }
 
 async fn request_payload<S: SsapSocket>(
@@ -746,7 +770,7 @@ async fn request_payload<S: SsapSocket>(
     coordinator: &CoordinatorHandle,
     inputs: &BTreeMap<Host, String>,
 ) -> Result<Value, SsapError> {
-    let id = allocate_request_id(next_id);
+    let id = next_request_id(next_id);
     send_json(socket, codec::request(&id, uri, payload)).await?;
     let response = wait_for_id(socket, &id, timeout_ms, coordinator, inputs).await?;
     Ok(codec::successful_payload(&response)?.clone())
@@ -918,6 +942,7 @@ mod tests {
 
     enum ReadStep {
         Message(Message),
+        Delayed(Duration, Message),
         Pending,
     }
 
@@ -925,6 +950,7 @@ mod tests {
     struct ScriptedSocket {
         incoming: VecDeque<ReadStep>,
         sent: Vec<Message>,
+        sent_on_first_read: Option<usize>,
     }
 
     impl ScriptedSocket {
@@ -932,6 +958,7 @@ mod tests {
             Self {
                 incoming: incoming.into_iter().map(ReadStep::Message).collect(),
                 sent: Vec::new(),
+                sent_on_first_read: None,
             }
         }
     }
@@ -943,11 +970,16 @@ mod tests {
         }
 
         async fn read_message(&mut self) -> Result<Message, SsapError> {
+            self.sent_on_first_read.get_or_insert(self.sent.len());
             if matches!(self.incoming.front(), Some(ReadStep::Pending)) {
                 return pending().await;
             }
             match self.incoming.pop_front() {
                 Some(ReadStep::Message(message)) => Ok(message),
+                Some(ReadStep::Delayed(delay, message)) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(message)
+                }
                 Some(ReadStep::Pending) => unreachable!("pending step handled above"),
                 None => Err(SsapError::Closed),
             }
@@ -1034,6 +1066,42 @@ mod tests {
             lease_epoch: 1,
             peer_session_epoch: 1,
             expires_at_ms: 15_000,
+        }
+    }
+
+    struct DelayedRttSocket {
+        rtt: Duration,
+        responses: VecDeque<Message>,
+        in_flight: VecDeque<(Instant, Message)>,
+        sent: Vec<Message>,
+    }
+
+    impl DelayedRttSocket {
+        fn new(rtt: Duration, responses: impl IntoIterator<Item = Message>) -> Self {
+            Self {
+                rtt,
+                responses: responses.into_iter().collect(),
+                in_flight: VecDeque::new(),
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl SsapSocket for DelayedRttSocket {
+        async fn write_message(&mut self, message: Message) -> Result<(), SsapError> {
+            self.sent.push(message);
+            if let Some(reply) = self.responses.pop_front() {
+                self.in_flight.push_back((Instant::now() + self.rtt, reply));
+            }
+            Ok(())
+        }
+
+        async fn read_message(&mut self) -> Result<Message, SsapError> {
+            let Some((ready_at, reply)) = self.in_flight.pop_front() else {
+                return Err(SsapError::Closed);
+            };
+            tokio::time::sleep_until(ready_at).await;
+            Ok(reply)
         }
     }
 
@@ -1343,6 +1411,7 @@ left = "HDMI_2"
         let mut socket = ScriptedSocket {
             incoming: VecDeque::from([ReadStep::Pending]),
             sent: Vec::new(),
+            sent_on_first_read: None,
         };
 
         let result = wait_for_id(&mut socket, "request-1", 1, &coordinator, &config.inputs).await;
@@ -1369,6 +1438,7 @@ left = "HDMI_2"
         let mut socket = ScriptedSocket {
             incoming,
             sent: Vec::new(),
+            sent_on_first_read: None,
         };
         let mut backoff = ReconnectBackoff::new(1_000, 60_000);
 
@@ -1806,6 +1876,217 @@ left = "HDMI_2"
             session_task.await.unwrap(),
             Err(SsapError::Timeout("response"))
         ));
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_pipelines_requests_and_handles_out_of_order_and_unsolicited_frames() {
+        let config = test_config();
+        let (coordinator, _effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        confirm_native_capture(&coordinator).await;
+        coordinator
+            .apply_safety(Event::TransportSynchronized {
+                mode: TvMode::Fullscreen,
+                input: Some(Host::Controller),
+                signals: BTreeMap::from([
+                    (Host::Controller, true),
+                    (Host::Right, false),
+                    (Host::Left, false),
+                ]),
+            })
+            .await
+            .unwrap();
+
+        let mut socket = ScriptedSocket::new([
+            response(
+                codec::CURRENT_APP_SUBSCRIPTION_ID,
+                json!({
+                    "returnValue": true,
+                    "appId": "com.webos.app.hdmi3"
+                }),
+            ),
+            response(
+                "request-2",
+                json!({
+                    "returnValue": true,
+                    "devices": [
+                        {"id": "HDMI_2", "hdmiSignalExist": false},
+                        {"id": "HDMI_3", "hdmiSignalExist": true},
+                        {"id": "HDMI_4", "hdmiSignalExist": true}
+                    ]
+                }),
+            ),
+            response(
+                "request-2",
+                json!({
+                    "returnValue": true,
+                    "devices": []
+                }),
+            ),
+            response(
+                "request-1",
+                json!({
+                    "returnValue": true,
+                    "appId": "com.webos.app.hdmi4"
+                }),
+            ),
+        ]);
+
+        let mut next_id = 1u64;
+        let (input, signals) = observe(&mut socket, &mut next_id, &config, &coordinator)
+            .await
+            .unwrap();
+
+        assert_eq!(next_id, 3);
+        assert_eq!(socket.sent_on_first_read, Some(2));
+        let sent: Vec<Value> = socket
+            .sent
+            .iter()
+            .map(|message| match message {
+                Message::Text(text) => serde_json::from_str(text).unwrap(),
+                other => panic!("unexpected outbound message: {other:?}"),
+            })
+            .collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["id"], "request-1");
+        assert_eq!(sent[0]["uri"], format!("ssap://{}", codec::GET_CURRENT_APP));
+        assert_eq!(sent[1]["id"], "request-2");
+        assert_eq!(sent[1]["uri"], format!("ssap://{}", codec::GET_INPUTS));
+
+        assert_eq!(input, Some(Host::Controller));
+        assert_eq!(signals.get(&Host::Left), Some(&false));
+        assert_eq!(signals.get(&Host::Right), Some(&true));
+        assert_eq!(signals.get(&Host::Controller), Some(&true));
+        wait_until(|| coordinator.snapshot().observed_input == Some(Host::Right)).await;
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_returns_immediately_on_ssap_error_payload() {
+        let config = test_config();
+        let (coordinator, _effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        let mut socket = ScriptedSocket {
+            incoming: VecDeque::from([
+                ReadStep::Message(text(json!({
+                    "id": "request-2",
+                    "type": "error",
+                    "error": "500 internal error"
+                }))),
+                ReadStep::Pending,
+            ]),
+            sent: Vec::new(),
+            sent_on_first_read: None,
+        };
+
+        let mut next_id = 1u64;
+        let started = Instant::now();
+        let result = observe(&mut socket, &mut next_id, &config, &coordinator).await;
+
+        assert!(matches!(
+            result,
+            Err(SsapError::Codec(codec::CodecError::Command(_)))
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_enforces_one_shared_observation_timeout() {
+        let mut config = test_config();
+        config.timeouts.observation_ms = 40;
+        let (coordinator, _effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        let mut socket = ScriptedSocket {
+            incoming: VecDeque::from([
+                ReadStep::Delayed(
+                    Duration::from_millis(25),
+                    response(
+                        "request-1",
+                        json!({"returnValue": true, "appId": "com.webos.app.hdmi4"}),
+                    ),
+                ),
+                ReadStep::Delayed(
+                    Duration::from_millis(25),
+                    response(
+                        "request-2",
+                        json!({
+                            "returnValue": true,
+                            "devices": [{"id": "HDMI_4", "hdmiSignalExist": true}]
+                        }),
+                    ),
+                ),
+            ]),
+            sent: Vec::new(),
+            sent_on_first_read: None,
+        };
+
+        let mut next_id = 1u64;
+        let result = observe(&mut socket, &mut next_id, &config, &coordinator).await;
+
+        assert!(matches!(result, Err(SsapError::Timeout(_))));
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_completes_in_one_round_trip_delay_interval() {
+        let config = test_config();
+        let (coordinator, _effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        let rtt = Duration::from_millis(50);
+        let mut socket = DelayedRttSocket::new(
+            rtt,
+            [
+                response(
+                    "request-1",
+                    json!({"returnValue": true, "appId": "com.webos.app.hdmi4"}),
+                ),
+                response(
+                    "request-2",
+                    json!({
+                        "returnValue": true,
+                        "devices": [
+                            {"id": "HDMI_2", "hdmiSignalExist": false},
+                            {"id": "HDMI_3", "hdmiSignalExist": false},
+                            {"id": "HDMI_4", "hdmiSignalExist": true}
+                        ]
+                    }),
+                ),
+            ],
+        );
+
+        let mut next_id = 1u64;
+        let started = Instant::now();
+        let (input, signals) = observe(&mut socket, &mut next_id, &config, &coordinator)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(input, Some(Host::Controller));
+        assert_eq!(signals.get(&Host::Controller), Some(&true));
+        assert!(
+            elapsed >= rtt && elapsed < rtt + Duration::from_millis(40),
+            "expected one RTT (~{}ms), got {:?}",
+            rtt.as_millis(),
+            elapsed
+        );
         coordinator_task.abort();
     }
 }

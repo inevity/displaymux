@@ -190,6 +190,7 @@ const TRANSIENT_EMULATION_RETRY_DELAY: Duration = Duration::from_secs(1);
 enum PendingEnterStep {
     Releasing(oneshot::Receiver<bool>),
     Centering(oneshot::Receiver<bool>),
+    Acknowledging(oneshot::Receiver<bool>),
 }
 
 struct PendingEnter {
@@ -226,6 +227,7 @@ impl PendingEnter {
         match self.step {
             PendingEnterStep::Releasing(_) => "capture_release",
             PendingEnterStep::Centering(_) => "pointer_centering",
+            PendingEnterStep::Acknowledging(_) => "enter_ack",
         }
     }
 }
@@ -234,6 +236,7 @@ impl PendingEnter {
 enum PendingEnterProgress {
     Released(bool),
     Centered(bool),
+    Acknowledged(bool),
     TimedOut,
 }
 
@@ -295,6 +298,10 @@ async fn wait_for_pending_enter(pending: &mut Option<PendingEnter>) -> PendingEn
             result = completion => PendingEnterProgress::Centered(result.unwrap_or(false)),
             _ = deadline.as_mut() => PendingEnterProgress::TimedOut,
         },
+        PendingEnterStep::Acknowledging(completion) => select! {
+            result = completion => PendingEnterProgress::Acknowledged(result.unwrap_or(false)),
+            _ = deadline.as_mut() => PendingEnterProgress::TimedOut,
+        },
     }
 }
 
@@ -352,7 +359,7 @@ impl ListenTask {
                                         ownership,
                                     ) {
                                         EnterDisposition::Acknowledge => {
-                                            self.listener.reply(addr, ProtoEvent::Ack { ownership }).await;
+                                            self.listener.reply(addr, ProtoEvent::Ack { ownership });
                                             continue;
                                         }
                                         EnterDisposition::WaitForPending => {
@@ -401,10 +408,10 @@ impl ListenTask {
                                 self.emulation_proxy.consume(event, EmulationPeer { addr, ownership });
                             }
                             ProtoEvent::Ping => {
-                                self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.control_ready())).await;
-                                self.listener.reply(addr, self.emulation_proxy.readiness()).await;
+                                self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.control_ready()));
+                                self.listener.reply(addr, self.emulation_proxy.readiness());
                                 if let Some((ownership, release_epoch)) = pending_releases.retry_epoch(addr) {
-                                    self.listener.reply(addr, ProtoEvent::ReleaseRequest { ownership, release_epoch }).await;
+                                    self.listener.reply(addr, ProtoEvent::ReleaseRequest { ownership, release_epoch });
                                 }
                             }
                             // Peer's version handshake. Echo our own
@@ -425,8 +432,8 @@ impl ListenTask {
                                     compatible_connections.remove(&addr);
                                     self.retire_peer(addr, &mut entered_connections, &mut pending_enter, &mut pending_releases);
                                 }
-                                self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
-                                self.listener.reply(addr, self.emulation_proxy.readiness()).await;
+                                self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() });
+                                self.listener.reply(addr, self.emulation_proxy.readiness());
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
                             }
                             ProtoEvent::Readiness {
@@ -474,15 +481,25 @@ impl ListenTask {
                             );
                         }
                         PendingEnterProgress::Centered(true) => {
-                            let completed = pending_enter.take().expect("pending enter");
-                            let peer = EmulationPeer { addr: completed.addr, ownership: completed.ownership };
-                            if !self.listener.is_current(completed.addr, completed.connection_id)
+                            let pending = pending_enter.as_mut().expect("pending enter");
+                            let peer = EmulationPeer { addr: pending.addr, ownership: pending.ownership };
+                            if !self.listener.is_current(pending.addr, pending.connection_id)
                                 || !self.emulation_proxy.accepts(peer) {
+                                let _ = pending_enter.take();
                                 self.emulation_proxy.remove(peer);
                                 continue;
                             }
-                            if self.listener.reply(completed.addr, ProtoEvent::Ack { ownership: completed.ownership }).await
-                                && self.listener.is_current(completed.addr, completed.connection_id)
+                            let ack = self.listener.reply_with_ack(
+                                pending.addr,
+                                pending.connection_id,
+                                ProtoEvent::Ack { ownership: pending.ownership },
+                            );
+                            pending.step = PendingEnterStep::Acknowledging(ack);
+                        }
+                        PendingEnterProgress::Acknowledged(true) => {
+                            let completed = pending_enter.take().expect("pending enter");
+                            let peer = EmulationPeer { addr: completed.addr, ownership: completed.ownership };
+                            if self.listener.is_current(completed.addr, completed.connection_id)
                                 && self.emulation_proxy.accepts(peer) {
                                 entered_connections.insert(completed.addr, completed.ownership);
                                 self.event_tx.send(EmulationEvent::Entered {
@@ -493,10 +510,12 @@ impl ListenTask {
                                 }).expect("channel closed");
                             } else {
                                 self.emulation_proxy.remove(peer);
-                                self.listener.disconnect(completed.addr, completed.connection_id).await;
+                                self.listener.disconnect(completed.addr, completed.connection_id);
                             }
                         }
-                        PendingEnterProgress::Released(false) | PendingEnterProgress::Centered(false) => {
+                        PendingEnterProgress::Released(false)
+                        | PendingEnterProgress::Centered(false)
+                        | PendingEnterProgress::Acknowledged(false) => {
                             let failed = pending_enter.take().expect("pending enter");
                             log::warn!(
                                 "not acknowledging enter from {}: {} failed",
@@ -504,7 +523,7 @@ impl ListenTask {
                                 failed.step_name(),
                             );
                             self.emulation_proxy.remove(EmulationPeer { addr: failed.addr, ownership: failed.ownership });
-                            self.listener.disconnect(failed.addr, failed.connection_id).await;
+                            self.listener.disconnect(failed.addr, failed.connection_id);
                         }
                         PendingEnterProgress::TimedOut => {
                             let failed = pending_enter.take().expect("pending enter");
@@ -514,7 +533,7 @@ impl ListenTask {
                                 failed.step_name(),
                             );
                             self.emulation_proxy.remove(EmulationPeer { addr: failed.addr, ownership: failed.ownership });
-                            self.listener.disconnect(failed.addr, failed.connection_id).await;
+                            self.listener.disconnect(failed.addr, failed.connection_id);
                         }
                     }
                 }
@@ -527,7 +546,7 @@ impl ListenTask {
                         for addr in addresses {
                             self.retire_peer(addr, &mut entered_connections, &mut pending_enter, &mut pending_releases);
                         }
-                        self.listener.broadcast(self.emulation_proxy.readiness()).await;
+                        self.listener.broadcast(self.emulation_proxy.readiness());
                     }
                     self.event_tx.send(event).expect("channel closed");
                 }
@@ -538,7 +557,7 @@ impl ListenTask {
                     EmulationRequest::Release { addr, ownership, release_epoch } => {
                         if entered_connections.get(&addr) == Some(&ownership) {
                             pending_releases.request(addr, ownership, release_epoch);
-                            self.listener.reply(addr, ProtoEvent::ReleaseRequest { ownership, release_epoch }).await;
+                            self.listener.reply(addr, ProtoEvent::ReleaseRequest { ownership, release_epoch });
                         }
                     }
                     EmulationRequest::ChangePort(port) => {
@@ -978,9 +997,9 @@ impl<T> DropGuard<T> {
 
 impl<T> Drop for DropGuard<T> {
     fn drop(&mut self) {
-        self.tx
-            .send(self.on_drop.take().expect("item"))
-            .expect("channel closed");
+        if let Some(item) = self.on_drop.take() {
+            let _ = self.tx.send(item);
+        }
     }
 }
 
@@ -1253,6 +1272,227 @@ mod tests {
             wait_for_pending_enter(&mut pending).await,
             PendingEnterProgress::Centered(true)
         );
+
+        let (ack_tx, ack_rx) = oneshot::channel();
+        pending.as_mut().unwrap().step = PendingEnterStep::Acknowledging(ack_rx);
+        ack_tx.send(true).unwrap();
+        assert_eq!(
+            wait_for_pending_enter(&mut pending).await,
+            PendingEnterProgress::Acknowledged(true)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_enter_in_flight_ack_does_not_stall_healthy_peer_and_failed_ack_disconnects() {
+        use crate::listen::test_support::{CloseBehavior, MockConn, SendBehavior};
+        use std::sync::Arc;
+        use tokio::{
+            sync::{Mutex as AsyncMutex, Notify},
+            task::LocalSet,
+            time::timeout,
+        };
+
+        LocalSet::new()
+            .run_until(async {
+                let listener = LanMouseListener::new_for_test();
+                let peer_a: SocketAddr = "127.0.0.1:6001".parse().unwrap();
+                let peer_b: SocketAddr = "127.0.0.1:6002".parse().unwrap();
+                let peer_c: SocketAddr = "127.0.0.1:6003".parse().unwrap();
+
+                // Peer A: pauses on Ack gate until released.
+                let ack_entered = Arc::new(Notify::new());
+                let (ack_release_tx, ack_release_rx) = oneshot::channel();
+                let (conn_a, mut handle_a) = MockConn::pair(
+                    peer_a,
+                    SendBehavior::GateOnAck {
+                        entered: ack_entered.clone(),
+                        release: Arc::new(AsyncMutex::new(Some(ack_release_rx))),
+                    },
+                    CloseBehavior::Immediate,
+                );
+                let (conn_b, mut handle_b) =
+                    MockConn::pair(peer_b, SendBehavior::Immediate, CloseBehavior::Immediate);
+                // Peer C: fails when transmitting Ack.
+                let (conn_c, mut handle_c) =
+                    MockConn::pair(peer_c, SendBehavior::FailOnAck, CloseBehavior::Immediate);
+
+                listener.insert_test_connection(peer_a, conn_a, "fp-a".into());
+                listener.insert_test_connection(peer_b, conn_b, "fp-b".into());
+                listener.insert_test_connection(peer_c, conn_c, "fp-c".into());
+
+                let proxy = EmulationProxy::new(Some(input_emulation::Backend::Dummy), None);
+                let keyboard_ready = proxy.keyboard_ready.clone();
+                let pointer_ready = proxy.pointer_ready.clone();
+                let (request_tx, request_rx) = channel();
+                let (event_tx, event_rx) = channel();
+                let task = spawn_local(
+                    ListenTask {
+                        listener,
+                        emulation_proxy: proxy,
+                        request_rx,
+                        event_tx,
+                    }
+                    .run(),
+                );
+                let mut emulation = Emulation {
+                    task,
+                    request_tx,
+                    event_rx,
+                };
+
+                let session_epoch = loop {
+                    if let EmulationEvent::EmulationEnabled { session_epoch, .. } =
+                        emulation.event().await
+                    {
+                        break session_epoch;
+                    }
+                };
+                keyboard_ready.set(true);
+                pointer_ready.set(true);
+
+                // Drain the initial Readiness broadcast triggered by EmulationEnabled.
+                for handle in [&mut handle_a, &mut handle_b, &mut handle_c] {
+                    assert!(matches!(
+                        timeout(Duration::from_millis(200), handle.recv_from_listener())
+                            .await
+                            .expect("missing initial Readiness broadcast"),
+                        ProtoEvent::Readiness { .. }
+                    ));
+                }
+
+                // Complete Hello handshake for all three peers.
+                let hello = ProtoEvent::Hello {
+                    commit: local_commit(),
+                };
+                handle_a.send_to_listener(hello);
+                handle_b.send_to_listener(hello);
+                handle_c.send_to_listener(hello);
+                for handle in [&mut handle_a, &mut handle_b, &mut handle_c] {
+                    assert!(matches!(
+                        timeout(Duration::from_millis(200), handle.recv_from_listener())
+                            .await
+                            .expect("missing Hello reply"),
+                        ProtoEvent::Hello { .. }
+                    ));
+                    assert!(matches!(
+                        timeout(Duration::from_millis(200), handle.recv_from_listener())
+                            .await
+                            .expect("missing Readiness reply"),
+                        ProtoEvent::Readiness { .. }
+                    ));
+                }
+
+                // Peer A starts Enter; its Ack send will pause in-flight on ack_entered.
+                let ownership_a = Ownership {
+                    receiver_epoch: session_epoch,
+                    ..ownership()
+                };
+                handle_a.send_to_listener(ProtoEvent::Enter {
+                    position: Position::Left,
+                    ownership: ownership_a,
+                });
+                loop {
+                    if let EmulationEvent::ReleaseCapture { completion } = emulation.event().await {
+                        completion.send(true).unwrap();
+                        break;
+                    }
+                }
+                timeout(Duration::from_millis(200), ack_entered.notified())
+                    .await
+                    .expect("Peer A did not reach in-flight Ack");
+
+                // While Peer A's Ack is stalled in-flight, Peer B's Ping is handled immediately.
+                let start = Instant::now();
+                handle_b.send_to_listener(ProtoEvent::Ping);
+                assert_eq!(
+                    timeout(Duration::from_millis(50), handle_b.recv_from_listener())
+                        .await
+                        .expect("Peer B Pong stalled behind Peer A Ack"),
+                    ProtoEvent::Pong(true)
+                );
+                assert!(
+                    start.elapsed() < Duration::from_millis(50),
+                    "Peer B stalled for {:?}",
+                    start.elapsed()
+                );
+                assert!(matches!(
+                    timeout(Duration::from_millis(50), handle_b.recv_from_listener())
+                        .await
+                        .expect("Peer B Readiness stalled"),
+                    ProtoEvent::Readiness { .. }
+                ));
+
+                // Release Peer A's Ack -> Peer A enters cleanly.
+                ack_release_tx.send(true).unwrap();
+                assert_eq!(
+                    timeout(Duration::from_millis(200), handle_a.recv_from_listener())
+                        .await
+                        .expect("Peer A did not receive Ack"),
+                    ProtoEvent::Ack {
+                        ownership: ownership_a
+                    }
+                );
+                loop {
+                    match timeout(Duration::from_millis(200), emulation.event())
+                        .await
+                        .expect("Peer A did not emit Entered")
+                    {
+                        EmulationEvent::Entered {
+                            addr, ownership, ..
+                        } => {
+                            assert_eq!(addr, peer_a);
+                            assert_eq!(ownership, ownership_a);
+                            break;
+                        }
+                        EmulationEvent::Disconnected { addr } if addr == peer_a => {
+                            panic!("Peer A disconnected unexpectedly")
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Peer A leaves so Peer C can attempt Enter.
+                handle_a.send_to_listener(ProtoEvent::Leave {
+                    ownership: ownership_a,
+                });
+                loop {
+                    if let EmulationEvent::Left { addr, .. } = emulation.event().await {
+                        assert_eq!(addr, peer_a);
+                        break;
+                    }
+                }
+
+                // Peer C's Ack fails -> Peer C is disconnected without emitting Entered.
+                let ownership_c = Ownership {
+                    source_epoch: 99,
+                    receiver_epoch: session_epoch,
+                    lease_epoch: 1,
+                };
+                handle_c.send_to_listener(ProtoEvent::Enter {
+                    position: Position::Right,
+                    ownership: ownership_c,
+                });
+                loop {
+                    match timeout(Duration::from_millis(500), emulation.event())
+                        .await
+                        .expect("Peer C failed Ack did not disconnect")
+                    {
+                        EmulationEvent::ReleaseCapture { completion } => {
+                            completion.send(true).unwrap();
+                        }
+                        EmulationEvent::Entered { addr, .. } if addr == peer_c => {
+                            panic!("Peer C emitted Entered despite failed Ack");
+                        }
+                        EmulationEvent::Disconnected { addr } if addr == peer_c => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                emulation.terminate().await;
+            })
+            .await;
     }
 
     #[test]
@@ -1303,5 +1543,14 @@ mod tests {
             enter_disposition(&HashMap::new(), &entered, None, other, current),
             EnterDisposition::RejectBusy
         );
+    }
+
+    #[tokio::test]
+    async fn drop_guard_does_not_panic_when_receiver_is_closed() {
+        let (tx, mut rx) = channel();
+        let guard = DropGuard::new(tx, "started", "stopped");
+        assert_eq!(rx.recv().await, Some("started"));
+        drop(rx);
+        drop(guard);
     }
 }

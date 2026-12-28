@@ -1,8 +1,8 @@
-use crate::frame::read_next_frame_validated;
+use crate::frame::{encode_message_async, read_next_frame_validated};
 use crate::{
     AuthenticatedPeer, AuthoritySessionId, ClipboardHello, ClipboardPayload, ClipboardReason,
     FrameError, FrameMetadata, HandoffEnvelope, HandoffId, HostId, ProcessSessionId, WireMessage,
-    authenticate_hello, encode_message, write_frame,
+    authenticate_hello, write_frame,
 };
 use std::{
     collections::HashMap,
@@ -468,7 +468,13 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
             )),
             _ => None,
         };
-        let frame = match encode_message(&outbound.message, max_payload_bytes) {
+        let frame = match encode_message_async(
+            &outbound.message,
+            max_payload_bytes,
+            &outbound.cancellation,
+        )
+        .await
+        {
             Ok(frame) => frame,
             Err(error) => {
                 if let Some((handoff_epoch, snapshot_sequence, bytes)) = payload_trace {
@@ -616,9 +622,9 @@ fn message_handoff_id(message: &WireMessage) -> Option<HandoffId> {
 mod tests {
     use super::*;
     use crate::{
-        CertificateFingerprint, ClipboardData, ClipboardKind, ClipboardReason, HandoffEpoch,
-        NativeGeneration, OperationResult, OwnershipEpoch, OwnershipToken, SnapshotId,
-        SnapshotSequence, read_frame,
+        CertificateFingerprint, ClipboardData, ClipboardKind, ClipboardReason, ClipboardText,
+        HandoffEpoch, NativeGeneration, OperationResult, OwnershipEpoch, OwnershipToken,
+        SnapshotId, SnapshotSequence, encode_message, read_frame,
     };
     use std::sync::{
         Arc,
@@ -860,8 +866,8 @@ mod tests {
     async fn cancellation_releases_payload_already_owned_by_blocked_writer() {
         let (handle, mut receiver) = transport_queues();
         let handoff = envelope(7, 11, 22);
-        let bytes = Arc::<[u8]>::from(&b"payload"[..]);
-        let weak = Arc::downgrade(&bytes);
+        let text = ClipboardText::from_string("payload".to_owned());
+        let weak = text.downgrade();
         handle
             .try_send_payload(WireMessage::SnapshotDeliver(ClipboardPayload {
                 handoff: handoff.clone(),
@@ -869,10 +875,9 @@ mod tests {
                     source_process_session_id: ProcessSessionId::new(11),
                     sequence: SnapshotSequence::new(1),
                 },
-                data: ClipboardData::Text(bytes.clone()),
+                data: ClipboardData::Text(text),
             }))
             .unwrap();
-        drop(bytes);
         let (writer, _blocked_reader) = tokio::io::duplex(1);
         let writer_task = tokio::spawn(async move {
             let mut writer = writer;
@@ -900,7 +905,7 @@ mod tests {
             writer_task.await.unwrap(),
             Err(TransportError::Frame(FrameError::Canceled))
         ));
-        assert!(weak.upgrade().is_none());
+        assert!(!weak.is_alive());
     }
 
     #[test]
@@ -1023,5 +1028,83 @@ mod tests {
             TransportError::AuthenticatedHostMismatch.reason(),
             ClipboardReason::ProtocolError
         );
+    }
+
+    #[tokio::test]
+    async fn large_payload_encode_and_decode_do_not_block_concurrent_timer() {
+        let payload_bytes = 3 * 1024 * 1024;
+        let max_payload = 4 * 1024 * 1024;
+        let source_text = ClipboardText::from_string("a".repeat(payload_bytes));
+        assert_eq!(source_text.cached_sha256(), None);
+
+        let (handle, mut receiver) = transport_queues();
+        let (mut writer_stream, reader_stream) = tokio::io::duplex(64 * 1024);
+        let reader_cancel = CancellationToken::new();
+        let (mut inbound, reader_task) = spawn_reader(
+            reader_stream,
+            max_payload,
+            Duration::from_secs(10),
+            reader_cancel.clone(),
+            |_| Ok(()),
+        );
+        let writer_task = tokio::spawn(async move {
+            run_writer(
+                &mut writer_stream,
+                &mut receiver,
+                max_payload,
+                Duration::from_secs(10),
+            )
+            .await
+        });
+
+        let timer_ticks = Arc::new(AtomicUsize::new(0));
+        let timer_done = CancellationToken::new();
+        let timer_ticks_clone = timer_ticks.clone();
+        let timer_done_clone = timer_done.clone();
+        let timer_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                tokio::select! {
+                    _ = timer_done_clone.cancelled() => break,
+                    _ = interval.tick() => {
+                        timer_ticks_clone.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+
+        let message = WireMessage::SnapshotOffer(ClipboardPayload {
+            handoff: envelope(7, 11, 22),
+            snapshot_id: SnapshotId {
+                source_process_session_id: ProcessSessionId::new(11),
+                sequence: SnapshotSequence::new(1),
+            },
+            data: ClipboardData::Text(source_text.clone()),
+        });
+        handle.try_send_payload(message).unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_secs(10), inbound.payload_rx.recv())
+            .await
+            .unwrap()
+            .expect("reader delivered large payload");
+
+        timer_done.cancel();
+        timer_task.await.unwrap();
+
+        assert!(
+            timer_ticks.load(Ordering::Relaxed) > 0,
+            "concurrent Tokio timer task should make progress during large payload encode/decode"
+        );
+        let ClipboardData::Text(decoded_text) = delivered.data else {
+            panic!("expected ClipboardData::Text");
+        };
+        assert_eq!(decoded_text.len(), payload_bytes);
+        assert_eq!(decoded_text.cached_sha256(), source_text.cached_sha256());
+        assert_eq!(decoded_text.digest_computation_count(), 0);
+
+        handle.shutdown();
+        reader_cancel.cancel();
+        writer_task.await.unwrap().unwrap();
+        let _ = reader_task.await.unwrap();
     }
 }

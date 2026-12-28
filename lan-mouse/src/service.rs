@@ -340,7 +340,10 @@ impl Service {
                 _ = wait_for_capture_reconcile(&mut self.capture_reconcile_interval) => {
                     self.start_capture_reconcile();
                 }
-                _ = self.config.changed() => self.handle_config_change(),
+                res = self.config.changed() => match res {
+                    Ok(()) => self.handle_config_change(),
+                    Err(e) => log::warn!("error watching config file: {e}"),
+                },
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
         }
@@ -1028,15 +1031,15 @@ impl Service {
         let task_context = context.clone();
         let release = self.capture.release_handle();
         let task = spawn_local(async move {
-            let result = async {
-                controller
-                    .confirm_local_capture(&release, true, &task_cancellation)
-                    .await?;
-                controller
-                    .prepare(&task_context, readiness, &task_cancellation)
-                    .await
-            }
-            .await;
+            let result = controller
+                .prepare_with_local_capture(
+                    &task_context,
+                    readiness,
+                    &release,
+                    true,
+                    &task_cancellation,
+                )
+                .await;
             let _ = event_tx
                 .send(SwitchTaskEvent::Prepared {
                     task_epoch,
@@ -1160,20 +1163,9 @@ impl Service {
         self.capture.release();
         let release = self.capture.release_handle();
         let task = spawn_local(async move {
-            let readiness_result = if let Some(readiness) = readiness {
-                controller
-                    .publish_readiness(context.target, readiness, &task_cancellation)
-                    .await
-            } else {
-                Ok(())
-            };
-            let cancel_result = controller
-                .cancel(&context, reason, &task_cancellation)
+            let result = controller
+                .cleanup(&context, readiness, reason, &release, &task_cancellation)
                 .await;
-            let native_result = controller
-                .confirm_local_capture(&release, true, &task_cancellation)
-                .await;
-            let result = native_result.and(cancel_result).and(readiness_result);
             let _ = event_tx
                 .send(SwitchTaskEvent::CleanupFinished {
                     task_epoch,
