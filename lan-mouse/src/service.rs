@@ -344,7 +344,10 @@ impl Service {
                 _ = wait_for_capture_reconcile(&mut self.capture_reconcile_interval) => {
                     self.start_capture_reconcile();
                 }
-                _ = self.config.changed() => self.handle_config_change(),
+                res = self.config.changed() => match res {
+                    Ok(()) => self.handle_config_change(),
+                    Err(e) => log::warn!("error watching config file: {e}"),
+                },
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
         }
