@@ -11,8 +11,7 @@ use gtk::{
 };
 
 use lan_mouse_ipc::{
-    ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter,
-    Position,
+    ClientConfig, ClientHandle, ClientState, FrontendRequest, FrontendRequestWriter, Position,
 };
 
 use crate::{
@@ -391,15 +390,17 @@ impl Window {
     }
 
     fn request_port_change(&self) {
-        let port = self
-            .imp()
-            .port_entry
-            .get()
-            .text()
-            .as_str()
-            .parse::<u16>()
-            .unwrap_or(DEFAULT_PORT);
-        self.request(FrontendRequest::ChangePort(port));
+        let text = self.imp().port_entry.text();
+        match crate::validation::validate_port(text.as_str()) {
+            Ok(port) => {
+                self.imp().set_port_validation_error(None);
+                self.request(FrontendRequest::ChangePort(port));
+            }
+            Err(msg) => {
+                self.imp().set_port_validation_error(Some(msg));
+                self.imp().port_edit_apply.set_sensitive(false);
+            }
+        }
     }
 
     fn request_capture(&self) {

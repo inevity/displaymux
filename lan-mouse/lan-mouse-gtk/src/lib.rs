@@ -8,6 +8,7 @@ mod key_row;
 mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
+mod validation;
 mod window;
 
 use std::{env, process, str, sync::OnceLock};
@@ -322,3 +323,153 @@ fn build_ui(app: &Application) {
         window.present();
     }
 }
+
+#[cfg(test)]
+mod widget_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use adw::subclass::prelude::ObjectSubclassIsExt;
+    use gtk::{
+        glib::{self, closure_local},
+        prelude::*,
+    };
+    use lan_mouse_ipc::{ClientConfig, ClientState};
+
+    use crate::{
+        client_object::ClientObject, client_row::ClientRow,
+        fingerprint_window::FingerprintWindow, validation, window::Window,
+    };
+
+    const VALID_FP: &str = "00:01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:\
+                            10:11:12:13:14:15:16:17:18:19:1a:1b:1c:1d:1e:1f";
+
+    #[test]
+    fn gtk_widgets_enforce_inline_validation_and_accessibility() {
+        if gtk::init().is_err() {
+            return;
+        }
+        adw::init().expect("libadwaita init");
+        gtk::gio::resources_register_include!("lan-mouse.gresource")
+            .expect("register gresources");
+
+        // 1. Shared helper toggles CSS error class, label text/visibility, and parent ListBoxRow.
+        let entry = gtk::Entry::new();
+        let label = gtk::Label::new(None);
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&label));
+        row.set_visible(false);
+        label.set_visible(false);
+
+        validation::set_validation_error(&entry, &label, Some(validation::PORT_RANGE_ERROR));
+        assert!(entry.has_css_class("error"));
+        assert_eq!(label.text(), validation::PORT_RANGE_ERROR);
+        assert!(label.is_visible());
+        assert!(row.is_visible());
+
+        validation::set_validation_error(&entry, &label, None);
+        assert!(!entry.has_css_class("error"));
+        assert_eq!(label.text(), "");
+        assert!(!label.is_visible());
+        assert!(!row.is_visible());
+
+        // 2. ClientRow blocks invalid port emissions and clears on valid input or set_port.
+        let client_obj = ClientObject::new(0, ClientConfig::default(), ClientState::default());
+        let client_row = ClientRow::new(&client_obj);
+        client_row.bind(&client_obj);
+
+        let emitted_ports: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+        let emitted_ports_clone = emitted_ports.clone();
+        client_row.connect_closure(
+            "request-port-change",
+            false,
+            closure_local!(move |_row: ClientRow, port: u32| {
+                emitted_ports_clone.borrow_mut().push(port);
+            }),
+        );
+
+        for invalid in ["0", "70000", "abc"] {
+            client_row.imp().port.set_text(invalid);
+            assert!(client_row.imp().port.has_css_class("error"));
+            assert!(client_row.imp().port_error_label.is_visible());
+            assert_eq!(
+                client_row.imp().port_error_label.text(),
+                validation::PORT_RANGE_ERROR
+            );
+        }
+        assert!(emitted_ports.borrow().is_empty());
+
+        client_row.imp().port.set_text("5050");
+        assert!(!client_row.imp().port.has_css_class("error"));
+        assert!(!client_row.imp().port_error_label.is_visible());
+        assert_eq!(*emitted_ports.borrow(), vec![5050]);
+
+        // set_port clears active validation errors when syncing backend state.
+        client_row.imp().port.set_text("0");
+        assert!(client_row.imp().port.has_css_class("error"));
+        client_row.set_port(4242);
+        assert!(!client_row.imp().port.has_css_class("error"));
+        assert!(!client_row.imp().port_error_label.is_visible());
+
+        // 3. FingerprintWindow validates on open, on change, and on confirm.
+        let fp_win = FingerprintWindow::new(None);
+        fp_win.present();
+        let confirmed: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let confirmed_clone = confirmed.clone();
+        fp_win.connect_closure(
+            "confirm-clicked",
+            false,
+            closure_local!(move |_w: FingerprintWindow, desc: String, fp: String| {
+                confirmed_clone.borrow_mut().push((desc, fp));
+            }),
+        );
+
+        assert!(fp_win.imp().description.has_css_class("error"));
+        assert!(fp_win.imp().description_error_label.is_visible());
+        assert!(fp_win.imp().fingerprint.has_css_class("error"));
+        assert!(fp_win.imp().fingerprint_error_label.is_visible());
+        assert!(!fp_win.imp().confirm_button.is_sensitive());
+
+        // Malformed fingerprint keeps confirm disabled.
+        fp_win.imp().description.set_text("Workstation");
+        fp_win.imp().fingerprint.set_text("not-valid");
+        assert!(!fp_win.imp().description.has_css_class("error"));
+        assert!(fp_win.imp().fingerprint.has_css_class("error"));
+        assert_eq!(
+            fp_win.imp().fingerprint_error_label.text(),
+            validation::FINGERPRINT_FORMAT_ERROR
+        );
+        assert!(!fp_win.imp().confirm_button.is_sensitive());
+
+        // Valid uppercase fingerprint enables confirm and emits normalized lowercase.
+        fp_win.imp().fingerprint.set_text(&VALID_FP.to_uppercase());
+        assert!(!fp_win.imp().fingerprint.has_css_class("error"));
+        assert!(!fp_win.imp().fingerprint_error_label.is_visible());
+        assert!(fp_win.imp().confirm_button.is_sensitive());
+        fp_win.imp().confirm_button.emit_clicked();
+        assert_eq!(
+            *confirmed.borrow(),
+            vec![("Workstation".to_owned(), VALID_FP.to_owned())]
+        );
+        fp_win.close();
+
+        // 4. Window port validation disables apply, blocks activate, and clears on cancel.
+        let window: Window = gtk::glib::Object::builder().build();
+        window.present();
+        for invalid in ["0", "70000", "abc"] {
+            window.imp().port_entry.set_text(invalid);
+            assert!(window.imp().port_entry.has_css_class("error"));
+            assert!(window.imp().port_error_label.is_visible());
+            assert!(!window.imp().port_edit_apply.is_sensitive());
+            // Pressing Enter while invalid must not reach frontend_request_writer (which is None).
+            window.imp().port_entry.emit_by_name::<()>("activate", &[]);
+        }
+
+        window.imp().port_edit_cancel.emit_clicked();
+        assert!(!window.imp().port_entry.has_css_class("error"));
+        assert!(!window.imp().port_error_label.is_visible());
+        assert!(!window.imp().port_edit_apply.is_visible());
+        assert!(!window.imp().port_edit_cancel.is_visible());
+        window.close();
+    }
+}
+

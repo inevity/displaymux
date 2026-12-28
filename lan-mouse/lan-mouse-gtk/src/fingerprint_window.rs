@@ -17,6 +17,7 @@ impl FingerprintWindow {
             window.imp().fingerprint.set_property("text", fp);
             window.imp().fingerprint.set_property("editable", false);
         }
+        window.imp().validate_inputs();
         window
     }
 }
