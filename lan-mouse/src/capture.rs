@@ -18,7 +18,7 @@ use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    connect::LanMouseConnection, notification::SwitchFailureReason, switch::CaptureReleaser,
+    connect::LanMouseConnectionSender, notification::SwitchFailureReason, switch::CaptureReleaser,
 };
 
 pub(crate) struct Capture {
@@ -128,8 +128,6 @@ pub(crate) enum ICaptureEvent {
         handle: CaptureHandle,
         reason: CaptureReleaseReason,
     },
-    /// A peer readiness/session update was received on the outgoing connection.
-    PeerReadiness(u64),
     /// Sending input failed before the connection task published readiness loss.
     PeerTransportFailed(u64),
     /// A valid active peer requested return-to-server release.
@@ -184,13 +182,59 @@ enum CaptureRequest {
     SetReleaseBind(Vec<scancode::Linux>),
     /// Resume a released edge when the backend still has authoritative focus.
     ResumeIfFocused(CaptureHandle, u64),
+    /// Session-scoped protocol Ack from an outgoing peer.
+    PeerAck {
+        handle: CaptureHandle,
+        ownership: Ownership,
+    },
+    /// Session-scoped protocol Leave from an outgoing peer.
+    PeerLeave {
+        handle: CaptureHandle,
+        ownership: Ownership,
+    },
+    /// Session-scoped protocol ReleaseRequest from an outgoing peer.
+    PeerReleaseRequest {
+        handle: CaptureHandle,
+        ownership: Ownership,
+        release_epoch: u64,
+    },
+    /// Session-scoped protocol Readiness update from an outgoing peer.
+    PeerReadiness {
+        handle: CaptureHandle,
+        keyboard_ready: bool,
+        pointer_ready: bool,
+        session_epoch: u64,
+    },
 }
 
 impl Capture {
     pub(crate) fn new(
         backend: Option<input_capture::Backend>,
-        conn: LanMouseConnection,
+        conn: LanMouseConnectionSender,
         release_bind: Vec<scancode::Linux>,
+    ) -> Self {
+        Self::build(backend, conn, release_bind, |capture_task| {
+            spawn_local(capture_task.run())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_disabled_for_test(
+        conn: LanMouseConnectionSender,
+        release_bind: Vec<scancode::Linux>,
+    ) -> Self {
+        Self::build(None, conn, release_bind, |mut capture_task| {
+            spawn_local(async move {
+                let _ = capture_task.wait_while_disabled().await;
+            })
+        })
+    }
+
+    fn build(
+        backend: Option<input_capture::Backend>,
+        conn: LanMouseConnectionSender,
+        release_bind: Vec<scancode::Linux>,
+        spawn: impl FnOnce(CaptureTask) -> JoinHandle<()>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -217,7 +261,7 @@ impl Capture {
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
         };
-        let task = spawn_local(capture_task.run());
+        let task = spawn(capture_task);
         Self {
             context,
             native_released,
@@ -316,6 +360,46 @@ impl Capture {
         self.gate.borrow_mut().disarm(lease_epoch);
     }
 
+    pub(crate) fn peer_ack(&self, handle: CaptureHandle, ownership: Ownership) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::PeerAck { handle, ownership });
+    }
+
+    pub(crate) fn peer_leave(&self, handle: CaptureHandle, ownership: Ownership) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::PeerLeave { handle, ownership });
+    }
+
+    pub(crate) fn peer_release_request(
+        &self,
+        handle: CaptureHandle,
+        ownership: Ownership,
+        release_epoch: u64,
+    ) {
+        let _ = self.request_tx.send(CaptureRequest::PeerReleaseRequest {
+            handle,
+            ownership,
+            release_epoch,
+        });
+    }
+
+    pub(crate) fn peer_readiness(
+        &self,
+        handle: CaptureHandle,
+        keyboard_ready: bool,
+        pointer_ready: bool,
+        session_epoch: u64,
+    ) {
+        let _ = self.request_tx.send(CaptureRequest::PeerReadiness {
+            handle,
+            keyboard_ready,
+            pointer_ready,
+            session_epoch,
+        });
+    }
+
     pub(crate) fn context_epoch(&self) -> u64 {
         self.context.epoch()
     }
@@ -402,7 +486,7 @@ struct CaptureTask {
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
-    conn: LanMouseConnection,
+    conn: LanMouseConnectionSender,
     event_tx: Sender<ICaptureEvent>,
     gate: Rc<RefCell<CaptureGate>>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
@@ -447,25 +531,58 @@ impl CaptureTask {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
             }
-            loop {
-                tokio::select! {
-                    r = self.request_rx.recv() => match r.expect("channel closed") {
-                        CaptureRequest::Reenable => break,
-                        CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
-                        CaptureRequest::Destroy(h) => self.remove_capture(h),
-                        CaptureRequest::Release(completion) => {
-                            self.gate.borrow_mut().clear();
-                            if let Some(completion) = completion {
-                                let _ = completion.send(self.native_released.get());
+            if !self.wait_while_disabled().await {
+                return;
+            }
+        }
+    }
+
+    async fn wait_while_disabled(&mut self) -> bool {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.cancellation_token.cancelled() => return false,
+                r = self.request_rx.recv() => match r.expect("channel closed") {
+                    CaptureRequest::Reenable => return true,
+                    CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
+                    CaptureRequest::Destroy(h) => self.remove_capture(h),
+                    CaptureRequest::Release(completion) => {
+                        self.gate.borrow_mut().clear();
+                        if let Some(completion) = completion {
+                            let _ = completion.send(self.native_released.get());
+                        }
+                    }
+                    CaptureRequest::SetReleaseBind(bind) => {
+                        self.release_bind.borrow_mut().clone_from(&bind);
+                    }
+                    CaptureRequest::ResumeIfFocused(..)
+                    | CaptureRequest::PeerAck { .. }
+                    | CaptureRequest::PeerLeave { .. }
+                    | CaptureRequest::PeerReadiness { .. } => {}
+                    CaptureRequest::PeerReleaseRequest {
+                        handle,
+                        ownership,
+                        release_epoch,
+                    } => {
+                        if self.released_ownership == Some((handle, ownership)) {
+                            if let Err(error) = self
+                                .conn
+                                .send(
+                                    ProtoEvent::ReleaseAck {
+                                        ownership,
+                                        release_epoch,
+                                    },
+                                    handle,
+                                )
+                                .await
+                            {
+                                log::warn!(
+                                    "failed to acknowledge release epoch {release_epoch}: {error}"
+                                );
                             }
                         }
-                        CaptureRequest::SetReleaseBind(bind) => {
-                            self.release_bind.borrow_mut().clone_from(&bind);
-                        }
-                        CaptureRequest::ResumeIfFocused(..) => {}
-                    },
-                    _ = self.cancellation_token.cancelled() => return,
-                }
+                    }
+                },
             }
         }
     }
@@ -494,6 +611,11 @@ impl CaptureTask {
         }
 
         let r = self.do_capture_session(&mut capture).await;
+        self.gate.borrow_mut().clear();
+        self.active_client = None;
+        self.active_ownership = None;
+        self.active_peer_session_epoch = None;
+        self.diagnostic_active_lease_epoch = None;
 
         // FIXME replace with async drop when stabilized
         let cleanup = capture.terminate().await;
@@ -522,6 +644,8 @@ impl CaptureTask {
         let mut observed_epoch = context.epoch();
         loop {
             tokio::select! {
+                biased;
+                _ = self.cancellation_token.cancelled() => break,
                 _ = context.changed() => {
                     let epoch = context.epoch();
                     if epoch != observed_epoch {
@@ -531,132 +655,125 @@ impl CaptureTask {
                         self.event_tx.send(ICaptureEvent::ContextInvalidated).expect("channel closed");
                     }
                 },
+                e = self.request_rx.recv() => {
+                    let request = e.expect("channel closed");
+                    self.handle_session_request(capture, &context, request).await?;
+                },
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
                 },
-                (handle, event) = self.conn.recv() => {
-                    if let Some(active) = self.active_client {
-                        if handle != active {
-                            // we only care about events coming from the client we are currently connected to
-                            // only `Ack` and `Leave` are relevant
-                            continue
-                        }
-                    }
+            }
+        }
+        Ok(())
+    }
 
-                    match event {
-                        // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack { ownership }
-                            if self.active_client == Some(handle)
-                                && self.active_ownership == Some(ownership) => {
-                            log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
-                        }
-                        // client disconnected
-                        ProtoEvent::Leave { ownership }
-                            if self.active_client == Some(handle)
-                                && self.active_ownership == Some(ownership) => {
-                            log::info!("releasing capture: left remote client device region");
-                            self.release_capture(capture, CaptureReleaseReason::PeerLeft)
-                                .await?;
+    async fn handle_session_request(
+        &mut self,
+        capture: &mut InputCapture,
+        context: &CaptureContext,
+        request: CaptureRequest,
+    ) -> Result<(), CaptureError> {
+        match request {
+            CaptureRequest::Reenable => { /* already active */ }
+            CaptureRequest::Release(completion) => {
+                self.gate.borrow_mut().clear();
+                if completion.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                    return Ok(());
+                }
+                let result = self
+                    .release_capture(capture, CaptureReleaseReason::ServiceRequested)
+                    .await;
+                if let Some(completion) = completion {
+                    let _ = completion.send(result.is_ok());
+                }
+                result?;
+            }
+            CaptureRequest::Create(h, p, t) => {
+                self.add_capture(h, p, t);
+                capture.create(h, p).await?;
+            }
+            CaptureRequest::Destroy(h) => {
+                self.remove_capture(h);
+                capture.destroy(h).await?;
+            }
+            CaptureRequest::SetReleaseBind(bind) => {
+                self.release_bind.borrow_mut().clone_from(&bind);
+            }
+            CaptureRequest::ResumeIfFocused(handle, context_epoch) => {
+                if !context.is_current(context_epoch) {
+                    return Ok(());
+                }
+                if capture.resume_if_focused(handle, context_epoch).await? {
+                    log::info!("resuming still-focused edge for client {handle}");
+                } else {
+                    log::info!(
+                        "capture grant for client {handle} is waiting for a new edge crossing"
+                    );
+                }
+            }
+            CaptureRequest::PeerAck { handle, ownership } => {
+                if self.active_client == Some(handle) && self.active_ownership == Some(ownership) {
+                    log::info!("client {handle} acknowledged the connection!");
+                    self.state = State::Sending;
+                }
+            }
+            CaptureRequest::PeerLeave { handle, ownership } => {
+                if self.active_client == Some(handle) && self.active_ownership == Some(ownership) {
+                    log::info!("releasing capture: left remote client device region");
+                    self.release_capture(capture, CaptureReleaseReason::PeerLeft)
+                        .await?;
+                }
+            }
+            CaptureRequest::PeerReadiness {
+                handle,
+                keyboard_ready,
+                pointer_ready,
+                session_epoch,
+            } => {
+                if self.active_client == Some(handle)
+                    && (!keyboard_ready
+                        || !pointer_ready
+                        || self.active_peer_session_epoch != Some(session_epoch))
+                {
+                    self.state = State::WaitingForAck;
+                    log::warn!("pausing input delivery: peer input readiness changed");
+                }
+            }
+            CaptureRequest::PeerReleaseRequest {
+                handle,
+                ownership,
+                release_epoch,
+            } => {
+                let active =
+                    self.active_client == Some(handle) && self.active_ownership == Some(ownership);
+                if !active && self.released_ownership != Some((handle, ownership)) {
+                    return Ok(());
+                }
+                log::info!("releasing capture for peer request epoch {release_epoch}");
+                if active {
+                    self.event_tx
+                        .send(ICaptureEvent::PeerReleaseStarted {
+                            handle,
+                            release_epoch,
+                        })
+                        .expect("channel closed");
+                    self.release_capture(capture, CaptureReleaseReason::PeerReleaseRequested)
+                        .await?;
+                }
+                if let Err(error) = self
+                    .conn
+                    .send(
+                        ProtoEvent::ReleaseAck {
+                            ownership,
+                            release_epoch,
                         },
-                        ProtoEvent::Readiness {
-                            keyboard_ready,
-                            pointer_ready,
-                            session_epoch,
-                        } => {
-                            if self.active_client == Some(handle)
-                                && (!keyboard_ready
-                                    || !pointer_ready
-                                    || self.active_peer_session_epoch != Some(session_epoch))
-                            {
-                                self.state = State::WaitingForAck;
-                                log::warn!(
-                                    "pausing input delivery: peer input readiness changed"
-                                );
-                            }
-                            self.event_tx
-                                .send(ICaptureEvent::PeerReadiness(handle))
-                                .expect("channel closed");
-                        }
-                        ProtoEvent::Hello { .. } => {
-                            self.event_tx
-                                .send(ICaptureEvent::PeerReadiness(handle))
-                                .expect("channel closed");
-                        }
-                        ProtoEvent::ReleaseRequest { ownership, release_epoch } => {
-                            let active = self.active_client == Some(handle)
-                                && self.active_ownership == Some(ownership);
-                            if !active && self.released_ownership != Some((handle, ownership)) {
-                                continue;
-                            }
-                            log::info!(
-                                "releasing capture for peer request epoch {release_epoch}"
-                            );
-                            if active {
-                                self.event_tx
-                                    .send(ICaptureEvent::PeerReleaseStarted {
-                                        handle,
-                                        release_epoch,
-                                    })
-                                    .expect("channel closed");
-                                self.release_capture(
-                                    capture,
-                                    CaptureReleaseReason::PeerReleaseRequested,
-                                )
-                                .await?;
-                            }
-                            if let Err(error) = self
-                                .conn
-                                .send(ProtoEvent::ReleaseAck { ownership, release_epoch }, handle)
-                                .await
-                            {
-                                log::warn!(
-                                    "failed to acknowledge release epoch {release_epoch}: {error}"
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                },
-                e = self.request_rx.recv() => match e.expect("channel closed") {
-                    CaptureRequest::Reenable => { /* already active */ },
-                    CaptureRequest::Release(completion) => {
-                        if completion.as_ref().is_some_and(oneshot::Sender::is_closed) {
-                            continue;
-                        }
-                        self.gate.borrow_mut().clear();
-                        let result = self
-                            .release_capture(capture, CaptureReleaseReason::ServiceRequested)
-                            .await;
-                        if let Some(completion) = completion {
-                            let _ = completion.send(result.is_ok());
-                        }
-                        result?;
-                    }
-                    CaptureRequest::Create(h, p, t) => {
-                        self.add_capture(h, p, t);
-                        capture.create(h, p).await?;
-                    }
-                    CaptureRequest::Destroy(h) => {
-                        self.remove_capture(h);
-                        capture.destroy(h).await?;
-                    }
-                    CaptureRequest::SetReleaseBind(bind) => {
-                        self.release_bind.borrow_mut().clone_from(&bind);
-                    }
-                    CaptureRequest::ResumeIfFocused(handle, context_epoch) => {
-                        if !context.is_current(context_epoch) { continue; }
-                        if capture.resume_if_focused(handle, context_epoch).await? {
-                            log::info!("resuming still-focused edge for client {handle}");
-                        } else {
-                            log::info!(
-                                "capture grant for client {handle} is waiting for a new edge crossing"
-                            );
-                        }
-                    }
-                },
-                _ = self.cancellation_token.cancelled() => break,
+                        handle,
+                    )
+                    .await
+                {
+                    log::warn!("failed to acknowledge release epoch {release_epoch}: {error}");
+                }
             }
         }
         Ok(())
@@ -1110,6 +1227,460 @@ mod tests {
             };
             assert_eq!(release.release().await, completed);
         }
+    }
+
+    fn make_test_capture_task() -> (
+        CaptureTask,
+        Receiver<ICaptureEvent>,
+        Receiver<(lan_mouse_ipc::ClientHandle, ProtoEvent)>,
+    ) {
+        let (_request_tx, request_rx) = channel();
+        let (event_tx, event_rx) = channel();
+        let (conn, sent_rx) = LanMouseConnectionSender::for_test();
+        let task = CaptureTask {
+            context: CaptureContext::default(),
+            native_released: Rc::new(Cell::new(false)),
+            source_epoch: 11,
+            active_ownership: None,
+            released_ownership: None,
+            diagnostic_active_lease_epoch: None,
+            active_peer_session_epoch: None,
+            active_client: None,
+            backend: Some(input_capture::Backend::Dummy),
+            cancellation_token: CancellationToken::new(),
+            captures: Default::default(),
+            conn,
+            event_tx,
+            gate: Rc::new(RefCell::new(CaptureGate::default())),
+            release_bind: Rc::new(RefCell::new(Vec::new())),
+            request_rx,
+            state: State::WaitingForAck,
+        };
+        (task, event_rx, sent_rx)
+    }
+
+    fn make_test_capture_pair() -> (
+        Capture,
+        CaptureTask,
+        Receiver<(lan_mouse_ipc::ClientHandle, ProtoEvent)>,
+    ) {
+        let (request_tx, request_rx) = channel();
+        let (event_tx, event_rx) = channel();
+        let cancellation_token = CancellationToken::new();
+        let gate = Rc::new(RefCell::new(CaptureGate::default()));
+        let context = CaptureContext::default();
+        let native_released = Rc::new(Cell::new(false));
+        let (conn, sent_rx) = LanMouseConnectionSender::for_test();
+        let task = CaptureTask {
+            context: context.clone(),
+            native_released: native_released.clone(),
+            source_epoch: 11,
+            active_ownership: None,
+            released_ownership: None,
+            diagnostic_active_lease_epoch: None,
+            active_peer_session_epoch: None,
+            active_client: None,
+            backend: Some(input_capture::Backend::Dummy),
+            cancellation_token: cancellation_token.clone(),
+            captures: Default::default(),
+            conn,
+            event_tx,
+            gate: gate.clone(),
+            release_bind: Rc::new(RefCell::new(vec![
+                scancode::Linux::KeyLeftCtrl,
+                scancode::Linux::KeyLeftShift,
+            ])),
+            request_rx,
+            state: State::WaitingForAck,
+        };
+        let capture = Capture {
+            context,
+            native_released,
+            cancellation_token,
+            gate,
+            request_tx,
+            task: spawn_local(async {}),
+            event_rx,
+        };
+        (capture, task, sent_rx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disarm_blocks_ready_capture_begin_from_emitting_enter() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut capture_ctl, mut task, mut sent_rx) = make_test_capture_pair();
+                let context = task.context.clone();
+                let mut input_capture = InputCapture::with_context(
+                    Some(input_capture::Backend::Dummy),
+                    context.clone(),
+                )
+                .await
+                .unwrap();
+
+                task.add_capture(4, Position::Left, CaptureType::Default);
+                input_capture.create(4, Position::Left).await.unwrap();
+
+                // Ensure DummyInputCapture's initial CaptureEvent::Begin tick is already ready.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+
+                capture_ctl.arm(4, 7, 22, context.epoch(), Duration::from_secs(1));
+                assert!(capture_ctl.gate.borrow().armed.is_some());
+
+                // Revoke synchronously before the session loop polls capture.next().
+                capture_ctl.disarm(7);
+                assert!(capture_ctl.gate.borrow().armed.is_none());
+
+                let cancel = task.cancellation_token.clone();
+                let driver = async {
+                    let mut saw_candidate = false;
+                    while let Some(event) = capture_ctl.event_rx.recv().await {
+                        match event {
+                            ICaptureEvent::CommitRequested { decision, .. } => {
+                                let _ = decision.send(true);
+                                panic!("disarmed permit must not request commit authorization");
+                            }
+                            ICaptureEvent::CaptureCandidate(4, _) => {
+                                saw_candidate = true;
+                                cancel.cancel();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(saw_candidate);
+                };
+
+                let (session_res, ()) =
+                    futures::join!(task.do_capture_session(&mut input_capture), driver);
+                session_res.unwrap();
+                drop(task);
+                assert!(
+                    sent_rx.recv().await.is_none(),
+                    "disarmed permit must not emit ProtoEvent::Enter"
+                );
+                input_capture.terminate().await.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_handle_blocks_ready_capture_begin_from_emitting_enter() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut capture_ctl, mut task, mut sent_rx) = make_test_capture_pair();
+                let context = task.context.clone();
+                let mut input_capture = InputCapture::with_context(
+                    Some(input_capture::Backend::Dummy),
+                    context.clone(),
+                )
+                .await
+                .unwrap();
+
+                task.add_capture(4, Position::Left, CaptureType::Default);
+                input_capture.create(4, Position::Left).await.unwrap();
+
+                // Ensure DummyInputCapture's initial CaptureEvent::Begin tick is already ready.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+
+                capture_ctl.arm(4, 7, 22, context.epoch(), Duration::from_secs(1));
+                assert!(capture_ctl.gate.borrow().armed.is_some());
+
+                let release_handle = capture_ctl.release_handle();
+                let release_fut = release_handle.release();
+
+                let cancel = task.cancellation_token.clone();
+                let driver = async {
+                    let mut saw_candidate = false;
+                    while let Some(event) = capture_ctl.event_rx.recv().await {
+                        match event {
+                            ICaptureEvent::CommitRequested { decision, .. } => {
+                                let _ = decision.send(true);
+                                panic!("released permit must not request commit authorization");
+                            }
+                            ICaptureEvent::CaptureCandidate(4, _) => {
+                                saw_candidate = true;
+                                cancel.cancel();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(saw_candidate);
+                };
+
+                let (released, session_res, ()) = futures::join!(
+                    release_fut,
+                    task.do_capture_session(&mut input_capture),
+                    driver
+                );
+                assert!(released);
+                session_res.unwrap();
+                drop(task);
+                assert!(
+                    sent_rx.recv().await.is_none(),
+                    "released permit must not emit ProtoEvent::Enter"
+                );
+                input_capture.terminate().await.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_ack_and_active_readiness_loss_transition_capture_task_state() {
+        let (mut task, _event_rx, _sent_rx) = make_test_capture_task();
+        let context = task.context.clone();
+        let mut capture =
+            InputCapture::with_context(Some(input_capture::Backend::Dummy), context.clone())
+                .await
+                .unwrap();
+
+        let ownership = Ownership {
+            source_epoch: 11,
+            receiver_epoch: 22,
+            lease_epoch: 7,
+        };
+        task.active_client = Some(1);
+        task.active_ownership = Some(ownership);
+        task.active_peer_session_epoch = Some(22);
+        task.state = State::WaitingForAck;
+
+        // Mismatched handle or ownership must not transition to Sending.
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerAck {
+                handle: 2,
+                ownership,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.state, State::WaitingForAck);
+
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerAck {
+                handle: 1,
+                ownership,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.state, State::Sending);
+
+        // Non-active peer readiness loss must not pause active peer delivery.
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerReadiness {
+                handle: 2,
+                keyboard_ready: false,
+                pointer_ready: false,
+                session_epoch: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.state, State::Sending);
+
+        // Active peer readiness loss pauses delivery back to WaitingForAck.
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerReadiness {
+                handle: 1,
+                keyboard_ready: false,
+                pointer_ready: true,
+                session_epoch: 22,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.state, State::WaitingForAck);
+
+        // Re-ack and verify changed session_epoch also pauses delivery.
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerAck {
+                handle: 1,
+                ownership,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.state, State::Sending);
+
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerReadiness {
+                handle: 1,
+                keyboard_ready: true,
+                pointer_ready: true,
+                session_epoch: 23,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.state, State::WaitingForAck);
+        capture.terminate().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_leave_releases_active_capture_and_emits_client_released() {
+        let (mut task, mut event_rx, mut sent_rx) = make_test_capture_task();
+        let context = task.context.clone();
+        let mut capture =
+            InputCapture::with_context(Some(input_capture::Backend::Dummy), context.clone())
+                .await
+                .unwrap();
+
+        let ownership = Ownership {
+            source_epoch: 11,
+            receiver_epoch: 22,
+            lease_epoch: 7,
+        };
+        task.active_client = Some(1);
+        task.active_ownership = Some(ownership);
+        task.active_peer_session_epoch = Some(22);
+        task.state = State::Sending;
+
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerLeave {
+                handle: 1,
+                ownership,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(task.active_client, None);
+        assert_eq!(task.active_ownership, None);
+        assert_eq!(task.released_ownership, Some((1, ownership)));
+
+        // Modifier reset followed by Leave.
+        let (h1, e1) = sent_rx.recv().await.unwrap();
+        assert_eq!(h1, 1);
+        assert!(matches!(
+            e1,
+            ProtoEvent::Input {
+                ownership: o,
+                event: Event::Keyboard(KeyboardEvent::Modifiers {
+                    depressed: 0,
+                    latched: 0,
+                    locked: 0,
+                    group: 0,
+                }),
+            } if o == ownership
+        ));
+        let (h2, e2) = sent_rx.recv().await.unwrap();
+        assert_eq!(h2, 1);
+        assert_eq!(e2, ProtoEvent::Leave { ownership });
+
+        assert!(matches!(
+            event_rx.recv().await.unwrap(),
+            ICaptureEvent::ClientReleased {
+                handle: 1,
+                reason: CaptureReleaseReason::PeerLeft,
+            }
+        ));
+        capture.terminate().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_release_request_releases_capture_and_emits_matching_release_ack() {
+        let (mut task, mut event_rx, mut sent_rx) = make_test_capture_task();
+        let context = task.context.clone();
+        let mut capture =
+            InputCapture::with_context(Some(input_capture::Backend::Dummy), context.clone())
+                .await
+                .unwrap();
+
+        let ownership = Ownership {
+            source_epoch: 11,
+            receiver_epoch: 22,
+            lease_epoch: 7,
+        };
+        task.active_client = Some(1);
+        task.active_ownership = Some(ownership);
+        task.active_peer_session_epoch = Some(22);
+        task.state = State::Sending;
+
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerReleaseRequest {
+                handle: 1,
+                ownership,
+                release_epoch: 42,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(task.active_client, None);
+        assert_eq!(task.released_ownership, Some((1, ownership)));
+
+        assert!(matches!(
+            event_rx.recv().await.unwrap(),
+            ICaptureEvent::PeerReleaseStarted {
+                handle: 1,
+                release_epoch: 42,
+            }
+        ));
+        assert!(matches!(
+            event_rx.recv().await.unwrap(),
+            ICaptureEvent::ClientReleased {
+                handle: 1,
+                reason: CaptureReleaseReason::PeerReleaseRequested,
+            }
+        ));
+
+        // Modifiers reset, Leave, then ReleaseAck with matching ownership.
+        let _ = sent_rx.recv().await.unwrap();
+        assert_eq!(
+            sent_rx.recv().await.unwrap(),
+            (1, ProtoEvent::Leave { ownership })
+        );
+        assert_eq!(
+            sent_rx.recv().await.unwrap(),
+            (
+                1,
+                ProtoEvent::ReleaseAck {
+                    ownership,
+                    release_epoch: 42,
+                }
+            )
+        );
+
+        // Retransmitted ReleaseRequest for released_ownership still emits ReleaseAck.
+        task.handle_session_request(
+            &mut capture,
+            &context,
+            CaptureRequest::PeerReleaseRequest {
+                handle: 1,
+                ownership,
+                release_epoch: 43,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent_rx.recv().await.unwrap(),
+            (
+                1,
+                ProtoEvent::ReleaseAck {
+                    ownership,
+                    release_epoch: 43,
+                }
+            )
+        );
+        capture.terminate().await.unwrap();
     }
 
     #[test]
