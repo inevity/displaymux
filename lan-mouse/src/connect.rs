@@ -1,15 +1,17 @@
 use crate::client::ClientManager;
 use crate::config::local_commit;
+use crate::crypto;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
 use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
+use rustls::pki_types::CertificateDer;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 use thiserror::Error;
@@ -47,9 +49,60 @@ const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECTION_SEND_TIMEOUT: Duration = CONNECTION_MAINTENANCE_INTERVAL;
 
+type AuthorizedKeys = Arc<RwLock<HashMap<String, String>>>;
+
+#[derive(Clone, Debug, Default)]
+struct PeerIdentity {
+    hostname: Option<String>,
+    switch_target: Option<String>,
+}
+
+fn is_authorized_peer_fingerprint(
+    presented_fingerprint: &str,
+    authorized_keys: &HashMap<String, String>,
+    peer: &PeerIdentity,
+) -> bool {
+    if authorized_keys.is_empty() {
+        return false;
+    }
+
+    let mut matched_target_entry = false;
+    for (fingerprint, description) in authorized_keys {
+        let matches_target = peer
+            .hostname
+            .as_deref()
+            .is_some_and(|hostname| description == hostname)
+            || peer
+                .switch_target
+                .as_deref()
+                .is_some_and(|target| description == target);
+        if matches_target {
+            matched_target_entry = true;
+            if fingerprint
+                .trim()
+                .eq_ignore_ascii_case(presented_fingerprint)
+            {
+                return true;
+            }
+        }
+    }
+
+    if matched_target_entry {
+        return false;
+    }
+
+    authorized_keys.keys().any(|fingerprint| {
+        fingerprint
+            .trim()
+            .eq_ignore_ascii_case(presented_fingerprint)
+    })
+}
+
 async fn connect(
     addr: SocketAddr,
     cert: Certificate,
+    authorized_keys: AuthorizedKeys,
+    peer_identity: PeerIdentity,
 ) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, LanMouseConnectionError)> {
     log::info!("connecting to {addr} ...");
     let conn = Arc::new(
@@ -58,10 +111,35 @@ async fn connect(
             .map_err(|e| (addr, e.into()))?,
     );
     conn.connect(addr).await.map_err(|e| (addr, e.into()))?;
+    let verify_peer_certificate = Arc::new(
+        move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
+            if certs.len() != 1 {
+                log::warn!(
+                    "rejecting DTLS peer {addr}: expected 1 certificate, received {}",
+                    certs.len()
+                );
+                return Err(webrtc_dtls::Error::ErrVerifyDataMismatch);
+            }
+            let fingerprint = crypto::generate_fingerprint(&certs[0]);
+            let Ok(authorized) = authorized_keys.read() else {
+                log::warn!("rejecting DTLS peer {addr}: authorized_keys lock poisoned");
+                return Err(webrtc_dtls::Error::ErrVerifyDataMismatch);
+            };
+            if is_authorized_peer_fingerprint(&fingerprint, &authorized, &peer_identity) {
+                Ok(())
+            } else {
+                log::warn!(
+                    "rejecting DTLS peer {addr}: untrusted server certificate fingerprint {fingerprint}"
+                );
+                Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+            }
+        },
+    );
     let config = Config {
         certificates: vec![cert],
         server_name: "ignored".to_owned(),
         insecure_skip_verify: true,
+        verify_peer_certificate: Some(verify_peer_certificate),
         extended_master_secret: ExtendedMasterSecretType::Require,
         ..Default::default()
     };
@@ -78,10 +156,17 @@ async fn connect(
 async fn connect_any(
     addrs: &[SocketAddr],
     cert: Certificate,
+    authorized_keys: AuthorizedKeys,
+    peer_identity: PeerIdentity,
 ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), LanMouseConnectionError> {
     let mut joinset = JoinSet::new();
     for &addr in addrs {
-        joinset.spawn_local(connect(addr, cert.clone()));
+        joinset.spawn_local(connect(
+            addr,
+            cert.clone(),
+            authorized_keys.clone(),
+            peer_identity.clone(),
+        ));
     }
     loop {
         match joinset.join_next().await {
@@ -132,6 +217,7 @@ fn spawn_connection_task(
 pub(crate) struct LanMouseConnection {
     cert: Certificate,
     client_manager: ClientManager,
+    authorized_keys: AuthorizedKeys,
     conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     maintenance_task: tokio::task::JoinHandle<()>,
@@ -142,7 +228,11 @@ pub(crate) struct LanMouseConnection {
 }
 
 impl LanMouseConnection {
-    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
+    pub(crate) fn new(
+        cert: Certificate,
+        client_manager: ClientManager,
+        authorized_keys: AuthorizedKeys,
+    ) -> Self {
         let (recv_tx, recv_rx) = channel();
         let conns: Rc<ConnectionMap> = Default::default();
         let connecting: Rc<Mutex<HashSet<ClientHandle>>> = Default::default();
@@ -151,6 +241,7 @@ impl LanMouseConnection {
         let maintenance_task = spawn_connection_maintenance(
             client_manager.clone(),
             cert.clone(),
+            authorized_keys.clone(),
             conns.clone(),
             connecting.clone(),
             recv_tx.clone(),
@@ -160,6 +251,7 @@ impl LanMouseConnection {
         Self {
             cert,
             client_manager,
+            authorized_keys,
             conns,
             connecting,
             maintenance_task,
@@ -229,6 +321,7 @@ impl LanMouseConnection {
         request_connection(
             self.client_manager.clone(),
             self.cert.clone(),
+            self.authorized_keys.clone(),
             handle,
             self.conns.clone(),
             self.connecting.clone(),
@@ -250,6 +343,7 @@ impl Drop for LanMouseConnection {
 fn spawn_connection_maintenance(
     client_manager: ClientManager,
     cert: Certificate,
+    authorized_keys: AuthorizedKeys,
     conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
@@ -265,6 +359,7 @@ fn spawn_connection_maintenance(
                 request_connection(
                     client_manager.clone(),
                     cert.clone(),
+                    authorized_keys.clone(),
                     handle,
                     conns.clone(),
                     connecting.clone(),
@@ -280,6 +375,7 @@ fn spawn_connection_maintenance(
 fn request_connection(
     client_manager: ClientManager,
     cert: Certificate,
+    authorized_keys: AuthorizedKeys,
     handle: ClientHandle,
     conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
@@ -305,6 +401,7 @@ fn request_connection(
         if let Err(error) = connect_to_handle(
             client_manager,
             cert,
+            authorized_keys,
             handle,
             conns,
             connecting,
@@ -322,6 +419,7 @@ fn request_connection(
 async fn connect_to_handle(
     client_manager: ClientManager,
     cert: Certificate,
+    authorized_keys: AuthorizedKeys,
     handle: ClientHandle,
     conns: Rc<ConnectionMap>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
@@ -337,8 +435,14 @@ async fn connect_to_handle(
             .into_iter()
             .map(|a| SocketAddr::new(a, port))
             .collect::<Vec<_>>();
+        let peer_identity = PeerIdentity {
+            hostname: client_manager.get_hostname(handle),
+            switch_target: client_manager
+                .switch_target(handle)
+                .map(|target| target.to_string()),
+        };
         log::info!("client ({handle}) connecting ... (ips: {addrs:?})");
-        let res = connect_any(&addrs, cert).await;
+        let res = connect_any(&addrs, cert, authorized_keys, peer_identity).await;
         let (conn, addr) = match res {
             Ok(c) => c,
             Err(e) => {
@@ -733,7 +837,13 @@ mod tests {
                 let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let addr = sink.local_addr().unwrap();
                 let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
-                let attempt = spawn_local(connect(addr, cert));
+                let authorized_keys = Arc::new(RwLock::new(HashMap::new()));
+                let attempt = spawn_local(connect(
+                    addr,
+                    cert,
+                    authorized_keys,
+                    PeerIdentity::default(),
+                ));
                 let mut packet = [0; 2048];
                 let (_, source_addr) = timeout(Duration::from_secs(1), sink.recv_from(&mut packet))
                     .await
@@ -786,7 +896,8 @@ mod tests {
                     },
                 );
                 let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
-                let connection = LanMouseConnection::new(cert, client_manager);
+                let authorized_keys = Arc::new(RwLock::new(HashMap::new()));
+                let connection = LanMouseConnection::new(cert, client_manager, authorized_keys);
 
                 tokio::time::timeout(Duration::from_secs(1), async {
                     loop {
@@ -959,5 +1070,251 @@ mod tests {
             &conns.lock().await.get(&addr).unwrap().conn,
             &new
         ));
+    }
+
+    #[test]
+    fn peer_fingerprint_matching_enforces_pinning_and_case_insensitivity() {
+        let peer_a_fp = "aa:bb:cc:dd:ee:ff";
+        let peer_b_fp = "11:22:33:44:55:66";
+        let unknown_fp = "99:88:77:66:55:44";
+
+        // Empty authorized_keys fails closed.
+        let empty = HashMap::new();
+        assert!(!is_authorized_peer_fingerprint(
+            peer_a_fp,
+            &empty,
+            &PeerIdentity::default()
+        ));
+
+        let authorized = HashMap::from([
+            (peer_a_fp.to_uppercase(), "peer-a".to_owned()),
+            (peer_b_fp.to_owned(), "left".to_owned()),
+        ]);
+
+        // Hostname-bound client accepts its own fingerprint (case-insensitively)
+        // and rejects another authorized peer's fingerprint.
+        let peer_a = PeerIdentity {
+            hostname: Some("peer-a".to_owned()),
+            switch_target: None,
+        };
+        assert!(is_authorized_peer_fingerprint(
+            peer_a_fp,
+            &authorized,
+            &peer_a
+        ));
+        assert!(!is_authorized_peer_fingerprint(
+            peer_b_fp,
+            &authorized,
+            &peer_a
+        ));
+        assert!(!is_authorized_peer_fingerprint(
+            unknown_fp,
+            &authorized,
+            &peer_a
+        ));
+
+        // Switch-target-bound client accepts its matching fingerprint and rejects others.
+        let peer_b = PeerIdentity {
+            hostname: Some("unmapped-host".to_owned()),
+            switch_target: Some("left".to_owned()),
+        };
+        assert!(is_authorized_peer_fingerprint(
+            peer_b_fp,
+            &authorized,
+            &peer_b
+        ));
+        assert!(!is_authorized_peer_fingerprint(
+            peer_a_fp,
+            &authorized,
+            &peer_b
+        ));
+
+        // Unmapped client accepts any authorized key, but rejects unknown keys.
+        let unmapped = PeerIdentity {
+            hostname: Some("unmapped-host".to_owned()),
+            switch_target: None,
+        };
+        assert!(is_authorized_peer_fingerprint(
+            peer_a_fp,
+            &authorized,
+            &unmapped
+        ));
+        assert!(is_authorized_peer_fingerprint(
+            peer_b_fp,
+            &authorized,
+            &unmapped
+        ));
+        assert!(!is_authorized_peer_fingerprint(
+            unknown_fp,
+            &authorized,
+            &unmapped
+        ));
+    }
+
+    async fn run_dtls_connect_attempt(
+        server_cert: Certificate,
+        client_cert: Certificate,
+        authorized_keys: AuthorizedKeys,
+        peer_identity: PeerIdentity,
+    ) -> (
+        Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, LanMouseConnectionError)>,
+        SocketAddr,
+        SocketAddr,
+    ) {
+        let server_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = server_socket.local_addr().unwrap();
+        let attempt = spawn_local(connect(
+            server_addr,
+            client_cert,
+            authorized_keys,
+            peer_identity,
+        ));
+        let mut packet = [0u8; 2048];
+        let (_, client_addr) =
+            timeout(Duration::from_secs(2), server_socket.peek_from(&mut packet))
+                .await
+                .expect("client hello timed out")
+                .unwrap();
+        server_socket.connect(client_addr).await.unwrap();
+        let server_cfg = Config {
+            certificates: vec![server_cert],
+            extended_master_secret: ExtendedMasterSecretType::Require,
+            ..Default::default()
+        };
+        let server_task = spawn_local(DTLSConn::new(server_socket, server_cfg, false, None));
+        let client_result = timeout(Duration::from_secs(3), attempt)
+            .await
+            .expect("dtls connect timed out")
+            .unwrap();
+        if let Ok((ref conn, _)) = client_result {
+            let _ = timeout(Duration::from_secs(1), conn.close()).await;
+        }
+        if let Ok(Ok(Ok(server_conn))) = timeout(Duration::from_secs(1), server_task).await {
+            let _ = timeout(Duration::from_secs(1), server_conn.close()).await;
+        }
+        (client_result, server_addr, client_addr)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_accepts_matching_pinned_server_certificate() {
+        LocalSet::new()
+            .run_until(async {
+                let server_cert = Certificate::generate_self_signed(["server".to_owned()]).unwrap();
+                let client_cert = Certificate::generate_self_signed(["client".to_owned()]).unwrap();
+                let server_fp = crypto::certificate_fingerprint(&server_cert);
+                let authorized_keys = Arc::new(RwLock::new(HashMap::from([(
+                    server_fp.to_uppercase(),
+                    "peer-host".to_owned(),
+                )])));
+                let peer = PeerIdentity {
+                    hostname: Some("peer-host".to_owned()),
+                    switch_target: None,
+                };
+
+                let (result, server_addr, _) =
+                    run_dtls_connect_attempt(server_cert, client_cert, authorized_keys, peer).await;
+
+                match result {
+                    Ok((_, connected_addr)) => assert_eq!(connected_addr, server_addr),
+                    Err((_, error)) => panic!("expected pinned handshake to succeed, got {error}"),
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_rejects_unpinned_server_certificate_and_releases_socket() {
+        LocalSet::new()
+            .run_until(async {
+                let server_cert = Certificate::generate_self_signed(["mitm".to_owned()]).unwrap();
+                let other_cert = Certificate::generate_self_signed(["other".to_owned()]).unwrap();
+                let client_cert = Certificate::generate_self_signed(["client".to_owned()]).unwrap();
+                let other_fp = crypto::certificate_fingerprint(&other_cert);
+                let authorized_keys = Arc::new(RwLock::new(HashMap::from([(
+                    other_fp,
+                    "peer-host".to_owned(),
+                )])));
+                let peer = PeerIdentity {
+                    hostname: Some("peer-host".to_owned()),
+                    switch_target: None,
+                };
+
+                let (result, _, client_addr) =
+                    run_dtls_connect_attempt(server_cert, client_cert, authorized_keys, peer).await;
+
+                assert!(
+                    matches!(
+                        result,
+                        Err((
+                            _,
+                            LanMouseConnectionError::Dtls(
+                                webrtc_dtls::Error::ErrVerifyDataMismatch
+                            )
+                        ))
+                    ),
+                    "expected DTLS verification failure"
+                );
+
+                timeout(Duration::from_secs(1), async {
+                    loop {
+                        match UdpSocket::bind(client_addr).await {
+                            Ok(socket) => break socket,
+                            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                                tokio::task::yield_now().await
+                            }
+                            Err(error) => panic!("socket reuse failed: {error}"),
+                        }
+                    }
+                })
+                .await
+                .expect("failed verification retained its UDP socket");
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_respects_live_authorized_keys_updates() {
+        LocalSet::new()
+            .run_until(async {
+                let server_cert = Certificate::generate_self_signed(["server".to_owned()]).unwrap();
+                let client_cert = Certificate::generate_self_signed(["client".to_owned()]).unwrap();
+                let server_fp = crypto::certificate_fingerprint(&server_cert);
+                let authorized_keys = Arc::new(RwLock::new(HashMap::new()));
+                let peer = PeerIdentity {
+                    hostname: Some("peer-host".to_owned()),
+                    switch_target: None,
+                };
+
+                // Empty authorized_keys fails closed.
+                let (rejected, _, _) = run_dtls_connect_attempt(
+                    server_cert.clone(),
+                    client_cert.clone(),
+                    authorized_keys.clone(),
+                    peer.clone(),
+                )
+                .await;
+                assert!(matches!(
+                    rejected,
+                    Err((
+                        _,
+                        LanMouseConnectionError::Dtls(webrtc_dtls::Error::ErrVerifyDataMismatch)
+                    ))
+                ));
+
+                // Adding the server's fingerprint live allows the next handshake to succeed.
+                authorized_keys
+                    .write()
+                    .unwrap()
+                    .insert(server_fp, "peer-host".to_owned());
+                let (accepted, server_addr, _) =
+                    run_dtls_connect_attempt(server_cert, client_cert, authorized_keys, peer).await;
+                match accepted {
+                    Ok((_, connected_addr)) => assert_eq!(connected_addr, server_addr),
+                    Err((_, error)) => {
+                        panic!("expected handshake after live key update to succeed, got {error}")
+                    }
+                }
+            })
+            .await;
     }
 }
