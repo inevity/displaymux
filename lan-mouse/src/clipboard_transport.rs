@@ -50,10 +50,12 @@ impl PeerEndpoint {
                 }
             }
         };
-        tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
             .map_err(|_| EstablishError::Timeout)?
-            .map_err(EstablishError::Io)
+            .map_err(EstablishError::Io)?;
+        stream.set_nodelay(true)?;
+        Ok(stream)
     }
 }
 
@@ -774,6 +776,32 @@ async fn run_listener(
             return;
         }
     };
+    run_listener_on(
+        listener,
+        config,
+        authorized_peers,
+        local_host,
+        process_session_id,
+        capabilities,
+        max_bytes,
+        manager_tx,
+        cancellation,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_listener_on(
+    listener: TcpListener,
+    config: Arc<rustls::ServerConfig>,
+    authorized_peers: AuthorizedPeers,
+    local_host: HostId,
+    process_session_id: ProcessSessionId,
+    capabilities: u64,
+    max_bytes: usize,
+    manager_tx: mpsc::Sender<ManagerEvent>,
+    cancellation: CancellationToken,
+) {
     loop {
         let accepted = tokio::select! {
             _ = cancellation.cancelled() => return,
@@ -782,6 +810,9 @@ async fn run_listener(
         let Ok((stream, _)) = accepted else {
             continue;
         };
+        if stream.set_nodelay(true).is_err() {
+            continue;
+        }
         let acceptor = TlsAcceptor::from(config.clone());
         let authorized_peers = authorized_peers.clone();
         let local_host = local_host.clone();
@@ -958,6 +989,113 @@ mod tests {
             EstablishError::InvalidLimit.reason(),
             ClipboardReason::Oversize
         );
+    }
+
+    fn test_identity(name: &str) -> TlsIdentity {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed([name.to_string()]).unwrap();
+        TlsIdentity::new(
+            vec![cert.der().to_owned()],
+            Arc::<[u8]>::from(key_pair.serialize_der()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_and_server_sockets_enable_tcp_nodelay() {
+        // Verify direct PeerEndpoint::connect enables TCP_NODELAY for Ip and Hostname endpoints.
+        let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_listener.local_addr().unwrap();
+
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let accept_task = tokio::spawn(async move {
+            let _first = raw_listener.accept().await.unwrap();
+            let _second = raw_listener.accept().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let ip_stream = PeerEndpoint::Ip(raw_addr).connect().await.unwrap();
+        assert!(ip_stream.nodelay().unwrap());
+
+        let host_stream = PeerEndpoint::Hostname("127.0.0.1".to_string(), raw_addr.port())
+            .connect()
+            .await
+            .unwrap();
+        assert!(host_stream.nodelay().unwrap());
+        let _ = done_tx.send(());
+        accept_task.await.unwrap();
+
+        // Verify end-to-end client (connect_peer) and server (run_listener_on) TLS sockets
+        // both have TCP_NODELAY enabled on their underlying TcpStream.
+        let server_identity = test_identity("server");
+        let client_identity = test_identity("left");
+        let server_authorized =
+            AuthorizedPeers::new([(client_identity.fingerprint(), HostId::from("left"))]);
+        let server_tls = server_config(&server_identity, server_authorized.clone()).unwrap();
+        let client_tls = client_config(&client_identity, server_identity.fingerprint()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (manager_tx, mut manager_rx) = mpsc::channel(4);
+        let cancellation = CancellationToken::new();
+
+        let peer = ClipboardPeerConfig {
+            host_id: HostId::from("server"),
+            fingerprint: server_identity.fingerprint(),
+            endpoints: vec![PeerEndpoint::Ip(addr)],
+        };
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let listener_cancel = cancellation.clone();
+                let listener_task = tokio::task::spawn_local(run_listener_on(
+                    listener,
+                    server_tls,
+                    server_authorized,
+                    HostId::from("server"),
+                    ProcessSessionId::new(1),
+                    CLIPBOARD_TEXT_V1,
+                    64 * 1024,
+                    manager_tx,
+                    listener_cancel,
+                ));
+
+                let (_peer, _hello, client_stream) = connect_peer(
+                    &peer,
+                    client_tls,
+                    HostId::from("left"),
+                    ProcessSessionId::new(2),
+                    CLIPBOARD_TEXT_V1,
+                    64 * 1024,
+                    &cancellation,
+                )
+                .await
+                .unwrap();
+
+                assert!(
+                    client_stream.get_ref().0.nodelay().unwrap(),
+                    "client clipboard socket should have TCP_NODELAY enabled"
+                );
+
+                let server_event = tokio::time::timeout(Duration::from_secs(5), manager_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match server_event {
+                    ManagerEvent::Connection(raw) => {
+                        assert!(
+                            raw.stream.get_ref().0.nodelay().unwrap(),
+                            "server clipboard socket should have TCP_NODELAY enabled"
+                        );
+                    }
+                    _ => panic!("expected ManagerEvent::Connection"),
+                }
+
+                cancellation.cancel();
+                listener_task.await.unwrap();
+            })
+            .await;
     }
 
     struct AbortCounter(Arc<std::sync::atomic::AtomicUsize>);
