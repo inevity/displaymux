@@ -810,7 +810,13 @@ async fn run_listener_on(
         let Ok((stream, _)) = accepted else {
             continue;
         };
-        if stream.set_nodelay(true).is_err() {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(
+                event = "clipboard_connection_rejected",
+                reason = ClipboardReason::ChannelUnavailable.code(),
+                %error,
+                "failed to enable TCP_NODELAY on inbound clipboard socket"
+            );
             continue;
         }
         let acceptor = TlsAcceptor::from(config.clone());
@@ -1415,6 +1421,577 @@ mod tests {
                     .await
                     .expect("accept task joined")
                     .expect("listener accepted");
+            })
+            .await;
+    }
+
+    fn test_tls_identity() -> TlsIdentity {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["lan-mouse-clipboard.invalid".to_string()])
+                .expect("generate self-signed cert");
+        TlsIdentity::new(
+            vec![certified.cert.der().clone()],
+            certified.key_pair.serialize_der(),
+        )
+        .expect("build tls identity")
+    }
+
+    #[tokio::test]
+    async fn outbound_and_inbound_clipboard_streams_enable_tcp_nodelay() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                // Direct PeerEndpoint::connect check.
+                let raw_listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind raw listener");
+                let raw_addr = raw_listener.local_addr().expect("raw addr");
+                let raw_accept =
+                    tokio::task::spawn_local(async move { raw_listener.accept().await });
+                let outbound = PeerEndpoint::Ip(raw_addr)
+                    .connect()
+                    .await
+                    .expect("connect raw endpoint");
+                assert!(outbound.nodelay().expect("outbound nodelay"));
+                drop(outbound);
+                let _ = raw_accept.await;
+
+                // Full connect_peer + run_listener_on TLS handshake check.
+                let client_identity = test_tls_identity();
+                let server_identity = test_tls_identity();
+                let server_host = HostId::from("left");
+                let client_host = HostId::from("right");
+                let server_session = ProcessSessionId::new(10);
+                let client_session = ProcessSessionId::new(20);
+
+                let authorized =
+                    AuthorizedPeers::new([(client_identity.fingerprint(), client_host.clone())]);
+                let server_cfg =
+                    server_config(&server_identity, authorized.clone()).expect("server config");
+                let client_cfg = client_config(&client_identity, server_identity.fingerprint())
+                    .expect("client config");
+
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind tls listener");
+                let live_addr = listener.local_addr().expect("live addr");
+                let (manager_tx, mut manager_rx) = mpsc::channel(4);
+                let listener_cancel = CancellationToken::new();
+
+                let listener_task = tokio::task::spawn_local(run_listener_on(
+                    listener,
+                    server_cfg,
+                    authorized,
+                    server_host.clone(),
+                    server_session,
+                    CLIPBOARD_TEXT_V1,
+                    64 * 1024,
+                    manager_tx,
+                    listener_cancel.clone(),
+                ));
+
+                let peer = ClipboardPeerConfig {
+                    host_id: server_host.clone(),
+                    fingerprint: server_identity.fingerprint(),
+                    endpoints: vec![PeerEndpoint::Ip(live_addr)],
+                };
+                let client_cancel = CancellationToken::new();
+                let (_auth_peer, _hello, client_stream) = connect_peer(
+                    &peer,
+                    client_cfg,
+                    client_host.clone(),
+                    client_session,
+                    CLIPBOARD_TEXT_V1,
+                    64 * 1024,
+                    &client_cancel,
+                )
+                .await
+                .expect("connect_peer should succeed");
+                assert!(client_stream.get_ref().0.nodelay().expect("client nodelay"));
+
+                let event = tokio::time::timeout(Duration::from_secs(2), manager_rx.recv())
+                    .await
+                    .expect("timed out waiting for inbound connection")
+                    .expect("manager channel closed");
+                let ManagerEvent::Connection(raw_conn) = event else {
+                    panic!("expected ManagerEvent::Connection");
+                };
+                assert!(
+                    raw_conn
+                        .stream
+                        .get_ref()
+                        .0
+                        .nodelay()
+                        .expect("inbound nodelay")
+                );
+
+                listener_cancel.cancel();
+                listener_task.await.expect("listener task finished");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn loopback_tls_multi_frame_handoff_has_no_nagle_stalls() {
+        use lan_mouse_clipboard::{
+            ApplyResult, AuthorityState, ClipboardData, ClipboardPayload, HandoffEnvelope,
+            HandoffEpoch, HandoffId, NativeGeneration, OperationResult, OwnershipEpoch,
+            OwnershipToken, SnapshotId, SnapshotSequence,
+        };
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let client_identity = test_tls_identity();
+                let server_identity = test_tls_identity();
+                let server_host = HostId::from("left");
+                let client_host = HostId::from("right");
+                let server_session = ProcessSessionId::new(101);
+                let client_session = ProcessSessionId::new(202);
+                let max_bytes = 64 * 1024;
+
+                let authorized =
+                    AuthorizedPeers::new([(client_identity.fingerprint(), client_host.clone())]);
+                let server_cfg =
+                    server_config(&server_identity, authorized.clone()).expect("server config");
+                let client_cfg = client_config(&client_identity, server_identity.fingerprint())
+                    .expect("client config");
+
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind handoff listener");
+                let live_addr = listener.local_addr().expect("live addr");
+                let (manager_tx, mut manager_rx) = mpsc::channel(4);
+                let listener_cancel = CancellationToken::new();
+
+                let listener_task = tokio::task::spawn_local(run_listener_on(
+                    listener,
+                    server_cfg,
+                    authorized,
+                    server_host.clone(),
+                    server_session,
+                    CLIPBOARD_TEXT_V1,
+                    max_bytes,
+                    manager_tx,
+                    listener_cancel.clone(),
+                ));
+
+                let peer = ClipboardPeerConfig {
+                    host_id: server_host.clone(),
+                    fingerprint: server_identity.fingerprint(),
+                    endpoints: vec![PeerEndpoint::Ip(live_addr)],
+                };
+                let cancel = CancellationToken::new();
+                let (_auth_peer, _hello, mut client_stream) = connect_peer(
+                    &peer,
+                    client_cfg,
+                    client_host.clone(),
+                    client_session,
+                    CLIPBOARD_TEXT_V1,
+                    max_bytes,
+                    &cancel,
+                )
+                .await
+                .expect("connect_peer");
+
+                let ManagerEvent::Connection(raw_conn) =
+                    tokio::time::timeout(Duration::from_secs(2), manager_rx.recv())
+                        .await
+                        .expect("wait inbound")
+                        .expect("inbound event")
+                else {
+                    panic!("expected ManagerEvent::Connection");
+                };
+                let mut server_stream = raw_conn.stream;
+
+                let make_handoff_frames = |epoch: u64| {
+                    let auth = AuthoritySessionId::new(9);
+                    let source_token = OwnershipToken {
+                        authority_session_id: auth,
+                        ownership_epoch: OwnershipEpoch::new(epoch),
+                        owner_host_id: client_host.clone(),
+                    };
+                    let target_token = OwnershipToken {
+                        authority_session_id: auth,
+                        ownership_epoch: OwnershipEpoch::new(epoch + 1),
+                        owner_host_id: server_host.clone(),
+                    };
+                    let handoff_id = HandoffId {
+                        authority_session_id: auth,
+                        handoff_epoch: HandoffEpoch::new(epoch),
+                    };
+                    let envelope = HandoffEnvelope {
+                        handoff_id,
+                        source_token: source_token.clone(),
+                        source_process_session_id: client_session,
+                        target_token: target_token.clone(),
+                        target_process_session_id: server_session,
+                    };
+                    let snapshot_id = SnapshotId {
+                        source_process_session_id: client_session,
+                        sequence: SnapshotSequence::new(epoch),
+                    };
+                    let payload = ClipboardPayload {
+                        handoff: envelope.clone(),
+                        snapshot_id,
+                        data: ClipboardData::from_string("copied text across hosts".to_owned()),
+                    };
+                    vec![
+                        WireMessage::PrepareTarget(envelope.clone()),
+                        WireMessage::PrepareResult(lan_mouse_clipboard::PrepareResult {
+                            handoff_id,
+                            target_token: target_token.clone(),
+                            target_process_session_id: server_session,
+                            baseline_generation: Some(NativeGeneration::new(epoch)),
+                            result: OperationResult::Completed,
+                        }),
+                        WireMessage::AuthorityState(AuthorityState {
+                            authority_process_session_id: server_session,
+                            current_token: source_token,
+                            active_handoff: Some(envelope.clone()),
+                        }),
+                        WireMessage::SnapshotOffer(payload.clone()),
+                        WireMessage::SnapshotDeliver(payload),
+                        WireMessage::OwnershipActivated(envelope),
+                        WireMessage::ApplyResult(ApplyResult {
+                            handoff_id,
+                            target_token,
+                            target_process_session_id: server_session,
+                            snapshot_id,
+                            post_write_generation: Some(NativeGeneration::new(epoch + 1)),
+                            result: OperationResult::Completed,
+                        }),
+                    ]
+                };
+
+                let iterations = 10_u64;
+                let server_cancel = cancel.clone();
+                let server_loop = tokio::task::spawn_local(async move {
+                    for _ in 0..iterations {
+                        for _ in 0..7 {
+                            let msg = read_frame(
+                                &mut server_stream,
+                                max_bytes,
+                                TRANSFER_BUDGET,
+                                &server_cancel,
+                            )
+                            .await
+                            .expect("server read_frame");
+                            let reply = encode_message(&msg, max_bytes).expect("encode echo");
+                            write_frame(
+                                &mut server_stream,
+                                &reply,
+                                TRANSFER_BUDGET,
+                                &server_cancel,
+                            )
+                            .await
+                            .expect("server write_frame");
+                        }
+                    }
+                });
+
+                let mut latencies = Vec::with_capacity(iterations as usize);
+                for epoch in 1..=iterations {
+                    let frames = make_handoff_frames(epoch);
+                    let started = tokio::time::Instant::now();
+                    for msg in frames {
+                        let encoded = encode_message(&msg, max_bytes).expect("encode frame");
+                        write_frame(&mut client_stream, &encoded, TRANSFER_BUDGET, &cancel)
+                            .await
+                            .expect("client write_frame");
+                        let echoed =
+                            read_frame(&mut client_stream, max_bytes, TRANSFER_BUDGET, &cancel)
+                                .await
+                                .expect("client read_frame");
+                        assert_eq!(echoed, msg);
+                    }
+                    latencies.push(started.elapsed());
+                }
+
+                server_loop.await.expect("server loop finished");
+                listener_cancel.cancel();
+                listener_task.await.expect("listener task finished");
+
+                latencies.sort();
+                let p50 = latencies[latencies.len() / 2];
+                let p95 = latencies[(latencies.len() * 95) / 100];
+                // A single Linux Delayed ACK stall is ~40ms; a 7-frame handoff round-trip
+                // with coalesced writes and TCP_NODELAY should finish well under 40ms.
+                assert!(
+                    p95 < Duration::from_millis(40),
+                    "expected no Nagle stalls (p50={p50:?}, p95={p95:?}, all={latencies:?})"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "before-and-after latency benchmark; run with -- --ignored --nocapture"]
+    async fn benchmark_loopback_tls_handoff_before_vs_after() {
+        use lan_mouse_clipboard::{
+            ApplyResult, AuthorityState, ClipboardData, ClipboardPayload, HandoffEnvelope,
+            HandoffEpoch, HandoffId, NativeGeneration, OperationResult, OwnershipEpoch,
+            OwnershipToken, SnapshotId, SnapshotSequence,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let client_identity = test_tls_identity();
+                let server_identity = test_tls_identity();
+                let server_host = HostId::from("left");
+                let client_host = HostId::from("right");
+                let server_session = ProcessSessionId::new(101);
+                let client_session = ProcessSessionId::new(202);
+                let max_bytes = 64 * 1024;
+
+                let authorized =
+                    AuthorizedPeers::new([(client_identity.fingerprint(), client_host.clone())]);
+                let server_cfg =
+                    server_config(&server_identity, authorized.clone()).expect("server config");
+                let client_cfg = client_config(&client_identity, server_identity.fingerprint())
+                    .expect("client config");
+
+                let make_handoff_frames = |epoch: u64| {
+                    let auth = AuthoritySessionId::new(9);
+                    let source_token = OwnershipToken {
+                        authority_session_id: auth,
+                        ownership_epoch: OwnershipEpoch::new(epoch),
+                        owner_host_id: client_host.clone(),
+                    };
+                    let target_token = OwnershipToken {
+                        authority_session_id: auth,
+                        ownership_epoch: OwnershipEpoch::new(epoch + 1),
+                        owner_host_id: server_host.clone(),
+                    };
+                    let handoff_id = HandoffId {
+                        authority_session_id: auth,
+                        handoff_epoch: HandoffEpoch::new(epoch),
+                    };
+                    let envelope = HandoffEnvelope {
+                        handoff_id,
+                        source_token: source_token.clone(),
+                        source_process_session_id: client_session,
+                        target_token: target_token.clone(),
+                        target_process_session_id: server_session,
+                    };
+                    let snapshot_id = SnapshotId {
+                        source_process_session_id: client_session,
+                        sequence: SnapshotSequence::new(epoch),
+                    };
+                    let payload = ClipboardPayload {
+                        handoff: envelope.clone(),
+                        snapshot_id,
+                        data: ClipboardData::from_string("copied text across hosts".to_owned()),
+                    };
+                    vec![
+                        WireMessage::PrepareTarget(envelope.clone()),
+                        WireMessage::PrepareResult(lan_mouse_clipboard::PrepareResult {
+                            handoff_id,
+                            target_token: target_token.clone(),
+                            target_process_session_id: server_session,
+                            baseline_generation: Some(NativeGeneration::new(epoch)),
+                            result: OperationResult::Completed,
+                        }),
+                        WireMessage::AuthorityState(AuthorityState {
+                            authority_process_session_id: server_session,
+                            current_token: source_token,
+                            active_handoff: Some(envelope.clone()),
+                        }),
+                        WireMessage::SnapshotOffer(payload.clone()),
+                        WireMessage::SnapshotDeliver(payload),
+                        WireMessage::OwnershipActivated(envelope),
+                        WireMessage::ApplyResult(ApplyResult {
+                            handoff_id,
+                            target_token,
+                            target_process_session_id: server_session,
+                            snapshot_id,
+                            post_write_generation: Some(NativeGeneration::new(epoch + 1)),
+                            result: OperationResult::Completed,
+                        }),
+                    ]
+                };
+
+                // Helper simulating legacy split writes (24-byte prefix, header, optional payload).
+                async fn write_frame_legacy<W: tokio::io::AsyncWrite + Unpin>(
+                    writer: &mut W,
+                    msg: &WireMessage,
+                    max_bytes: usize,
+                ) {
+                    let encoded = encode_message(msg, max_bytes).expect("encode");
+                    let mut all = Vec::with_capacity(encoded.encoded_len());
+                    write_frame(&mut all, &encoded, TRANSFER_BUDGET, &CancellationToken::new())
+                        .await
+                        .expect("encode to vec");
+                    let header_len =
+                        u32::from_be_bytes(all[12..16].try_into().unwrap()) as usize;
+                    let prefix_end = 24;
+                    let header_end = prefix_end + header_len;
+                    writer.write_all(&all[..prefix_end]).await.expect("prefix");
+                    writer
+                        .write_all(&all[prefix_end..header_end])
+                        .await
+                        .expect("header");
+                    if header_end < all.len() {
+                        writer.write_all(&all[header_end..]).await.expect("payload");
+                    }
+                }
+
+                let iterations = 5_u64;
+
+                // Measure BEFORE: nodelay(false) + split writes.
+                let before_latencies = {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let server_cfg = server_cfg.clone();
+                    let server_task = tokio::task::spawn_local(async move {
+                        let (tcp, _) = listener.accept().await.unwrap();
+                        tcp.set_nodelay(false).unwrap();
+                        let mut tls = TlsStream::Server(
+                            TlsAcceptor::from(server_cfg).accept(tcp).await.unwrap(),
+                        );
+                        let cancel = CancellationToken::new();
+                        for _ in 0..iterations {
+                            for _ in 0..7 {
+                                let msg =
+                                    read_frame(&mut tls, max_bytes, TRANSFER_BUDGET, &cancel)
+                                        .await
+                                        .unwrap();
+                                write_frame_legacy(&mut tls, &msg, max_bytes).await;
+                            }
+                        }
+                    });
+
+                    let tcp = TcpStream::connect(addr).await.unwrap();
+                    tcp.set_nodelay(false).unwrap();
+                    let mut tls = TlsStream::Client(
+                        TlsConnector::from(client_cfg.clone())
+                            .connect(clipboard_server_name(), tcp)
+                            .await
+                            .unwrap(),
+                    );
+                    let cancel = CancellationToken::new();
+                    let mut latencies = Vec::with_capacity(iterations as usize);
+                    for epoch in 1..=iterations {
+                        let started = tokio::time::Instant::now();
+                        for msg in make_handoff_frames(epoch) {
+                            write_frame_legacy(&mut tls, &msg, max_bytes).await;
+                            let echoed =
+                                read_frame(&mut tls, max_bytes, TRANSFER_BUDGET, &cancel)
+                                    .await
+                                    .unwrap();
+                            assert_eq!(echoed, msg);
+                        }
+                        latencies.push(started.elapsed());
+                    }
+                    server_task.await.unwrap();
+                    latencies.sort();
+                    latencies
+                };
+
+                // Measure AFTER: run_listener_on + connect_peer (nodelay=true) + coalesced write_frame.
+                let after_latencies = {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (manager_tx, mut manager_rx) = mpsc::channel(4);
+                    let listener_cancel = CancellationToken::new();
+                    let listener_task = tokio::task::spawn_local(run_listener_on(
+                        listener,
+                        server_cfg,
+                        authorized,
+                        server_host.clone(),
+                        server_session,
+                        CLIPBOARD_TEXT_V1,
+                        max_bytes,
+                        manager_tx,
+                        listener_cancel.clone(),
+                    ));
+                    let peer = ClipboardPeerConfig {
+                        host_id: server_host.clone(),
+                        fingerprint: server_identity.fingerprint(),
+                        endpoints: vec![PeerEndpoint::Ip(addr)],
+                    };
+                    let cancel = CancellationToken::new();
+                    let (_auth, _hello, mut client_stream) = connect_peer(
+                        &peer,
+                        client_cfg,
+                        client_host.clone(),
+                        client_session,
+                        CLIPBOARD_TEXT_V1,
+                        max_bytes,
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+                    let ManagerEvent::Connection(raw_conn) = manager_rx.recv().await.unwrap()
+                    else {
+                        panic!("expected Connection");
+                    };
+                    let mut server_stream = raw_conn.stream;
+                    let server_cancel = cancel.clone();
+                    let server_loop = tokio::task::spawn_local(async move {
+                        for _ in 0..iterations {
+                            for _ in 0..7 {
+                                let msg = read_frame(
+                                    &mut server_stream,
+                                    max_bytes,
+                                    TRANSFER_BUDGET,
+                                    &server_cancel,
+                                )
+                                .await
+                                .unwrap();
+                                let reply = encode_message(&msg, max_bytes).unwrap();
+                                write_frame(
+                                    &mut server_stream,
+                                    &reply,
+                                    TRANSFER_BUDGET,
+                                    &server_cancel,
+                                )
+                                .await
+                                .unwrap();
+                            }
+                        }
+                    });
+
+                    let mut latencies = Vec::with_capacity(iterations as usize);
+                    for epoch in 1..=iterations {
+                        let started = tokio::time::Instant::now();
+                        for msg in make_handoff_frames(epoch) {
+                            let encoded = encode_message(&msg, max_bytes).unwrap();
+                            write_frame(&mut client_stream, &encoded, TRANSFER_BUDGET, &cancel)
+                                .await
+                                .unwrap();
+                            let echoed = read_frame(
+                                &mut client_stream,
+                                max_bytes,
+                                TRANSFER_BUDGET,
+                                &cancel,
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(echoed, msg);
+                        }
+                        latencies.push(started.elapsed());
+                    }
+                    server_loop.await.unwrap();
+                    listener_cancel.cancel();
+                    listener_task.await.unwrap();
+                    latencies.sort();
+                    latencies
+                };
+
+                let before_p50 = before_latencies[before_latencies.len() / 2];
+                let before_p95 = before_latencies[(before_latencies.len() * 95) / 100];
+                let after_p50 = after_latencies[after_latencies.len() / 2];
+                let after_p95 = after_latencies[(after_latencies.len() * 95) / 100];
+                eprintln!(
+                    "7-frame loopback TLS handoff: BEFORE p50={before_p50:?} p95={before_p95:?} | AFTER p50={after_p50:?} p95={after_p95:?}"
+                );
+                assert!(
+                    after_p50 < before_p50 && after_p95 < before_p95,
+                    "expected after ({after_p50:?}/{after_p95:?}) < before ({before_p50:?}/{before_p95:?})"
+                );
             })
             .await;
     }
