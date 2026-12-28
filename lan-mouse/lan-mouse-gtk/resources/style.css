@@ -19,3 +19,10 @@
     padding: 0;
     font-size: 1px;
 }
+
+label.hostname-fallback,
+.hostname-fallback > box > list label.title {
+    font-style: italic;
+    font-weight: normal;
+    opacity: 0.75;
+}

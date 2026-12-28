@@ -232,6 +232,7 @@ impl ObjectImpl for Window {
         if let Ok(hostname) = hostname::get() {
             let hostname_str = hostname.to_str().expect("hostname: invalid utf8");
             self.hostname_label.set_text(hostname_str);
+            self.hostname_label.remove_css_class("hostname-fallback");
             self.copy_hostname_button
                 .update_property(&[gtk::accessible::Property::Label(&format!(
                     "Copy hostname {hostname_str}"
