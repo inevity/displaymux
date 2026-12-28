@@ -120,6 +120,14 @@ impl DaemonConfig {
                 return Err(ConfigError::EmptyInput(*host));
             }
         }
+        for (host, mac) in &self.wake_on_lan {
+            if crate::wol::parse_mac(mac).is_err() {
+                return Err(ConfigError::InvalidWakeMac {
+                    host: *host,
+                    mac: mac.clone(),
+                });
+            }
+        }
         for (name, value) in [
             ("command_ms", self.timeouts.command_ms),
             ("observation_ms", self.timeouts.observation_ms),
@@ -175,6 +183,8 @@ pub enum ConfigError {
     MissingInput(Host),
     #[error("HDMI input mapping for {0} is empty")]
     EmptyInput(Host),
+    #[error("invalid Wake-on-LAN MAC address for {host}: {mac}")]
+    InvalidWakeMac { host: Host, mac: String },
     #[error("timeout {0} must be greater than zero")]
     ZeroTimeout(&'static str),
     #[error("limit {0} must be greater than zero")]
@@ -241,6 +251,30 @@ left = "HDMI_2"
         assert!(matches!(
             config.validate(),
             Err(ConfigError::ZeroLimit("reconnect_alert_after"))
+        ));
+    }
+
+    #[test]
+    fn accepts_valid_wake_on_lan_mac_addresses() {
+        let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+        config
+            .wake_on_lan
+            .insert(Host::Right, "01:23:45:67:89:ab".to_string());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_wake_on_lan_mac_address() {
+        let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+        config
+            .wake_on_lan
+            .insert(Host::Right, "not-a-mac".to_string());
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::InvalidWakeMac {
+                host: Host::Right,
+                ..
+            })
         ));
     }
 }

@@ -1,14 +1,16 @@
-use crate::domain::Host;
+use crate::domain::{Host, TvMode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
 pub const GET_CURRENT_APP: &str = "com.webos.applicationManager/getForegroundAppInfo";
 pub const GET_INPUTS: &str = "tv/getExternalInputList";
+pub const GET_SYSTEM_SETTINGS: &str = "settings/getSystemSettings";
 pub const SET_INPUT: &str = "tv/switchInput";
 pub const CREATE_ALERT: &str = "system.notifications/createAlert";
 pub const CLOSE_ALERT: &str = "system.notifications/closeAlert";
 pub const CURRENT_APP_SUBSCRIPTION_ID: &str = "subscribe-current-app";
+pub const MULTIVIEW_SUBSCRIPTION_ID: &str = "subscribe-multiview";
 
 pub fn registration(client_key: &str) -> Value {
     json!({
@@ -38,6 +40,22 @@ pub fn subscription() -> Value {
         "type": "subscribe",
         "uri": format!("ssap://{GET_CURRENT_APP}"),
         "payload": {}
+    })
+}
+
+pub fn multiview_status_payload() -> Value {
+    json!({
+        "category": "option",
+        "keys": ["multiViewStatus"]
+    })
+}
+
+pub fn multiview_subscription() -> Value {
+    json!({
+        "id": MULTIVIEW_SUBSCRIPTION_ID,
+        "type": "subscribe",
+        "uri": format!("ssap://{GET_SYSTEM_SETTINGS}"),
+        "payload": multiview_status_payload()
     })
 }
 
@@ -121,6 +139,19 @@ pub fn parse_signals(
         .collect())
 }
 
+pub fn parse_multiview_status(payload: &Value) -> Result<TvMode, CodecError> {
+    let status = payload
+        .get("settings")
+        .and_then(|settings| settings.get("multiViewStatus"))
+        .and_then(Value::as_str)
+        .ok_or(CodecError::MissingField("settings.multiViewStatus"))?;
+    Ok(match status {
+        "on" => TvMode::Multiview,
+        "off" => TvMode::Fullscreen,
+        _ => TvMode::Unknown,
+    })
+}
+
 fn manifest() -> Value {
     json!({
         "manifestVersion": 1,
@@ -199,5 +230,35 @@ mod tests {
         let message = registration("secret-key");
         assert_eq!(message["payload"]["client-key"], "secret-key");
         assert_eq!(message["type"], "register");
+    }
+
+    #[test]
+    fn subscribes_to_multiview_status_setting() {
+        let message = multiview_subscription();
+        assert_eq!(message["id"], MULTIVIEW_SUBSCRIPTION_ID);
+        assert_eq!(message["type"], "subscribe");
+        assert_eq!(message["uri"], "ssap://settings/getSystemSettings");
+        assert_eq!(message["payload"]["category"], "option");
+        assert_eq!(message["payload"]["keys"], json!(["multiViewStatus"]));
+    }
+
+    #[test]
+    fn parses_multiview_status_values() {
+        assert_eq!(
+            parse_multiview_status(&json!({"settings": {"multiViewStatus": "on"}})).unwrap(),
+            TvMode::Multiview
+        );
+        assert_eq!(
+            parse_multiview_status(&json!({"settings": {"multiViewStatus": "off"}})).unwrap(),
+            TvMode::Fullscreen
+        );
+        assert_eq!(
+            parse_multiview_status(&json!({"settings": {"multiViewStatus": "pip"}})).unwrap(),
+            TvMode::Unknown
+        );
+        assert_eq!(
+            parse_multiview_status(&json!({"settings": {}})),
+            Err(CodecError::MissingField("settings.multiViewStatus"))
+        );
     }
 }

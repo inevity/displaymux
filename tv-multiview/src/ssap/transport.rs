@@ -5,14 +5,11 @@ use crate::{
     domain::{Host, TvMode},
     observability::RuntimeMetrics,
     protocol::{Effect, Event},
+    wol::{self, WakeError},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    net::{Ipv4Addr, SocketAddr},
-    time::Duration,
-};
+use std::{collections::BTreeMap, future::Future, time::Duration};
 use thiserror::Error;
 use tokio::{net::TcpStream, task::JoinHandle, time::Instant};
 use tokio_tungstenite::{
@@ -75,6 +72,21 @@ impl ReconnectBackoff {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SessionState {
+    tv_mode: TvMode,
+    observed_input: Option<Host>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            tv_mode: TvMode::Unknown,
+            observed_input: None,
+        }
+    }
+}
+
 pub fn spawn(
     config: DaemonConfig,
     coordinator: CoordinatorHandle,
@@ -108,7 +120,14 @@ async fn run(
         config.timeouts.reconnect_max_ms,
     );
     loop {
-        let _ = coordinator.notify_safety(Event::TransportConnecting).await;
+        if coordinator
+            .notify_safety(Event::TransportConnecting)
+            .await
+            .is_err()
+        {
+            debug!(event = "ssap_stopped", reason = "coordinator_closed");
+            return;
+        }
         match connect_and_run(
             &config,
             &client_key,
@@ -120,6 +139,10 @@ async fn run(
         .await
         {
             Ok(()) => return,
+            Err(SsapError::CoordinatorClosed) => {
+                debug!(event = "ssap_stopped", reason = "coordinator_closed");
+                return;
+            }
             Err(session_error) => {
                 let (retry_ms, consecutive_failures) = backoff.failed();
                 let retry_alert =
@@ -137,11 +160,16 @@ async fn run(
                     retry_alert,
                     "SSAP session ended"
                 );
-                let _ = coordinator
+                if coordinator
                     .notify_safety(Event::TransportDisconnected {
                         reason: session_error.public_reason().to_string(),
                     })
-                    .await;
+                    .await
+                    .is_err()
+                {
+                    debug!(event = "ssap_stopped", reason = "coordinator_closed");
+                    return;
+                }
                 tokio::time::sleep(Duration::from_millis(retry_ms)).await;
             }
         }
@@ -188,6 +216,37 @@ async fn run_connected_session<S: SsapSocket>(
     backoff: &mut ReconnectBackoff,
     runtime_metrics: &RuntimeMetrics,
 ) -> Result<(), SsapError> {
+    run_connected_session_with_wake(
+        socket,
+        config,
+        client_key,
+        coordinator,
+        effects,
+        backoff,
+        runtime_metrics,
+        |mac| async move { wol::send_wake_packet(&mac).await },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connected_session_with_wake<S, F, Fut>(
+    socket: &mut S,
+    config: &DaemonConfig,
+    client_key: &str,
+    coordinator: &CoordinatorHandle,
+    effects: &mut EffectReceivers,
+    backoff: &mut ReconnectBackoff,
+    runtime_metrics: &RuntimeMetrics,
+    send_wake: F,
+) -> Result<(), SsapError>
+where
+    S: SsapSocket,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<(), WakeError>>,
+{
+    let mut session = SessionState::default();
+
     coordinator
         .notify_safety(Event::TransportRegistering)
         .await
@@ -203,22 +262,54 @@ async fn run_connected_session<S: SsapSocket>(
         config.timeouts.command_ms,
         coordinator,
         &config.inputs,
+        &mut session,
     )
     .await?;
-    let _ = codec::successful_payload(&subscription)?;
+    let app_payload = codec::successful_payload(&subscription)?;
+    if let Ok(input) = codec::parse_current_input(app_payload, &config.inputs) {
+        session.observed_input = input;
+    }
+
+    send_json(socket, codec::multiview_subscription()).await?;
+    let multiview_subscription = wait_for_id(
+        socket,
+        codec::MULTIVIEW_SUBSCRIPTION_ID,
+        config.timeouts.command_ms,
+        coordinator,
+        &config.inputs,
+        &mut session,
+    )
+    .await?;
+    let multiview_payload = codec::successful_payload(&multiview_subscription)?;
+    if let Ok(mode) = codec::parse_multiview_status(multiview_payload) {
+        session.tv_mode = mode;
+    }
+
     coordinator
         .notify_safety(Event::TransportSubscribed)
         .await
         .map_err(|_| SsapError::CoordinatorClosed)?;
-    info!(event = "ssap_subscribed", topic = "foregroundApp");
+    info!(
+        event = "ssap_subscribed",
+        topic = "foregroundApp,multiViewStatus"
+    );
 
     let mut next_id = 1u64;
-    set_multiview(socket, &mut next_id, false, config, coordinator).await?;
+    set_multiview(
+        socket,
+        &mut next_id,
+        false,
+        config,
+        coordinator,
+        &mut session,
+    )
+    .await?;
     let switch_epoch = coordinator.snapshot().switch_epoch;
-    let (input, signals) = observe(socket, &mut next_id, config, coordinator).await?;
+    let (mode, input, signals) =
+        observe(socket, &mut next_id, config, coordinator, &mut session).await?;
     coordinator
         .notify_safety(Event::TransportSynchronized {
-            mode: TvMode::Fullscreen,
+            mode,
             input,
             signals,
         })
@@ -236,19 +327,37 @@ async fn run_connected_session<S: SsapSocket>(
             biased;
             effect = effects.safety.recv() => {
                 let Some(effect) = effect else { return Ok(()); };
-                execute_effect(socket, &mut next_id, config, coordinator, effect).await?;
+                execute_effect(
+                    socket,
+                    &mut next_id,
+                    config,
+                    coordinator,
+                    &mut session,
+                    &send_wake,
+                    effect,
+                )
+                .await?;
                 pending_keepalive_since = None;
             }
             message = socket.read_message() => {
                 let message = message?;
                 if let Some(value) = decode_message(socket, message).await? {
-                    handle_unsolicited(value, coordinator, &config.inputs).await?;
+                    handle_unsolicited(value, coordinator, &config.inputs, &mut session).await?;
                 }
                 pending_keepalive_since = None;
             }
             effect = effects.ordinary.recv() => {
                 let Some(effect) = effect else { return Ok(()); };
-                execute_effect(socket, &mut next_id, config, coordinator, effect).await?;
+                execute_effect(
+                    socket,
+                    &mut next_id,
+                    config,
+                    coordinator,
+                    &mut session,
+                    &send_wake,
+                    effect,
+                )
+                .await?;
                 pending_keepalive_since = None;
             }
             _ = keepalive.tick() => {
@@ -267,13 +376,20 @@ async fn run_connected_session<S: SsapSocket>(
     }
 }
 
-async fn execute_effect<S: SsapSocket>(
+async fn execute_effect<S, F, Fut>(
     socket: &mut S,
     next_id: &mut u64,
     config: &DaemonConfig,
     coordinator: &CoordinatorHandle,
+    session: &mut SessionState,
+    send_wake: &F,
     effect: Effect,
-) -> Result<(), SsapError> {
+) -> Result<(), SsapError>
+where
+    S: SsapSocket,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<(), WakeError>>,
+{
     match effect {
         Effect::SetInput {
             target,
@@ -298,6 +414,7 @@ async fn execute_effect<S: SsapSocket>(
                 config.timeouts.command_ms,
                 coordinator,
                 &config.inputs,
+                session,
             )
             .await;
             match result {
@@ -319,14 +436,8 @@ async fn execute_effect<S: SsapSocket>(
             }
         }
         Effect::Observe { switch_epoch } => {
-            let snapshot = coordinator.snapshot();
-            let mode = match snapshot.pending_multiview {
-                Some(true) => TvMode::Multiview,
-                Some(false) => TvMode::Fullscreen,
-                None => snapshot.tv_mode,
-            };
-            match observe(socket, next_id, config, coordinator).await {
-                Ok((input, signals)) => coordinator
+            match observe(socket, next_id, config, coordinator, session).await {
+                Ok((mode, input, signals)) => coordinator
                     .notify_safety(Event::Observation {
                         switch_epoch,
                         mode,
@@ -351,7 +462,8 @@ async fn execute_effect<S: SsapSocket>(
             enabled,
             switch_epoch,
         } => {
-            let result = set_multiview(socket, next_id, enabled, config, coordinator).await;
+            let result =
+                set_multiview(socket, next_id, enabled, config, coordinator, session).await;
             match result {
                 Ok(_) => coordinator
                     .notify_safety(Event::MultiViewAcknowledged {
@@ -371,12 +483,24 @@ async fn execute_effect<S: SsapSocket>(
             }
         }
         Effect::Wake { target, .. } => {
-            let mac = config
-                .wake_on_lan
-                .get(&target)
-                .ok_or(SsapError::MissingWakeAddress(target))?;
-            send_wake_packet(mac).await?;
-            info!(event = "wake_sent", target = %target);
+            let Some(mac) = config.wake_on_lan.get(&target) else {
+                warn!(
+                    event = "wake_failed",
+                    target = %target,
+                    reason = "wake_address_missing",
+                    "Wake-on-LAN skipped because target has no configured MAC address"
+                );
+                return Ok(());
+            };
+            match send_wake(mac.clone()).await {
+                Ok(()) => info!(event = "wake_sent", target = %target),
+                Err(wake_error) => warn!(
+                    event = "wake_failed",
+                    target = %target,
+                    error = %wake_error,
+                    "Wake-on-LAN packet failed"
+                ),
+            }
         }
     }
     Ok(())
@@ -388,6 +512,7 @@ async fn set_multiview<S: SsapSocket>(
     enabled: bool,
     config: &DaemonConfig,
     coordinator: &CoordinatorHandle,
+    session: &mut SessionState,
 ) -> Result<(), SsapError> {
     let value = if enabled { "on" } else { "off" };
     let luna_uri = "luna://com.webos.settingsservice/setSystemSettings";
@@ -409,6 +534,7 @@ async fn set_multiview<S: SsapSocket>(
         config.timeouts.command_ms,
         coordinator,
         &config.inputs,
+        session,
     )
     .await?;
     let alert_id = created
@@ -423,6 +549,7 @@ async fn set_multiview<S: SsapSocket>(
         config.timeouts.command_ms,
         coordinator,
         &config.inputs,
+        session,
     )
     .await?;
     Ok(())
@@ -433,7 +560,8 @@ async fn observe<S: SsapSocket>(
     next_id: &mut u64,
     config: &DaemonConfig,
     coordinator: &CoordinatorHandle,
-) -> Result<(Option<Host>, BTreeMap<Host, bool>), SsapError> {
+    session: &mut SessionState,
+) -> Result<(TvMode, Option<Host>, BTreeMap<Host, bool>), SsapError> {
     let current_app = request_payload(
         socket,
         next_id,
@@ -442,6 +570,7 @@ async fn observe<S: SsapSocket>(
         config.timeouts.observation_ms,
         coordinator,
         &config.inputs,
+        session,
     )
     .await?;
     let inputs = request_payload(
@@ -452,14 +581,29 @@ async fn observe<S: SsapSocket>(
         config.timeouts.observation_ms,
         coordinator,
         &config.inputs,
+        session,
     )
     .await?;
-    Ok((
-        codec::parse_current_input(&current_app, &config.inputs)?,
-        codec::parse_signals(&inputs, &config.inputs)?,
-    ))
+    let multiview = request_payload(
+        socket,
+        next_id,
+        codec::GET_SYSTEM_SETTINGS,
+        codec::multiview_status_payload(),
+        config.timeouts.observation_ms,
+        coordinator,
+        &config.inputs,
+        session,
+    )
+    .await?;
+    let input = codec::parse_current_input(&current_app, &config.inputs)?;
+    let signals = codec::parse_signals(&inputs, &config.inputs)?;
+    let mode = codec::parse_multiview_status(&multiview)?;
+    session.tv_mode = mode;
+    session.observed_input = input;
+    Ok((mode, input, signals))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn request_payload<S: SsapSocket>(
     socket: &mut S,
     next_id: &mut u64,
@@ -468,11 +612,12 @@ async fn request_payload<S: SsapSocket>(
     timeout_ms: u64,
     coordinator: &CoordinatorHandle,
     inputs: &BTreeMap<Host, String>,
+    session: &mut SessionState,
 ) -> Result<Value, SsapError> {
     let id = format!("request-{}", *next_id);
     *next_id = next_id.saturating_add(1);
     send_json(socket, codec::request(&id, uri, payload)).await?;
-    let response = wait_for_id(socket, &id, timeout_ms, coordinator, inputs).await?;
+    let response = wait_for_id(socket, &id, timeout_ms, coordinator, inputs, session).await?;
     Ok(codec::successful_payload(&response)?.clone())
 }
 
@@ -498,6 +643,7 @@ async fn wait_for_id<S: SsapSocket>(
     timeout_ms: u64,
     coordinator: &CoordinatorHandle,
     inputs: &BTreeMap<Host, String>,
+    session: &mut SessionState,
 ) -> Result<Value, SsapError> {
     tokio::time::timeout(Duration::from_millis(timeout_ms), async {
         loop {
@@ -505,7 +651,7 @@ async fn wait_for_id<S: SsapSocket>(
             if codec::response_id(&value) == Some(expected_id) {
                 return Ok(value);
             }
-            handle_unsolicited(value, coordinator, inputs).await?;
+            handle_unsolicited(value, coordinator, inputs, session).await?;
         }
     })
     .await
@@ -516,13 +662,28 @@ async fn handle_unsolicited(
     value: Value,
     coordinator: &CoordinatorHandle,
     inputs: &BTreeMap<Host, String>,
+    session: &mut SessionState,
 ) -> Result<(), SsapError> {
     if codec::response_id(&value) == Some(codec::CURRENT_APP_SUBSCRIPTION_ID) {
         let payload = codec::successful_payload(&value)?;
-        let mode = coordinator.snapshot().tv_mode;
         let input = codec::parse_current_input(payload, inputs)?;
+        session.observed_input = input;
         coordinator
-            .notify_safety(Event::SubscriptionObserved { mode, input })
+            .notify_safety(Event::SubscriptionObserved {
+                mode: session.tv_mode,
+                input,
+            })
+            .await
+            .map_err(|_| SsapError::CoordinatorClosed)?;
+    } else if codec::response_id(&value) == Some(codec::MULTIVIEW_SUBSCRIPTION_ID) {
+        let payload = codec::successful_payload(&value)?;
+        let mode = codec::parse_multiview_status(payload)?;
+        session.tv_mode = mode;
+        coordinator
+            .notify_safety(Event::SubscriptionObserved {
+                mode,
+                input: session.observed_input,
+            })
             .await
             .map_err(|_| SsapError::CoordinatorClosed)?;
     } else {
@@ -562,32 +723,6 @@ async fn decode_message<S: SsapSocket>(
     }
 }
 
-async fn send_wake_packet(mac: &str) -> Result<(), SsapError> {
-    let bytes = parse_mac(mac)?;
-    let mut packet = [0xffu8; 102];
-    for chunk in packet[6..].chunks_exact_mut(6) {
-        chunk.copy_from_slice(&bytes);
-    }
-    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-    socket.set_broadcast(true)?;
-    socket
-        .send_to(&packet, SocketAddr::from((Ipv4Addr::BROADCAST, 9)))
-        .await?;
-    Ok(())
-}
-
-fn parse_mac(mac: &str) -> Result<[u8; 6], SsapError> {
-    let parts = mac.split(':').collect::<Vec<_>>();
-    if parts.len() != 6 {
-        return Err(SsapError::InvalidMacAddress);
-    }
-    let mut bytes = [0u8; 6];
-    for (output, part) in bytes.iter_mut().zip(parts) {
-        *output = u8::from_str_radix(part, 16).map_err(|_| SsapError::InvalidMacAddress)?;
-    }
-    Ok(bytes)
-}
-
 #[derive(Debug, Error)]
 enum SsapError {
     #[error("TLS configuration failed: {0}")]
@@ -604,20 +739,11 @@ enum SsapError {
     Closed,
     #[error("coordinator closed")]
     CoordinatorClosed,
-    #[error("wake address missing for {0}")]
-    MissingWakeAddress(Host),
-    #[error("invalid Wake-on-LAN MAC address")]
-    InvalidMacAddress,
-    #[error("Wake-on-LAN I/O failed: {0}")]
-    Io(#[from] std::io::Error),
 }
 
 impl SsapError {
     fn recoverable_command_error(&self) -> bool {
-        matches!(
-            self,
-            Self::Codec(_) | Self::MissingWakeAddress(_) | Self::InvalidMacAddress
-        )
+        matches!(self, Self::Codec(_))
     }
 
     fn public_reason(&self) -> &'static str {
@@ -629,9 +755,6 @@ impl SsapError {
             Self::Timeout(_) => "ssap_timeout",
             Self::Closed => "ssap_closed",
             Self::CoordinatorClosed => "coordinator_closed",
-            Self::MissingWakeAddress(_) => "wake_address_missing",
-            Self::InvalidMacAddress => "wake_address_invalid",
-            Self::Io(_) => "wake_io_failed",
         }
     }
 }
@@ -721,7 +844,23 @@ left = "HDMI_2"
         text(json!({"id": id, "type": "response", "payload": payload}))
     }
 
-    fn synchronized_messages() -> [Message; 6] {
+    struct ChannelSocket {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        sent_tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    }
+
+    impl SsapSocket for ChannelSocket {
+        async fn write_message(&mut self, message: Message) -> Result<(), SsapError> {
+            let _ = self.sent_tx.send(message);
+            Ok(())
+        }
+
+        async fn read_message(&mut self) -> Result<Message, SsapError> {
+            self.incoming.recv().await.ok_or(SsapError::Closed)
+        }
+    }
+
+    fn synchronized_messages() -> [Message; 8] {
         [
             text(json!({
                 "type": "registered",
@@ -729,6 +868,10 @@ left = "HDMI_2"
             })),
             response(
                 codec::CURRENT_APP_SUBSCRIPTION_ID,
+                json!({"subscribed": true}),
+            ),
+            response(
+                codec::MULTIVIEW_SUBSCRIPTION_ID,
                 json!({"subscribed": true}),
             ),
             response(
@@ -751,11 +894,32 @@ left = "HDMI_2"
                     ]
                 }),
             ),
+            response(
+                "request-5",
+                json!({
+                    "returnValue": true,
+                    "settings": {"multiViewStatus": "off"}
+                }),
+            ),
         ]
     }
 
+    async fn recv_sent_json(sent_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Message>) -> Value {
+        tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                match sent_rx.recv().await.expect("outbound SSAP channel closed") {
+                    Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                    Message::Ping(_) => continue,
+                    other => panic!("unexpected outbound message: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for outbound SSAP message")
+    }
+
     async fn wait_until(mut condition: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_millis(100), async {
+        tokio::time::timeout(Duration::from_millis(200), async {
             while !condition() {
                 tokio::task::yield_now().await;
             }
@@ -770,22 +934,6 @@ left = "HDMI_2"
             .apply_safety(Event::NativeCaptureReleased { fence })
             .await
             .unwrap();
-    }
-
-    #[test]
-    fn parses_colon_separated_mac() {
-        assert_eq!(
-            parse_mac("01:23:45:67:89:ab").unwrap(),
-            [0x01, 0x23, 0x45, 0x67, 0x89, 0xab]
-        );
-    }
-
-    #[test]
-    fn rejects_incomplete_mac() {
-        assert!(matches!(
-            parse_mac("01:23:45"),
-            Err(SsapError::InvalidMacAddress)
-        ));
     }
 
     #[test]
@@ -825,6 +973,7 @@ left = "HDMI_2"
         wait_until(|| coordinator.snapshot().ready()).await;
         let snapshot = coordinator.snapshot();
         assert!(snapshot.ready());
+        assert_eq!(snapshot.tv_mode, TvMode::Fullscreen);
         assert_eq!(snapshot.observed_input, Some(Host::Controller));
         assert!(snapshot.input_signal[&Host::Controller].present);
         assert_eq!(backoff.failed(), (1_000, 1));
@@ -838,19 +987,23 @@ left = "HDMI_2"
             .collect();
         assert_eq!(sent[0]["id"], "register-0");
         assert_eq!(sent[1]["id"], codec::CURRENT_APP_SUBSCRIPTION_ID);
-        assert_eq!(sent[2]["id"], "request-1");
-        assert_eq!(sent[2]["uri"], "ssap://system.notifications/createAlert");
+        assert_eq!(sent[2]["id"], codec::MULTIVIEW_SUBSCRIPTION_ID);
+        assert_eq!(sent[2]["uri"], "ssap://settings/getSystemSettings");
+        assert_eq!(sent[3]["id"], "request-1");
+        assert_eq!(sent[3]["uri"], "ssap://system.notifications/createAlert");
         assert_eq!(
-            sent[2]["payload"]["onclose"]["uri"],
+            sent[3]["payload"]["onclose"]["uri"],
             "luna://com.webos.settingsservice/setSystemSettings"
         );
         assert_eq!(
-            sent[2]["payload"]["onclose"]["params"]["settings"]["splitscreenEnable"],
+            sent[3]["payload"]["onclose"]["params"]["settings"]["splitscreenEnable"],
             "off"
         );
-        assert_eq!(sent[3]["id"], "request-2");
-        assert_eq!(sent[4]["id"], "request-3");
-        assert_eq!(sent[5]["id"], "request-4");
+        assert_eq!(sent[4]["id"], "request-2");
+        assert_eq!(sent[5]["id"], "request-3");
+        assert_eq!(sent[6]["id"], "request-4");
+        assert_eq!(sent[7]["id"], "request-5");
+        assert_eq!(sent[7]["uri"], "ssap://settings/getSystemSettings");
         coordinator_task.abort();
     }
 
@@ -908,6 +1061,9 @@ left = "HDMI_2"
         assert!(second.sent.iter().any(|message| {
             matches!(message, Message::Text(text) if text.contains(codec::CURRENT_APP_SUBSCRIPTION_ID))
         }));
+        assert!(second.sent.iter().any(|message| {
+            matches!(message, Message::Text(text) if text.contains(codec::MULTIVIEW_SUBSCRIPTION_ID))
+        }));
         assert_eq!(backoff.failed(), (1_000, 1));
         coordinator_task.abort();
     }
@@ -945,6 +1101,10 @@ left = "HDMI_2"
             response("request-old", json!({"returnValue": true})),
             response("request-current", json!({"returnValue": true, "value": 7})),
         ]);
+        let mut session = SessionState {
+            tv_mode: TvMode::Fullscreen,
+            observed_input: Some(Host::Controller),
+        };
 
         let current = wait_for_id(
             &mut socket,
@@ -952,6 +1112,7 @@ left = "HDMI_2"
             100,
             &coordinator,
             &config.inputs,
+            &mut session,
         )
         .await
         .unwrap();
@@ -991,8 +1152,17 @@ left = "HDMI_2"
             incoming: VecDeque::from([ReadStep::Pending]),
             sent: Vec::new(),
         };
+        let mut session = SessionState::default();
 
-        let result = wait_for_id(&mut socket, "request-1", 1, &coordinator, &config.inputs).await;
+        let result = wait_for_id(
+            &mut socket,
+            "request-1",
+            1,
+            &coordinator,
+            &config.inputs,
+            &mut session,
+        )
+        .await;
         assert!(matches!(result, Err(SsapError::Timeout("response"))));
         coordinator_task.abort();
     }
@@ -1036,5 +1206,453 @@ left = "HDMI_2"
             .iter()
             .any(|message| matches!(message, Message::Ping(_))));
         coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_reports_tv_multiview_status_and_triggers_fallback_on_mismatch() {
+        let config = test_config();
+        let (coordinator, mut effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        confirm_native_capture(&coordinator).await;
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        for message in synchronized_messages() {
+            incoming_tx.send(message).unwrap();
+        }
+        let session_coordinator = coordinator.clone();
+        let session_config = config.clone();
+        let session_task = tokio::spawn(async move {
+            let mut socket = ChannelSocket {
+                incoming: incoming_rx,
+                sent_tx,
+            };
+            let mut backoff = ReconnectBackoff::new(1_000, 60_000);
+            run_connected_session(
+                &mut socket,
+                &session_config,
+                "test-key",
+                &session_coordinator,
+                &mut effects,
+                &mut backoff,
+                &RuntimeMetrics::default(),
+            )
+            .await
+        });
+
+        wait_until(|| coordinator.snapshot().ready()).await;
+        for _ in 0..8 {
+            let _ = recv_sent_json(&mut sent_rx).await;
+        }
+
+        // Request MultiView ON; coordinator now expects TvMode::Multiview.
+        coordinator
+            .apply(Event::MultiViewRequested { enabled: true })
+            .await
+            .unwrap();
+        assert_eq!(coordinator.snapshot().pending_multiview, Some(true));
+
+        let create_alert = recv_sent_json(&mut sent_rx).await;
+        assert_eq!(create_alert["id"], "request-6");
+        incoming_tx
+            .send(response(
+                "request-6",
+                json!({"returnValue": true, "alertId": "mv-1"}),
+            ))
+            .unwrap();
+        let close_alert = recv_sent_json(&mut sent_rx).await;
+        assert_eq!(close_alert["id"], "request-7");
+        incoming_tx
+            .send(response("request-7", json!({"returnValue": true})))
+            .unwrap();
+
+        // Effect::Observe queries current app, inputs, and multiViewStatus.
+        let get_app = recv_sent_json(&mut sent_rx).await;
+        assert_eq!(get_app["id"], "request-8");
+        incoming_tx
+            .send(response(
+                "request-8",
+                json!({"returnValue": true, "appId": "com.webos.app.hdmi4"}),
+            ))
+            .unwrap();
+        let get_inputs = recv_sent_json(&mut sent_rx).await;
+        assert_eq!(get_inputs["id"], "request-9");
+        incoming_tx
+            .send(response(
+                "request-9",
+                json!({
+                    "returnValue": true,
+                    "devices": [{"id": "HDMI_4", "hdmiSignalExist": true}]
+                }),
+            ))
+            .unwrap();
+        let get_multiview = recv_sent_json(&mut sent_rx).await;
+        assert_eq!(get_multiview["id"], "request-10");
+        assert_eq!(get_multiview["uri"], "ssap://settings/getSystemSettings");
+        // TV reports multiViewStatus "off", contradicting pending_multiview = Some(true).
+        incoming_tx
+            .send(response(
+                "request-10",
+                json!({"returnValue": true, "settings": {"multiViewStatus": "off"}}),
+            ))
+            .unwrap();
+
+        wait_until(|| coordinator.snapshot().fallback_required).await;
+        let snapshot = coordinator.snapshot();
+        assert_eq!(snapshot.tv_mode, TvMode::Fullscreen);
+        assert_eq!(
+            snapshot.fallback_reason.as_deref(),
+            Some("multiview_observation_mismatch")
+        );
+
+        drop(incoming_tx);
+        let _ = session_task.await;
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unsolicited_multiview_subscription_updates_tv_mode() {
+        let config = test_config();
+        let (coordinator, mut effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        confirm_native_capture(&coordinator).await;
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sent_tx, _sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        for message in synchronized_messages() {
+            incoming_tx.send(message).unwrap();
+        }
+        let session_coordinator = coordinator.clone();
+        let session_config = config.clone();
+        let session_task = tokio::spawn(async move {
+            let mut socket = ChannelSocket {
+                incoming: incoming_rx,
+                sent_tx,
+            };
+            let mut backoff = ReconnectBackoff::new(1_000, 60_000);
+            run_connected_session(
+                &mut socket,
+                &session_config,
+                "test-key",
+                &session_coordinator,
+                &mut effects,
+                &mut backoff,
+                &RuntimeMetrics::default(),
+            )
+            .await
+        });
+
+        wait_until(|| coordinator.snapshot().ready()).await;
+        assert_eq!(coordinator.snapshot().tv_mode, TvMode::Fullscreen);
+        assert_eq!(
+            coordinator.snapshot().observed_input,
+            Some(Host::Controller)
+        );
+
+        incoming_tx
+            .send(response(
+                codec::MULTIVIEW_SUBSCRIPTION_ID,
+                json!({"returnValue": true, "settings": {"multiViewStatus": "on"}}),
+            ))
+            .unwrap();
+        wait_until(|| coordinator.snapshot().tv_mode == TvMode::Multiview).await;
+        assert_eq!(
+            coordinator.snapshot().observed_input,
+            Some(Host::Controller)
+        );
+
+        incoming_tx
+            .send(response(
+                codec::CURRENT_APP_SUBSCRIPTION_ID,
+                json!({"returnValue": true, "appId": "com.webos.app.hdmi3"}),
+            ))
+            .unwrap();
+        wait_until(|| coordinator.snapshot().observed_input == Some(Host::Right)).await;
+        assert_eq!(coordinator.snapshot().tv_mode, TvMode::Multiview);
+
+        drop(incoming_tx);
+        let _ = session_task.await;
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wake_with_missing_mac_keeps_session_connected_for_subsequent_effects() {
+        let config = test_config();
+        let (coordinator, mut effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        confirm_native_capture(&coordinator).await;
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        for message in synchronized_messages() {
+            incoming_tx.send(message).unwrap();
+        }
+        let session_coordinator = coordinator.clone();
+        let session_config = config.clone();
+        let session_task = tokio::spawn(async move {
+            let mut socket = ChannelSocket {
+                incoming: incoming_rx,
+                sent_tx,
+            };
+            let mut backoff = ReconnectBackoff::new(1_000, 60_000);
+            run_connected_session(
+                &mut socket,
+                &session_config,
+                "test-key",
+                &session_coordinator,
+                &mut effects,
+                &mut backoff,
+                &RuntimeMetrics::default(),
+            )
+            .await
+        });
+
+        wait_until(|| coordinator.snapshot().ready()).await;
+        for _ in 0..8 {
+            let _ = recv_sent_json(&mut sent_rx).await;
+        }
+
+        // Offline peer triggers Effect::Wake; config has no MAC for Host::Right.
+        let now_ms = coordinator.now_ms();
+        coordinator
+            .apply(Event::CreateEnter {
+                request_id: "wake-missing-mac".to_string(),
+                client_id: "client-1".to_string(),
+                target: Host::Right,
+                lease: crate::domain::LeaseIdentity {
+                    lease_id: "lease-1".to_string(),
+                    lease_epoch: 1,
+                    peer_session_epoch: 1,
+                    expires_at_ms: now_ms + 5_000,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(coordinator.snapshot().phase, ProtocolPhase::Waking);
+
+        // Peer comes ready; session must still be connected and execute SetInput.
+        coordinator
+            .apply_safety(Event::PeerReadinessUpdated {
+                host: Host::Right,
+                readiness: crate::domain::PeerReadiness {
+                    online: true,
+                    keyboard_ready: true,
+                    pointer_ready: true,
+                    session_epoch: 1,
+                    observed_at_ms: coordinator.now_ms(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let switch_input = recv_sent_json(&mut sent_rx).await;
+        assert_eq!(switch_input["id"], "request-6");
+        assert_eq!(switch_input["uri"], "ssap://tv/switchInput");
+        assert_eq!(switch_input["payload"]["inputId"], "HDMI_3");
+        incoming_tx
+            .send(response("request-6", json!({"returnValue": true})))
+            .unwrap();
+        wait_until(|| coordinator.snapshot().phase == ProtocolPhase::Verifying).await;
+        assert!(!session_task.is_finished());
+
+        drop(incoming_tx);
+        assert!(matches!(
+            session_task.await.unwrap(),
+            Err(SsapError::Closed)
+        ));
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn wake_with_udp_failure_keeps_session_connected_for_subsequent_effects() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let mut config = test_config();
+        config
+            .wake_on_lan
+            .insert(Host::Right, "01:23:45:67:89:ab".to_string());
+        let (coordinator, mut effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        confirm_native_capture(&coordinator).await;
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel();
+        for message in synchronized_messages() {
+            incoming_tx.send(message).unwrap();
+        }
+        let wake_attempts = Arc::new(AtomicUsize::new(0));
+        let wake_attempts_in_session = wake_attempts.clone();
+        let session_coordinator = coordinator.clone();
+        let session_config = config.clone();
+        let session_task = tokio::spawn(async move {
+            let mut socket = ChannelSocket {
+                incoming: incoming_rx,
+                sent_tx,
+            };
+            let mut backoff = ReconnectBackoff::new(1_000, 60_000);
+            run_connected_session_with_wake(
+                &mut socket,
+                &session_config,
+                "test-key",
+                &session_coordinator,
+                &mut effects,
+                &mut backoff,
+                &RuntimeMetrics::default(),
+                move |_mac| {
+                    let wake_attempts = wake_attempts_in_session.clone();
+                    async move {
+                        wake_attempts.fetch_add(1, Ordering::SeqCst);
+                        Err(WakeError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NetworkUnreachable,
+                            "simulated udp send failure",
+                        )))
+                    }
+                },
+            )
+            .await
+        });
+
+        wait_until(|| coordinator.snapshot().ready()).await;
+        for _ in 0..8 {
+            let _ = recv_sent_json(&mut sent_rx).await;
+        }
+
+        let now_ms = coordinator.now_ms();
+        coordinator
+            .apply(Event::CreateEnter {
+                request_id: "wake-udp-error".to_string(),
+                client_id: "client-1".to_string(),
+                target: Host::Right,
+                lease: crate::domain::LeaseIdentity {
+                    lease_id: "lease-1".to_string(),
+                    lease_epoch: 1,
+                    peer_session_epoch: 1,
+                    expires_at_ms: now_ms + 5_000,
+                },
+            })
+            .await
+            .unwrap();
+        wait_until(|| wake_attempts.load(Ordering::SeqCst) == 1).await;
+
+        coordinator
+            .apply_safety(Event::PeerReadinessUpdated {
+                host: Host::Right,
+                readiness: crate::domain::PeerReadiness {
+                    online: true,
+                    keyboard_ready: true,
+                    pointer_ready: true,
+                    session_epoch: 1,
+                    observed_at_ms: coordinator.now_ms(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let switch_input = recv_sent_json(&mut sent_rx).await;
+        assert_eq!(switch_input["id"], "request-6");
+        assert_eq!(switch_input["uri"], "ssap://tv/switchInput");
+        incoming_tx
+            .send(response("request-6", json!({"returnValue": true})))
+            .unwrap();
+        wait_until(|| coordinator.snapshot().phase == ProtocolPhase::Verifying).await;
+        assert!(!session_task.is_finished());
+
+        drop(incoming_tx);
+        assert!(matches!(
+            session_task.await.unwrap(),
+            Err(SsapError::Closed)
+        ));
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn run_exits_immediately_when_coordinator_closes() {
+        let key_path = std::env::temp_dir().join(format!(
+            "tv-multiview-test-key-{}.sqlite",
+            rand::random::<u64>()
+        ));
+        {
+            let conn = rusqlite::Connection::open(&key_path).unwrap();
+            conn.execute(
+                "CREATE TABLE unnamed (key TEXT PRIMARY KEY, value BLOB)",
+                [],
+            )
+            .unwrap();
+            let mut pickled = vec![0x80, 0x05, 0x8c, 0x08];
+            pickled.extend_from_slice(b"test-key");
+            pickled.extend_from_slice(&[0x94, 0x2e]);
+            conn.execute(
+                "INSERT INTO unnamed (key, value) VALUES (?1, ?2)",
+                rusqlite::params!["192.0.2.10", pickled],
+            )
+            .unwrap();
+        }
+
+        let mut config = test_config();
+        config.client_key_path = key_path.clone();
+        config.timeouts.reconnect_initial_ms = 60_000;
+        let (coordinator, effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        coordinator_task.abort();
+        let _ = coordinator_task.await;
+
+        let metrics = RuntimeMetrics::default();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            run(config, coordinator, effects, metrics.clone()),
+        )
+        .await
+        .expect("run must exit immediately when coordinator receiver is dropped");
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.reconnect_consecutive, 0);
+        assert_eq!(snapshot.reconnect_backoff_ms, 0);
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[tokio::test]
+    async fn connected_session_returns_coordinator_closed_when_receiver_drops() {
+        let config = test_config();
+        let (coordinator, mut effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        coordinator_task.abort();
+        let _ = coordinator_task.await;
+
+        let mut socket = ScriptedSocket::new([]);
+        let mut backoff = ReconnectBackoff::new(1_000, 60_000);
+        let result = run_connected_session(
+            &mut socket,
+            &config,
+            "test-key",
+            &coordinator,
+            &mut effects,
+            &mut backoff,
+            &RuntimeMetrics::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(SsapError::CoordinatorClosed)));
     }
 }
