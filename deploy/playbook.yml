@@ -176,11 +176,26 @@
         controller_host="{{ hostvars[displaymux_host_assignments['controller']].ansible_host }}"
         controller_name="{{ displaymux_host_assignments['controller'] }}"
         case "$controller_host" in
-          *[!0-9.:]*|"")
+          \[*\])
+            controller_host="${controller_host#\[}"
+            controller_host="${controller_host%\]}"
+            ;;
+        esac
+        case "$controller_host" in
+          ""|*[!0-9a-fA-F:.]*)
             san="DNS:${controller_host},DNS:${controller_name}"
             ;;
-          *)
+          *:*)
             san="IP:${controller_host},DNS:${controller_name}"
+            ;;
+          *[!0-9.]*)
+            san="DNS:${controller_host},DNS:${controller_name}"
+            ;;
+          *.*)
+            san="IP:${controller_host},DNS:${controller_name}"
+            ;;
+          *)
+            san="DNS:${controller_host},DNS:${controller_name}"
             ;;
         esac
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
