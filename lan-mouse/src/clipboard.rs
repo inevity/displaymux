@@ -1375,10 +1375,8 @@ mod tests {
     use std::{net::SocketAddr, time::Duration};
     use tokio_util::sync::CancellationToken;
 
-    use crate::{
-        clipboard_transport::{ClipboardPeerConfig, PeerEndpoint},
-        notification::SystemNotifier,
-    };
+    use crate::clipboard_transport::{ClipboardPeerConfig, PeerEndpoint};
+    use crate::notification::SystemNotifier;
 
     struct MemoryBackend {
         generation: u64,

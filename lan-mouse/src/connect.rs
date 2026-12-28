@@ -227,6 +227,29 @@ pub(crate) struct LanMouseConnection {
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct LanMouseConnectionSender {
+    inner: SenderInner,
+}
+
+#[derive(Clone)]
+enum SenderInner {
+    Dtls(Rc<DtlsSender>),
+    #[cfg(test)]
+    Test(Sender<(ClientHandle, ProtoEvent)>),
+}
+
+struct DtlsSender {
+    cert: Certificate,
+    client_manager: ClientManager,
+    authorized_keys: AuthorizedKeys,
+    conns: Rc<ConnectionMap>,
+    connecting: Rc<Mutex<HashSet<ClientHandle>>>,
+    tasks: CancellationToken,
+    recv_tx: Sender<(ClientHandle, ProtoEvent)>,
+    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+}
+
 impl LanMouseConnection {
     pub(crate) fn new(
         cert: Certificate,
@@ -262,8 +285,41 @@ impl LanMouseConnection {
         }
     }
 
+    pub(crate) fn sender(&self) -> LanMouseConnectionSender {
+        LanMouseConnectionSender {
+            inner: SenderInner::Dtls(Rc::new(DtlsSender {
+                cert: self.cert.clone(),
+                client_manager: self.client_manager.clone(),
+                authorized_keys: self.authorized_keys.clone(),
+                conns: self.conns.clone(),
+                connecting: self.connecting.clone(),
+                tasks: self.tasks.clone(),
+                recv_tx: self.recv_tx.clone(),
+                ping_response: self.ping_response.clone(),
+            })),
+        }
+    }
+
     pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
         self.recv_rx.recv().await.expect("channel closed")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_event_for_test(&self, handle: ClientHandle, event: ProtoEvent) {
+        self.recv_tx.send((handle, event)).expect("channel closed");
+    }
+}
+
+impl LanMouseConnectionSender {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, Receiver<(ClientHandle, ProtoEvent)>) {
+        let (tx, rx) = channel();
+        (
+            Self {
+                inner: SenderInner::Test(tx),
+            },
+            rx,
+        )
     }
 
     pub(crate) async fn send(
@@ -271,15 +327,35 @@ impl LanMouseConnection {
         event: ProtoEvent,
         handle: ClientHandle,
     ) -> Result<(), LanMouseConnectionError> {
+        let dtls = match &self.inner {
+            SenderInner::Dtls(dtls) => dtls,
+            #[cfg(test)]
+            SenderInner::Test(tx) => {
+                tx.send((handle, event))
+                    .map_err(|_| LanMouseConnectionError::NotConnected)?;
+                return Ok(());
+            }
+        };
+        let DtlsSender {
+            cert,
+            client_manager,
+            authorized_keys,
+            conns,
+            connecting,
+            tasks,
+            recv_tx,
+            ping_response,
+        } = dtls.as_ref();
+
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
         let buf = &buf[..len];
-        if let Some(addr) = self.client_manager.active_addr(handle) {
+        if let Some(addr) = client_manager.active_addr(handle) {
             let conn = {
-                let conns = self.conns.lock().await;
+                let conns = conns.lock().await;
                 conns.get(&addr).map(|active| active.conn.clone())
             };
             if let Some(conn) = conn {
-                if !self.client_manager.alive(handle) {
+                if !client_manager.alive(handle) {
                     return Err(LanMouseConnectionError::TargetEmulationDisabled);
                 }
                 match timeout(CONNECTION_SEND_TIMEOUT, conn.send(buf)).await {
@@ -287,13 +363,13 @@ impl LanMouseConnection {
                     Ok(Err(e)) => {
                         log::warn!("client {handle} failed to send: {e}");
                         fail_connection(
-                            &self.client_manager,
+                            client_manager,
                             handle,
                             addr,
                             &conn,
-                            &self.conns,
-                            &self.ping_response,
-                            &self.recv_tx,
+                            conns,
+                            ping_response,
+                            recv_tx,
                         )
                         .await;
                         return Err(e.into());
@@ -301,13 +377,13 @@ impl LanMouseConnection {
                     Err(_) => {
                         log::warn!("client {handle} send timed out");
                         fail_connection(
-                            &self.client_manager,
+                            client_manager,
                             handle,
                             addr,
                             &conn,
-                            &self.conns,
-                            &self.ping_response,
-                            &self.recv_tx,
+                            conns,
+                            ping_response,
+                            recv_tx,
                         )
                         .await;
                         return Err(LanMouseConnectionError::Timeout);
@@ -319,15 +395,15 @@ impl LanMouseConnection {
         }
 
         request_connection(
-            self.client_manager.clone(),
-            self.cert.clone(),
-            self.authorized_keys.clone(),
+            client_manager.clone(),
+            cert.clone(),
+            authorized_keys.clone(),
             handle,
-            self.conns.clone(),
-            self.connecting.clone(),
-            self.recv_tx.clone(),
-            self.ping_response.clone(),
-            self.tasks.clone(),
+            conns.clone(),
+            connecting.clone(),
+            recv_tx.clone(),
+            ping_response.clone(),
+            tasks.clone(),
         );
         Err(LanMouseConnectionError::NotConnected)
     }
