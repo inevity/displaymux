@@ -13,20 +13,22 @@ use tokio_stream::wrappers::LinesStream;
 use tokio::net::UnixStream;
 
 #[cfg(windows)]
-use tokio::net::TcpStream;
+use crate::windows_pipe::{PIPE_CLIENT_SQOS_FLAGS, WIN32_ERROR_PIPE_BUSY};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
 pub struct AsyncFrontendEventReader {
     #[cfg(unix)]
     lines_stream: LinesStream<BufReader<ReadHalf<UnixStream>>>,
     #[cfg(windows)]
-    lines_stream: LinesStream<BufReader<ReadHalf<TcpStream>>>,
+    lines_stream: LinesStream<BufReader<ReadHalf<NamedPipeClient>>>,
 }
 
 pub struct AsyncFrontendRequestWriter {
     #[cfg(unix)]
     tx: WriteHalf<UnixStream>,
     #[cfg(windows)]
-    tx: WriteHalf<TcpStream>,
+    tx: WriteHalf<NamedPipeClient>,
 }
 
 impl Stream for AsyncFrontendEventReader {
@@ -69,7 +71,8 @@ pub async fn connect_async(
     #[cfg(unix)]
     let (rx, tx): (ReadHalf<UnixStream>, WriteHalf<UnixStream>) = tokio::io::split(stream);
     #[cfg(windows)]
-    let (rx, tx): (ReadHalf<TcpStream>, WriteHalf<TcpStream>) = tokio::io::split(stream);
+    let (rx, tx): (ReadHalf<NamedPipeClient>, WriteHalf<NamedPipeClient>) =
+        tokio::io::split(stream);
     let buf_reader = BufReader::new(rx);
     let lines = buf_reader.lines();
     let lines_stream = LinesStream::new(lines);
@@ -94,13 +97,22 @@ async fn wait_for_service() -> Result<UnixStream, ConnectionError> {
 }
 
 #[cfg(windows)]
-async fn wait_for_service() -> Result<TcpStream, ConnectionError> {
+async fn wait_for_service() -> Result<NamedPipeClient, ConnectionError> {
+    let pipe_name = crate::default_pipe_name()?;
     let mut duration = Duration::from_millis(10);
     loop {
-        if let Ok(stream) = TcpStream::connect("127.0.0.1:5252").await {
-            break Ok(stream);
+        match ClientOptions::new()
+            .security_qos_flags(PIPE_CLIENT_SQOS_FLAGS)
+            .open(&pipe_name)
+        {
+            Ok(client) => break Ok(client),
+            Err(e) if e.raw_os_error() == Some(WIN32_ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(_) => {
+                tokio::time::sleep(exponential_back_off(&mut duration)).await;
+            }
         }
-        tokio::time::sleep(exponential_back_off(&mut duration)).await;
     }
 }
 

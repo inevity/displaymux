@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 mod connect;
 mod connect_async;
 mod listen;
+#[cfg(windows)]
+mod windows_pipe;
 
 pub use connect::{FrontendEventReader, FrontendRequestWriter, connect};
 pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};
@@ -325,6 +327,14 @@ pub enum SocketPathError {
     XdgRuntimeDirNotFound(VarError),
     #[error("could not determine $HOME: `{0}`")]
     HomeDirNotFound(VarError),
+    #[error("could not determine current Windows user SID: `{0}`")]
+    WindowsUserSid(io::Error),
+}
+
+#[cfg(windows)]
+pub fn default_pipe_name() -> Result<String, SocketPathError> {
+    let sid = windows_pipe::current_user_sid().map_err(SocketPathError::WindowsUserSid)?;
+    Ok(format!(r"\\.\pipe\lan-mouse-{sid}"))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

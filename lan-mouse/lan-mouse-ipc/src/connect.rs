@@ -10,20 +10,20 @@ use std::{
 use std::os::unix::net::UnixStream;
 
 #[cfg(windows)]
-use std::net::TcpStream;
+use crate::windows_pipe::{self, OverlappedPipe, WIN32_ERROR_PIPE_BUSY};
 
 pub struct FrontendEventReader {
     #[cfg(unix)]
     lines: Lines<BufReader<UnixStream>>,
     #[cfg(windows)]
-    lines: Lines<BufReader<TcpStream>>,
+    lines: Lines<BufReader<OverlappedPipe>>,
 }
 
 pub struct FrontendRequestWriter {
     #[cfg(unix)]
     line_writer: LineWriter<UnixStream>,
     #[cfg(windows)]
-    line_writer: LineWriter<TcpStream>,
+    line_writer: LineWriter<OverlappedPipe>,
 }
 
 impl FrontendEventReader {
@@ -46,8 +46,15 @@ impl FrontendRequestWriter {
 }
 
 pub fn connect() -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
-    let rx = wait_for_service()?;
-    let tx = rx.try_clone()?;
+    #[cfg(unix)]
+    let (rx, tx) = {
+        let rx = wait_for_service()?;
+        let tx = rx.try_clone()?;
+        (rx, tx)
+    };
+    #[cfg(windows)]
+    let (rx, tx) = wait_for_service()?;
+
     let buf_reader = BufReader::new(rx);
     let lines = buf_reader.lines();
     let line_writer = LineWriter::new(tx);
@@ -72,13 +79,19 @@ fn wait_for_service() -> Result<UnixStream, ConnectionError> {
 }
 
 #[cfg(windows)]
-fn wait_for_service() -> Result<TcpStream, ConnectionError> {
+fn wait_for_service() -> Result<(OverlappedPipe, OverlappedPipe), ConnectionError> {
+    let pipe_name = crate::default_pipe_name()?;
     let mut duration = Duration::from_millis(10);
     loop {
-        if let Ok(stream) = TcpStream::connect("127.0.0.1:5252") {
-            break Ok(stream);
+        match windows_pipe::open_overlapped_pipe(&pipe_name) {
+            Ok(pair) => break Ok(pair),
+            Err(e) if e.raw_os_error() == Some(WIN32_ERROR_PIPE_BUSY) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                thread::sleep(exponential_back_off(&mut duration));
+            }
         }
-        thread::sleep(exponential_back_off(&mut duration));
     }
 }
 
