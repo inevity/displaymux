@@ -24,9 +24,9 @@ pub use frame::{
     PrepareResult, WireMessage, encode_message, read_frame, read_frame_validated, write_frame,
 };
 pub use tls::{
-    AuthenticatedPeer, AuthorizedPeers, CertificateFingerprint, TlsError, TlsIdentity,
-    authenticate_alpn, authenticate_hello, authenticate_peer_certificates, client_config,
-    clipboard_server_name, server_config,
+    AuthenticatedHello, AuthenticatedPeer, AuthorizedPeers, CertificateFingerprint, TlsError,
+    TlsIdentity, authenticate_alpn, authenticate_hello, authenticate_peer_certificates,
+    client_config, clipboard_server_name, server_config,
 };
 pub use transport::{
     ConnectionId, InboundTransport, NegotiatedPeer, PeerFence, PeerRegistry, RegistrationOutcome,

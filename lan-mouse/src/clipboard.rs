@@ -1670,7 +1670,8 @@ mod tests {
     use lan_mouse_clipboard::{
         AuthenticatedPeer, CLIPBOARD_TEXT_V1, CertificateFingerprint, ClipboardData,
         ClipboardHello, ClipboardKind, HandoffEpoch, PeerRegistry, RegistrationOutcome, SnapshotId,
-        SnapshotMetadata, SnapshotSequence, read_frame, run_writer, transport_queues,
+        SnapshotMetadata, SnapshotSequence, authenticate_hello, read_frame, run_writer,
+        transport_queues,
     };
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
@@ -1703,8 +1704,9 @@ mod tests {
             offered_capabilities: CLIPBOARD_TEXT_V1,
             max_receive_bytes: 1024,
         };
+        let authenticated_hello = authenticate_hello(authenticated, hello).unwrap();
         match PeerRegistry::default()
-            .register(&authenticated, &hello, 1024)
+            .register(&authenticated_hello, 1024)
             .unwrap()
         {
             RegistrationOutcome::Accepted(peer) => peer,

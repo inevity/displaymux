@@ -7,7 +7,7 @@ use std::{
 };
 
 use lan_mouse_clipboard::{
-    AuthenticatedPeer, AuthoritySessionId, AuthorizedPeers, CLIPBOARD_TEXT_V1,
+    AuthenticatedHello, AuthenticatedPeer, AuthoritySessionId, AuthorizedPeers, CLIPBOARD_TEXT_V1,
     CertificateFingerprint, ClipboardHello, ClipboardReason, ConnectionId, FrameMetadata, HostId,
     MessageType, NegotiatedPeer, PeerFence, PeerRegistry, ProcessSessionId, RegistrationOutcome,
     TlsIdentity, TransportError, TransportHandle, WireMessage, authenticate_alpn,
@@ -203,8 +203,7 @@ impl Drop for ClipboardTransport {
 }
 
 struct RawConnection {
-    authenticated_peer: AuthenticatedPeer,
-    hello: ClipboardHello,
+    authenticated_hello: AuthenticatedHello,
     stream: TlsStream<TcpStream>,
     reconnect: Option<oneshot::Sender<()>>,
 }
@@ -271,11 +270,8 @@ async fn run_manager(
                 let Some(event) = event else { break };
                 match event {
                     ManagerEvent::Connection(raw) => {
-                        let outcome = registry.register(
-                            &raw.authenticated_peer,
-                            &raw.hello,
-                            config.max_bytes,
-                        );
+                        let outcome =
+                            registry.register(&raw.authenticated_hello, config.max_bytes);
                         let peer = match outcome {
                             Ok(RegistrationOutcome::Accepted(peer)) => peer,
                             Ok(RegistrationOutcome::Replaced { peer, .. }) => {
@@ -602,13 +598,12 @@ async fn run_connector(
         )
         .await;
         match connection {
-            Ok((authenticated_peer, hello, stream)) => {
+            Ok((authenticated_hello, stream)) => {
                 backoff = RECONNECT_INITIAL;
                 let (reconnect_tx, reconnect_rx) = oneshot::channel();
                 if manager_tx
                     .send(ManagerEvent::Connection(RawConnection {
-                        authenticated_peer,
-                        hello,
+                        authenticated_hello,
                         stream,
                         reconnect: Some(reconnect_tx),
                     }))
@@ -715,7 +710,7 @@ async fn connect_peer(
     capabilities: u64,
     max_bytes: usize,
     cancellation: &CancellationToken,
-) -> Result<(AuthenticatedPeer, ClipboardHello, TlsStream<TcpStream>), EstablishError> {
+) -> Result<(AuthenticatedHello, TlsStream<TcpStream>), EstablishError> {
     let stream = connect_any_endpoint(&peer.endpoints, cancellation).await?;
     let connector = TlsConnector::from(config);
     let stream = tokio::time::timeout(
@@ -730,9 +725,9 @@ async fn connect_peer(
         fingerprint: peer.fingerprint,
     };
     let stream = TlsStream::Client(stream);
-    let (stream, hello) = exchange_hello(
+    let (stream, authenticated_hello) = exchange_hello(
         stream,
-        &authenticated_peer,
+        authenticated_peer,
         local_host,
         process_session_id,
         capabilities,
@@ -740,7 +735,7 @@ async fn connect_peer(
         cancellation,
     )
     .await?;
-    Ok((authenticated_peer, hello, stream))
+    Ok((authenticated_hello, stream))
 }
 
 async fn run_listener(
@@ -798,9 +793,9 @@ async fn run_listener(
                     &authorized_peers,
                 )?;
                 let stream = TlsStream::Server(stream);
-                let (stream, hello) = exchange_hello(
+                let (stream, authenticated_hello) = exchange_hello(
                     stream,
-                    &authenticated_peer,
+                    authenticated_peer,
                     local_host,
                     process_session_id,
                     capabilities,
@@ -808,14 +803,13 @@ async fn run_listener(
                     &cancellation,
                 )
                 .await?;
-                Ok::<_, EstablishError>((authenticated_peer, hello, stream))
+                Ok::<_, EstablishError>((authenticated_hello, stream))
             }
             .await;
-            if let Ok((authenticated_peer, hello, stream)) = result {
+            if let Ok((authenticated_hello, stream)) = result {
                 let _ = manager_tx
                     .send(ManagerEvent::Connection(RawConnection {
-                        authenticated_peer,
-                        hello,
+                        authenticated_hello,
                         stream,
                         reconnect: None,
                     }))
@@ -827,13 +821,13 @@ async fn run_listener(
 
 async fn exchange_hello(
     mut stream: TlsStream<TcpStream>,
-    authenticated_peer: &AuthenticatedPeer,
+    authenticated_peer: AuthenticatedPeer,
     local_host: HostId,
     process_session_id: ProcessSessionId,
     capabilities: u64,
     max_bytes: usize,
     cancellation: &CancellationToken,
-) -> Result<(TlsStream<TcpStream>, ClipboardHello), EstablishError> {
+) -> Result<(TlsStream<TcpStream>, AuthenticatedHello), EstablishError> {
     let hello = WireMessage::ClipboardHello(ClipboardHello {
         host_id: local_host,
         process_session_id,
@@ -847,8 +841,8 @@ async fn exchange_hello(
             WireMessage::ClipboardHello(hello) => hello,
             _ => return Err(EstablishError::MissingHello),
         };
-    authenticate_hello(authenticated_peer, &peer_hello)?;
-    Ok((stream, peer_hello))
+    let authenticated_hello = authenticate_hello(authenticated_peer, peer_hello)?;
+    Ok((stream, authenticated_hello))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1202,9 +1196,9 @@ mod tests {
                             &authorized,
                         )
                         .expect("server auth peer");
-                        let (_stream, hello) = exchange_hello(
+                        let (_stream, authenticated_hello) = exchange_hello(
                             TlsStream::Server(stream),
-                            &auth_peer,
+                            auth_peer,
                             server_host,
                             server_session,
                             CLIPBOARD_TEXT_V1,
@@ -1213,7 +1207,7 @@ mod tests {
                         )
                         .await
                         .expect("server exchange hello");
-                        hello
+                        authenticated_hello
                     }
                 });
 
@@ -1223,7 +1217,7 @@ mod tests {
                     endpoints: vec![PeerEndpoint::Ip(closed_addr), PeerEndpoint::Ip(live_addr)],
                 };
                 let client_cancel = CancellationToken::new();
-                let (authenticated_peer, hello, _stream) = connect_peer(
+                let (authenticated_hello, _stream) = connect_peer(
                     &peer,
                     client_cfg,
                     client_host.clone(),
@@ -1235,13 +1229,17 @@ mod tests {
                 .await
                 .expect("connect_peer should succeed on reachable endpoint");
 
-                assert_eq!(authenticated_peer.host_id, server_host);
-                assert_eq!(hello.host_id, server_host);
-                assert_eq!(hello.process_session_id, server_session);
+                assert_eq!(authenticated_hello.peer().host_id, server_host);
+                assert_eq!(authenticated_hello.hello().host_id, server_host);
+                assert_eq!(
+                    authenticated_hello.hello().process_session_id,
+                    server_session
+                );
 
                 let server_seen_hello = server_task.await.expect("server task finished");
-                assert_eq!(server_seen_hello.host_id, client_host);
-                assert_eq!(server_seen_hello.process_session_id, client_session);
+                assert_eq!(server_seen_hello.host_id(), &client_host);
+                assert_eq!(server_seen_hello.hello().host_id, client_host);
+                assert_eq!(server_seen_hello.hello().process_session_id, client_session);
             })
             .await;
     }

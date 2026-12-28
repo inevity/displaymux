@@ -169,6 +169,26 @@ pub struct AuthenticatedPeer {
     pub fingerprint: CertificateFingerprint,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticatedHello {
+    peer: AuthenticatedPeer,
+    hello: ClipboardHello,
+}
+
+impl AuthenticatedHello {
+    pub fn peer(&self) -> &AuthenticatedPeer {
+        &self.peer
+    }
+
+    pub fn hello(&self) -> &ClipboardHello {
+        &self.hello
+    }
+
+    pub fn host_id(&self) -> &HostId {
+        &self.peer.host_id
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum TlsError {
     #[error("clipboard TLS identity has no certificate")]
@@ -248,11 +268,11 @@ pub fn authenticate_peer_certificates(
 }
 
 pub fn authenticate_hello(
-    peer: &AuthenticatedPeer,
-    hello: &ClipboardHello,
-) -> Result<(), TlsError> {
+    peer: AuthenticatedPeer,
+    hello: ClipboardHello,
+) -> Result<AuthenticatedHello, TlsError> {
     if peer.host_id == hello.host_id {
-        Ok(())
+        Ok(AuthenticatedHello { peer, hello })
     } else {
         Err(TlsError::HostIdentityMismatch)
     }
@@ -461,8 +481,7 @@ mod tests {
             let WireMessage::ClipboardHello(hello) = message else {
                 panic!("client did not send hello")
             };
-            authenticate_hello(&peer, &hello).unwrap();
-            peer
+            authenticate_hello(peer, hello).unwrap()
         });
 
         let connector = TlsConnector::from(
@@ -489,8 +508,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let peer = server.await.unwrap();
-        assert_eq!(peer.host_id, HostId::from("remote"));
+        let authenticated = server.await.unwrap();
+        assert_eq!(authenticated.host_id(), &HostId::from("remote"));
+        assert_eq!(authenticated.peer().host_id, HostId::from("remote"));
+        assert_eq!(authenticated.hello().host_id, HostId::from("remote"));
         assert_eq!(PROTOCOL_VERSION, 1);
     }
 
@@ -507,7 +528,7 @@ mod tests {
             max_receive_bytes: 64,
         };
         assert!(matches!(
-            authenticate_hello(&peer, &hello),
+            authenticate_hello(peer, hello),
             Err(TlsError::HostIdentityMismatch)
         ));
         assert!(matches!(
