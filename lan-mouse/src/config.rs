@@ -1,5 +1,6 @@
 use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
+use crate::private_fs;
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env::{self, VarError};
 use std::fmt::Display;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -511,6 +512,19 @@ impl Config {
         Self::load_from_args(Args::parse())
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path: PathBuf::from("/tmp/lan-mouse-test.pem"),
+            config_path: PathBuf::from("/tmp/lan-mouse-test.toml"),
+            config_dir: PathBuf::from("/tmp"),
+            config_toml: None,
+            watcher: None,
+            watch_rx: None,
+        }
+    }
+
     fn load_from_args(args: Args) -> Result<Self, ConfigError> {
         // --config <file> overrules default location
         let config_path = match args.config.clone() {
@@ -565,11 +579,18 @@ impl Config {
             return Ok(());
         }
 
-        fs::create_dir_all(&self.config_dir)?;
+        private_fs::create_private_dir_all(&self.config_dir)?;
         if !self.config_path.exists() {
             let default_toml = toml::to_string_pretty(&ConfigToml::default())
                 .expect("default ConfigToml serialization cannot fail");
-            fs::write(&self.config_path, default_toml)?;
+            match private_fs::create_new_private_file(&self.config_path, 0o600) {
+                Ok(mut f) => {
+                    f.write_all(default_toml.as_bytes())?;
+                    f.sync_all()?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
         }
 
         let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
@@ -586,7 +607,7 @@ impl Config {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(dir: &Path) -> Self {
+    pub(crate) fn for_test_in_dir(dir: &Path) -> Self {
         let config_path = dir.join(CONFIG_FILE_NAME);
         let cert_path = dir.join(CERT_FILE_NAME);
         Self {
@@ -812,9 +833,9 @@ impl Config {
         /* write new config to file */
         let write_result = (|| -> io::Result<()> {
             if let Some(p) = self.config_path().parent() {
-                fs::create_dir_all(p)?;
+                private_fs::create_private_dir_all(p)?;
             }
-            let mut f = File::create(self.config_path())?;
+            let mut f = private_fs::open_private_file_for_write(self.config_path(), 0o600)?;
             f.write_all(new_config.as_bytes())?;
             f.sync_all()?;
             Ok(())
@@ -1046,5 +1067,77 @@ mod tests {
             .expect_err("closed watcher channel should return an error instead of panicking");
         assert!(err.to_string().contains("closed"));
         assert!(config.watch_rx.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enable_watching_creates_config_dir_and_file_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new("enable-watching-perms");
+        let config_dir = root.path().join("private-config-dir");
+        let config_path = config_dir.join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+
+        let mut config = Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.enable_watching().unwrap();
+
+        let dir_mode = fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode & 0o077,
+            0,
+            "config dir should have no group/other bits, got {dir_mode:o}"
+        );
+        assert_eq!(dir_mode, 0o700);
+
+        let file_mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode & 0o077,
+            0,
+            "config file should have no group/other bits, got {file_mode:o}"
+        );
+        assert_eq!(file_mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_back_creates_private_config_and_tightens_existing_permissive_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new("write-back-perms");
+        let config_dir = root.path().join("private-write-back-dir");
+        let config_path = config_dir.join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+
+        // 1. Fresh creation via write_back
+        let mut config =
+            Config::load_from_args(test_args(config_path.clone(), cert_path.clone())).unwrap();
+        config.write_back().unwrap();
+
+        let dir_mode = fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode & 0o077, 0);
+        assert_eq!(dir_mode, 0o700);
+
+        let file_mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode & 0o077, 0);
+        assert_eq!(file_mode, 0o600);
+
+        // 2. Pre-existing permissive 0644 file is tightened on write_back
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let mut config = Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.write_back().unwrap();
+
+        let tightened_mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            tightened_mode & 0o077,
+            0,
+            "rewritten config should have no group/other bits, got {tightened_mode:o}"
+        );
+        assert_eq!(tightened_mode, 0o600);
     }
 }

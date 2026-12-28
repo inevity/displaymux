@@ -8,11 +8,11 @@ use crate::{
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
-    notification::SystemNotifier,
+    notification::{SwitchFailureReason, SwitchNotifier, SystemNotifier},
     switch::{
         BundleLeaseManager, EdgeIntentDecision, EdgeIntentGate, EdgeIntentKey, GateContext,
         GateError, GrantIdentity, PeerBundleReadiness, PeerTransportDecision,
-        PeerTransportRecovery, PreparedGrant, SwitchClientError, SwitchController,
+        PeerTransportRecovery, PreparedGrant, SwitchClientError, SwitchController, SwitchGateway,
     },
 };
 use futures::StreamExt;
@@ -68,12 +68,12 @@ async fn wait_for_peer_transport_deadline(deadline: &mut Option<Pin<Box<Sleep>>>
     }
 }
 
-fn switch_edge_intent_gate(controller: Option<&SwitchController>) -> Option<EdgeIntentGate> {
+fn switch_edge_intent_gate<G: SwitchGateway>(controller: Option<&G>) -> Option<EdgeIntentGate> {
     controller.map(|controller| EdgeIntentGate::new(controller.edge_double_tap_timeout()))
 }
 
-fn capture_reconcile_interval(
-    controller: Option<&SwitchController>,
+fn capture_reconcile_interval<G: SwitchGateway>(
+    controller: Option<&G>,
 ) -> Option<tokio::time::Interval> {
     controller
         .filter(|controller| controller.local_host() == controller.server_host())
@@ -82,6 +82,15 @@ fn capture_reconcile_interval(
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval
         })
+}
+
+async fn next_frontend_request(
+    listener: &mut Option<AsyncFrontendListener>,
+) -> Option<Result<FrontendRequest, IpcError>> {
+    match listener {
+        Some(listener) => listener.next().await,
+        None => futures::future::pending().await,
+    }
 }
 
 async fn wait_for_capture_reconcile(interval: &mut Option<tokio::time::Interval>) {
@@ -93,7 +102,7 @@ async fn wait_for_capture_reconcile(interval: &mut Option<tokio::time::Interval>
     }
 }
 
-pub struct Service {
+pub struct Service<G = SwitchController, N = SystemNotifier> {
     /// configuration
     config: Config,
     /// input capture
@@ -105,7 +114,7 @@ pub struct Service {
     /// dns resolver
     resolver: DnsResolver,
     /// frontend listener
-    frontend_listener: AsyncFrontendListener,
+    frontend_listener: Option<AsyncFrontendListener>,
     /// authorized public key sha256 fingerprints
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
     /// (outgoing) client information
@@ -131,10 +140,10 @@ pub struct Service {
     edge_intent_gate: Option<EdgeIntentGate>,
     edge_context_epoch: u64,
     switch_capture_context: Option<u64>,
-    switch_controller: Option<SwitchController>,
+    switch_controller: Option<G>,
     capture_reconcile_interval: Option<tokio::time::Interval>,
     capture_reconcile_task_epoch: Option<u64>,
-    system_notifier: SystemNotifier,
+    system_notifier: N,
     switch_deadline: Option<Pin<Box<Sleep>>>,
     peer_transport_recovery: PeerTransportRecovery,
     peer_transport_deadline: Option<Pin<Box<Sleep>>>,
@@ -143,7 +152,7 @@ pub struct Service {
     switch_task: Option<SwitchTask>,
     next_switch_task_epoch: u64,
     active_switch_capture: Option<(ClientHandle, u64)>,
-    pending_switch_cleanup: Option<(GateContext, &'static str)>,
+    pending_switch_cleanup: Option<(GateContext, SwitchFailureReason)>,
     next_release_epoch: u64,
     clipboard: ClipboardRuntime,
     clipboard_tls_identity: Option<TlsIdentity>,
@@ -193,13 +202,15 @@ enum SwitchTaskEvent {
     ManualRecoveryArmed {
         task_epoch: u64,
         target: SwitchHost,
-        reason: &'static str,
+        reason: SwitchFailureReason,
         detail: String,
         result: Result<(), SwitchClientError>,
     },
 }
 
 impl Service {
+    const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
+
     pub async fn new(config: Config) -> Result<Self, ServiceError> {
         let switch_controller = config
             .switch_controller()
@@ -273,7 +284,7 @@ impl Service {
             capture,
             conn,
             emulation,
-            frontend_listener,
+            frontend_listener: Some(frontend_listener),
             resolver,
             authorized_keys,
             public_key_fingerprint,
@@ -326,7 +337,7 @@ impl Service {
 
         loop {
             tokio::select! {
-                request = self.frontend_listener.next() => self.handle_frontend_request(request),
+                request = next_frontend_request(&mut self.frontend_listener) => self.handle_frontend_request(request),
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
@@ -469,7 +480,7 @@ impl Service {
     }
 
     fn handle_config_change(&mut self) {
-        self.fail_gate("config_changed");
+        self.fail_gate(SwitchFailureReason::ConfigChanged);
         self.switch_controller = match self
             .config
             .switch_controller()
@@ -515,10 +526,73 @@ impl Service {
             .clone_from(&authorized_keys);
         self.sync_frontend();
     }
+}
+
+#[allow(private_bounds)]
+impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
+    #[cfg(test)]
+    pub(crate) fn with_adapters(switch_controller: Option<G>, system_notifier: N) -> Self {
+        let edge_intent_gate = switch_edge_intent_gate(switch_controller.as_ref());
+        let capture_reconcile_interval = capture_reconcile_interval(switch_controller.as_ref());
+        let (switch_event_tx, switch_event_rx) = mpsc::channel(8);
+        let client_manager = ClientManager::default();
+        let cert = webrtc_dtls::crypto::Certificate::generate_self_signed(["ignored".to_owned()])
+            .expect("test dtls cert");
+        let conn = LanMouseConnection::new(cert, client_manager.clone());
+        let capture = Capture::for_test();
+        let emulation = Emulation::new(
+            Some(input_emulation::Backend::Dummy),
+            None,
+            LanMouseListener::new_for_test(),
+        );
+        let resolver = DnsResolver::new().expect("test dns resolver");
+        Self {
+            config: Config::for_test(),
+            capture,
+            conn,
+            emulation,
+            frontend_listener: None,
+            resolver,
+            authorized_keys: Default::default(),
+            public_key_fingerprint: String::new(),
+            client_manager,
+            frontend_event_pending: Default::default(),
+            port: lan_mouse_ipc::DEFAULT_PORT,
+            pending_frontend_events: Default::default(),
+            capture_status: Status::Enabled,
+            emulation_status: Status::Enabled,
+            incoming_conn_info: Default::default(),
+            incoming_conns: Default::default(),
+            next_trigger_handle: 0,
+            bundle_lease: Default::default(),
+            edge_intent_gate,
+            edge_context_epoch: 0,
+            switch_capture_context: None,
+            switch_controller,
+            capture_reconcile_interval,
+            capture_reconcile_task_epoch: None,
+            system_notifier,
+            switch_deadline: None,
+            peer_transport_recovery: PeerTransportRecovery::default(),
+            peer_transport_deadline: None,
+            switch_event_rx,
+            switch_event_tx,
+            switch_task: None,
+            next_switch_task_epoch: 0,
+            active_switch_capture: None,
+            pending_switch_cleanup: None,
+            next_release_epoch: 0,
+            clipboard: ClipboardRuntime::for_test(),
+            clipboard_tls_identity: None,
+            pending_clipboard_fallback: None,
+        }
+    }
 
     async fn handle_frontend_pending(&mut self) {
         while let Some(event) = self.pending_frontend_events.pop_front() {
-            self.frontend_listener.broadcast(event).await;
+            if let Some(listener) = self.frontend_listener.as_mut() {
+                listener.broadcast(event).await;
+            }
         }
     }
 
@@ -682,7 +756,9 @@ impl Service {
                 if self.pending_switch_cleanup.is_some() {
                     self.complete_pending_switch_cleanup();
                 } else {
-                    self.release_gate_after_capture("capture_backend_disabled", true);
+                    self.release_gate_after_capture(Some(
+                        SwitchFailureReason::CaptureBackendDisabled,
+                    ));
                 }
             }
             ICaptureEvent::CaptureEnabled => {
@@ -722,7 +798,10 @@ impl Service {
                 }
                 if decision.send(authorized).is_err() && authorized {
                     if let Some(context) = self.bundle_lease.context().cloned() {
-                        self.fail_context(context, "capture_commit_decision_dropped");
+                        self.fail_context(
+                            context,
+                            SwitchFailureReason::CaptureCommitDecisionDropped,
+                        );
                     }
                 }
             }
@@ -738,7 +817,9 @@ impl Service {
                 } else if self.bundle_lease.context().is_some_and(|context| {
                     context.handle == handle && context.lease.lease_epoch == lease_epoch
                 }) {
-                    self.release_gate_after_capture("capture_commit_not_authorized", true);
+                    self.release_gate_after_capture(Some(
+                        SwitchFailureReason::CaptureCommitNotAuthorized,
+                    ));
                 }
             }
             ICaptureEvent::ClientReleased { handle, reason } => {
@@ -761,10 +842,7 @@ impl Service {
                 if self.pending_switch_cleanup.is_some() {
                     self.complete_pending_switch_cleanup();
                 } else {
-                    self.release_gate_after_capture(
-                        reason.failure_reason().unwrap_or("capture_released"),
-                        reason.failure_reason().is_some(),
-                    );
+                    self.release_gate_after_capture(reason.failure_reason());
                 }
             }
             ICaptureEvent::PeerTransportFailed(handle) => {
@@ -774,11 +852,7 @@ impl Service {
                 handle,
                 release_epoch,
             } => {
-                let Some(server_host) = self
-                    .switch_controller
-                    .as_ref()
-                    .map(SwitchController::server_host)
-                else {
+                let Some(server_host) = self.switch_controller.as_ref().map(G::server_host) else {
                     return;
                 };
                 if self
@@ -833,12 +907,8 @@ impl Service {
         self.pending_clipboard_fallback = None;
         self.clipboard = ClipboardRuntime::start(
             self.config.clipboard(),
-            self.switch_controller
-                .as_ref()
-                .map(SwitchController::local_host),
-            self.switch_controller
-                .as_ref()
-                .map(SwitchController::server_host),
+            self.switch_controller.as_ref().map(G::local_host),
+            self.switch_controller.as_ref().map(G::server_host),
             self.port,
             self.clipboard_tls_identity.clone(),
             self.config.clients(),
@@ -862,41 +932,50 @@ impl Service {
         &self,
         handle: ClientHandle,
         readiness: &PeerBundleReadiness,
-    ) -> (&'static str, String) {
+    ) -> (SwitchFailureReason, String) {
         if !readiness.online {
             return (
-                "peer_offline",
-                "No lan-mouse heartbeat was received; the target may be asleep, stopped, or unreachable"
-                    .to_string(),
+                SwitchFailureReason::PeerOffline,
+                SwitchFailureReason::PeerOffline.description().to_string(),
             );
         }
         if !self.client_manager.peer_protocol_compatible(handle) {
             return (
-                "peer_revision_mismatch",
-                "The target lan-mouse revision does not match the server".to_string(),
+                SwitchFailureReason::PeerRevisionMismatch,
+                SwitchFailureReason::PeerRevisionMismatch
+                    .description()
+                    .to_string(),
             );
         }
         if readiness.session_epoch == 0 {
             return (
-                "peer_readiness_handshake_missing",
-                "The target did not publish a current input-readiness session".to_string(),
+                SwitchFailureReason::PeerReadinessHandshakeMissing,
+                SwitchFailureReason::PeerReadinessHandshakeMissing
+                    .description()
+                    .to_string(),
             );
         }
         match (readiness.keyboard_ready, readiness.pointer_ready) {
             (false, false) => (
-                "peer_input_unavailable",
-                "The target keyboard and pointer emulation backends are unavailable".to_string(),
+                SwitchFailureReason::PeerInputUnavailable,
+                SwitchFailureReason::PeerInputUnavailable
+                    .description()
+                    .to_string(),
             ),
             (false, true) => (
-                "peer_keyboard_unavailable",
-                "The target keyboard emulation backend is unavailable".to_string(),
+                SwitchFailureReason::PeerKeyboardUnavailable,
+                SwitchFailureReason::PeerKeyboardUnavailable
+                    .description()
+                    .to_string(),
             ),
             (true, false) => (
-                "peer_pointer_unavailable",
-                "The target pointer emulation backend is unavailable".to_string(),
+                SwitchFailureReason::PeerPointerUnavailable,
+                SwitchFailureReason::PeerPointerUnavailable
+                    .description()
+                    .to_string(),
             ),
             (true, true) => (
-                "peer_bundle_not_ready",
+                SwitchFailureReason::PeerBundleNotReady,
                 "The target input bundle changed during reservation".to_string(),
             ),
         }
@@ -916,7 +995,7 @@ impl Service {
         {
             self.switch_capture_context = None;
             if self.bundle_lease.context().is_some() {
-                self.fail_gate("capture_context_changed");
+                self.fail_gate(SwitchFailureReason::CaptureContextChanged);
             }
         }
     }
@@ -930,7 +1009,7 @@ impl Service {
         let Some(target) = self.client_manager.switch_target(handle) else {
             log::warn!("capture candidate {handle} rejected: switch target is not configured");
             self.system_notifier
-                .switch_failed(None, "switch_target_not_configured");
+                .switch_failed(None, SwitchFailureReason::SwitchTargetNotConfigured);
             return;
         };
         if self
@@ -945,8 +1024,10 @@ impl Service {
         }
         let Some(controller) = self.switch_controller.clone() else {
             log::warn!("capture candidate {handle} rejected: switch controller is not configured");
-            self.system_notifier
-                .switch_failed(Some(target), "switch_controller_not_configured");
+            self.system_notifier.switch_failed(
+                Some(target),
+                SwitchFailureReason::SwitchControllerNotConfigured,
+            );
             return;
         };
         if self.switch_task.is_some() {
@@ -982,8 +1063,8 @@ impl Service {
             log::warn!("capture candidate {handle} rejected: client does not exist");
             self.arm_manual_recovery_then_notify(
                 target,
-                "peer_missing",
-                "The target lan-mouse peer is unavailable".to_string(),
+                SwitchFailureReason::PeerMissing,
+                SwitchFailureReason::PeerMissing.description().to_string(),
             );
             return;
         };
@@ -1009,17 +1090,19 @@ impl Service {
                 let (reason, detail) = match error {
                     GateError::PeerNotReady => self.peer_failure_detail(handle, &readiness),
                     GateError::Busy => (
-                        "controller_busy",
-                        "Another switch operation is already active".to_string(),
+                        SwitchFailureReason::ControllerBusy,
+                        SwitchFailureReason::ControllerBusy
+                            .description()
+                            .to_string(),
                     ),
                     GateError::Expired => (
-                        "local_lease_expired",
+                        SwitchFailureReason::LocalLeaseExpired,
                         "The local keyboard and pointer lease expired".to_string(),
                     ),
                     GateError::InvalidIdentity
                     | GateError::StaleIdentity
                     | GateError::InvalidState => (
-                        "local_gate_race",
+                        SwitchFailureReason::LocalGateRace,
                         format!(
                             "A stale or conflicting local gate transition was rejected: {error}"
                         ),
@@ -1048,7 +1131,7 @@ impl Service {
         );
         self.reset_switch_deadline();
         if !self.start_prepare_task(context.clone(), readiness) {
-            self.fail_context(context, "controller_busy");
+            self.fail_context(context, SwitchFailureReason::ControllerBusy);
         }
     }
 
@@ -1253,7 +1336,7 @@ impl Service {
     fn arm_manual_recovery_then_notify(
         &mut self,
         target: SwitchHost,
-        reason: &'static str,
+        reason: SwitchFailureReason,
         detail: String,
     ) {
         let Some(controller) = self.switch_controller.clone() else {
@@ -1265,7 +1348,7 @@ impl Service {
             tracing::warn!(
                 event = "manual_recovery_arm_skipped",
                 target_host = %target,
-                reason,
+                reason = reason.as_str(),
                 "controller operation became active before manual recovery could be armed"
             );
             self.system_notifier
@@ -1366,7 +1449,7 @@ impl Service {
                         tracing::info!(
                             event = "manual_recovery_armed",
                             target_host = %target,
-                            reason,
+                            reason = reason.as_str(),
                             "manual OLED recovery authorized after local switch denial"
                         );
                         detail
@@ -1375,7 +1458,7 @@ impl Service {
                         tracing::warn!(
                             event = "manual_recovery_arm_failed",
                             target_host = %target,
-                            reason,
+                            reason = reason.as_str(),
                             error = %error,
                             "manual OLED recovery could not be authorized"
                         );
@@ -1414,7 +1497,7 @@ impl Service {
             }
         };
         let Some(readiness) = self.peer_readiness(context.handle) else {
-            self.fail_context(context, "peer_missing_before_grant");
+            self.fail_context(context, SwitchFailureReason::PeerMissingBeforeGrant);
             return;
         };
         let bundle_ready = readiness.online && readiness.keyboard_ready && readiness.pointer_ready;
@@ -1433,7 +1516,7 @@ impl Service {
                 log::warn!("grant rejected locally: {error}");
                 self.fail_context_with_detail(
                     context,
-                    "grant_rejected_locally",
+                    SwitchFailureReason::GrantRejectedLocally,
                     format!("A stale, conflicting, or expired TV grant was rejected: {error}"),
                 );
                 return;
@@ -1441,26 +1524,26 @@ impl Service {
         };
         self.reset_switch_deadline();
         let Some(controller) = self.switch_controller.as_ref() else {
-            self.fail_context(context, "controller_missing_after_grant");
+            self.fail_context(context, SwitchFailureReason::ControllerMissingAfterGrant);
             return;
         };
         if context.target == controller.server_host() {
             if !self.start_commit_task(context.clone(), grant) {
-                self.fail_context(context, "commit_task_busy");
+                self.fail_context(context, SwitchFailureReason::CommitTaskBusy);
             }
             return;
         }
         let now_ms = controller.now_ms();
         let Some(deadline_ms) = self.bundle_lease.deadline_ms() else {
-            self.fail_context(context, "grant_deadline_missing");
+            self.fail_context(context, SwitchFailureReason::GrantDeadlineMissing);
             return;
         };
         let Some(valid_for_ms) = deadline_ms.checked_sub(now_ms) else {
-            self.fail_context(context, "grant_expired_before_arm");
+            self.fail_context(context, SwitchFailureReason::GrantExpiredBeforeArm);
             return;
         };
         if valid_for_ms == 0 {
-            self.fail_context(context, "grant_expired_before_arm");
+            self.fail_context(context, SwitchFailureReason::GrantExpiredBeforeArm);
             return;
         }
         self.capture.arm(
@@ -1491,11 +1574,17 @@ impl Service {
             || context.lease.lease_epoch != lease_epoch
             || context.lease.peer_session_epoch != permit_peer_session_epoch
         {
-            self.defer_failure_until_capture_release(context, "capture_permit_stale");
+            self.defer_failure_until_capture_release(
+                context,
+                SwitchFailureReason::CapturePermitStale,
+            );
             return false;
         };
         let Some(readiness) = self.peer_readiness(handle) else {
-            self.defer_failure_until_capture_release(context, "peer_missing_before_commit");
+            self.defer_failure_until_capture_release(
+                context,
+                SwitchFailureReason::PeerMissingBeforeCommit,
+            );
             return false;
         };
         let bundle_ready = readiness.online && readiness.keyboard_ready && readiness.pointer_ready;
@@ -1515,14 +1604,20 @@ impl Service {
                     });
                 self.reset_switch_deadline();
                 if !self.start_commit_task(context.clone(), grant) {
-                    self.defer_failure_until_capture_release(context, "commit_task_busy");
+                    self.defer_failure_until_capture_release(
+                        context,
+                        SwitchFailureReason::CommitTaskBusy,
+                    );
                     return false;
                 }
                 true
             }
             Err(error) => {
                 log::warn!("capture commit rejected locally: {error}");
-                self.defer_failure_until_capture_release(context, "capture_commit_rejected");
+                self.defer_failure_until_capture_release(
+                    context,
+                    SwitchFailureReason::CaptureCommitRejected,
+                );
                 false
             }
         }
@@ -1554,7 +1649,7 @@ impl Service {
             }
         };
         let Some(controller) = self.switch_controller.as_ref() else {
-            self.fail_context(context, "controller_missing_after_commit");
+            self.fail_context(context, SwitchFailureReason::ControllerMissingAfterCommit);
             return;
         };
         let server_host = controller.server_host();
@@ -1569,7 +1664,7 @@ impl Service {
             return;
         }
         let Some(readiness) = self.peer_readiness(context.handle) else {
-            self.fail_context(context, "peer_missing_after_commit");
+            self.fail_context(context, SwitchFailureReason::PeerMissingAfterCommit);
             return;
         };
         let Some((bundle_ready, session_epoch)) =
@@ -1585,7 +1680,7 @@ impl Service {
             controller_now_ms,
         ) {
             log::warn!("committed lease acknowledgement rejected locally: {error}");
-            self.fail_context(context, "commit_ack_rejected");
+            self.fail_context(context, SwitchFailureReason::CommitAckRejected);
             return;
         }
         self.reset_switch_deadline();
@@ -1595,7 +1690,7 @@ impl Service {
             .cloned()
             .expect("renewed lease has context");
         if !self.start_renewal_task(context.clone()) {
-            self.fail_context(context, "renewal_task_busy");
+            self.fail_context(context, SwitchFailureReason::RenewalTaskBusy);
         }
     }
 
@@ -1628,7 +1723,7 @@ impl Service {
         };
         let Some(readiness) = self.peer_readiness(context.handle) else {
             self.finish_switch_task(task_epoch);
-            self.fail_context(context, "peer_missing_during_renewal");
+            self.fail_context(context, SwitchFailureReason::PeerMissingDuringRenewal);
             return;
         };
         let Some((bundle_ready, session_epoch)) =
@@ -1645,7 +1740,7 @@ impl Service {
         ) {
             log::warn!("lease renewal acknowledgement rejected locally: {error}");
             self.finish_switch_task(task_epoch);
-            self.fail_context(context, "renewal_ack_rejected");
+            self.fail_context(context, SwitchFailureReason::RenewalAckRejected);
             return;
         }
         self.reset_switch_deadline();
@@ -1662,7 +1757,7 @@ impl Service {
         };
         let Some(readiness) = self.peer_readiness(handle) else {
             self.clear_peer_transport_recovery();
-            self.fail_context(context, "peer_removed");
+            self.fail_context(context, SwitchFailureReason::PeerRemoved);
             return;
         };
         self.handle_peer_readiness_observation(context, readiness);
@@ -1699,7 +1794,7 @@ impl Service {
             && readiness.session_epoch == context.lease.peer_session_epoch;
         if !self.bundle_lease.is_remote_owned() {
             if !bundle_ready {
-                self.fail_context(context, "peer_readiness_lost");
+                self.fail_context(context, SwitchFailureReason::PeerReadinessLost);
             }
             return;
         }
@@ -1707,7 +1802,7 @@ impl Service {
         let grace = self
             .switch_controller
             .as_ref()
-            .map(SwitchController::renew_interval)
+            .map(G::renew_interval)
             .unwrap_or(Duration::ZERO);
         let recovery_was_pending = self.peer_transport_recovery.deadline().is_some();
         match self
@@ -1747,11 +1842,11 @@ impl Service {
             }
             PeerTransportDecision::BackendLost | PeerTransportDecision::SessionChanged => {
                 self.peer_transport_deadline = None;
-                self.fail_context(context, "peer_readiness_lost");
+                self.fail_context(context, SwitchFailureReason::PeerReadinessLost);
             }
             PeerTransportDecision::TransportExpired => {
                 self.peer_transport_deadline = None;
-                self.fail_context(context, "peer_offline");
+                self.fail_context(context, SwitchFailureReason::PeerOffline);
             }
         }
     }
@@ -1804,7 +1899,7 @@ impl Service {
                     lease_epoch = context.lease.lease_epoch,
                     "peer transport did not recover before the confirmation deadline"
                 );
-                self.fail_context(context, "peer_offline");
+                self.fail_context(context, SwitchFailureReason::PeerOffline);
             }
             PeerTransportDecision::Stable
             | PeerTransportDecision::Recovered
@@ -1821,7 +1916,7 @@ impl Service {
     fn controller_now_ms(&self) -> u64 {
         self.switch_controller
             .as_ref()
-            .map(SwitchController::now_ms)
+            .map(G::now_ms)
             .unwrap_or(u64::MAX)
     }
 
@@ -1840,32 +1935,32 @@ impl Service {
         self.switch_deadline = None;
         let now_ms = self.controller_now_ms();
         if let Some(context) = self.bundle_lease.expire(now_ms) {
-            self.fail_context(context, "local_lease_expired");
+            self.fail_context(context, SwitchFailureReason::LocalLeaseExpired);
         } else {
             self.reset_switch_deadline();
         }
     }
 
-    fn fail_gate(&mut self, reason: &'static str) {
+    fn fail_gate(&mut self, reason: SwitchFailureReason) {
         if let Some(context) = self.bundle_lease.invalidate() {
             self.fail_context(context, reason);
         }
     }
 
-    fn fail_gate_with_detail(&mut self, reason: &'static str, detail: String) {
+    fn fail_gate_with_detail(&mut self, reason: SwitchFailureReason, detail: String) {
         if let Some(context) = self.bundle_lease.invalidate() {
             self.fail_context_with_detail(context, reason, detail);
         }
     }
 
-    fn fail_context(&mut self, context: GateContext, reason: &'static str) {
+    fn fail_context(&mut self, context: GateContext, reason: SwitchFailureReason) {
         self.fail_context_inner(context, reason, None);
     }
 
     fn fail_context_with_detail(
         &mut self,
         context: GateContext,
-        reason: &'static str,
+        reason: SwitchFailureReason,
         detail: String,
     ) {
         self.fail_context_inner(context, reason, Some(detail));
@@ -1874,7 +1969,7 @@ impl Service {
     fn fail_context_inner(
         &mut self,
         context: GateContext,
-        reason: &'static str,
+        reason: SwitchFailureReason,
         detail: Option<String>,
     ) {
         self.clear_peer_transport_recovery();
@@ -1909,11 +2004,15 @@ impl Service {
             self.pending_switch_cleanup = Some((context, reason));
             self.capture.release();
         } else {
-            self.start_cleanup_task(context, reason);
+            self.start_cleanup_task(context, reason.as_str());
         }
     }
 
-    fn defer_failure_until_capture_release(&mut self, context: GateContext, reason: &'static str) {
+    fn defer_failure_until_capture_release(
+        &mut self,
+        context: GateContext,
+        reason: SwitchFailureReason,
+    ) {
         self.clear_peer_transport_recovery();
         self.clipboard.handle().cancel(
             ClipboardTransitionId::Outgoing {
@@ -1940,7 +2039,7 @@ impl Service {
             .switch_failed(Some(context.target), reason);
     }
 
-    fn release_gate_after_capture(&mut self, reason: &'static str, notify_failure: bool) {
+    fn release_gate_after_capture(&mut self, failure_reason: Option<SwitchFailureReason>) {
         self.clear_peer_transport_recovery();
         let Some(context) = self.bundle_lease.invalidate() else {
             return;
@@ -1953,16 +2052,18 @@ impl Service {
         );
         self.cancel_switch_task();
         self.switch_deadline = None;
-        if notify_failure {
+        if let Some(reason) = failure_reason {
             self.system_notifier
                 .switch_failed(Some(context.target), reason);
+            self.start_cleanup_task(context, reason.as_str());
+        } else {
+            self.start_cleanup_task(context, "capture_released");
         }
-        self.start_cleanup_task(context, reason);
     }
 
     fn complete_pending_switch_cleanup(&mut self) {
         if let Some((context, reason)) = self.pending_switch_cleanup.take() {
-            self.start_cleanup_task(context, reason);
+            self.start_cleanup_task(context, reason.as_str());
         }
     }
 
@@ -2022,8 +2123,6 @@ impl Service {
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
 
-    const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
-
     fn add_incoming(
         &mut self,
         addr: SocketAddr,
@@ -2031,7 +2130,8 @@ impl Service {
         fingerprint: String,
         ownership: Ownership,
     ) {
-        let handle = Self::ENTER_HANDLE_BEGIN + self.next_trigger_handle;
+        let handle = Service::<SwitchController, SystemNotifier>::ENTER_HANDLE_BEGIN
+            + self.next_trigger_handle;
         self.next_trigger_handle += 1;
         self.capture.create(handle, pos, CaptureType::EnterOnly);
         self.incoming_conns.insert(addr);
@@ -2266,7 +2366,7 @@ mod tests {
         );
         let dir = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(&dir).unwrap();
-        let config = Config::for_test(&dir);
+        let config = Config::for_test_in_dir(&dir);
         let cert =
             webrtc_dtls::crypto::Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
         let public_key_fingerprint = crypto::certificate_fingerprint(&cert);
@@ -2314,7 +2414,7 @@ mod tests {
             capture,
             conn,
             emulation,
-            frontend_listener,
+            frontend_listener: Some(frontend_listener),
             resolver,
             authorized_keys,
             public_key_fingerprint,
@@ -2580,5 +2680,370 @@ mod tests {
                 EdgeIntentDecision::AwaitingRetreat
             );
         }
+    }
+
+    use crate::switch::{BundleGateState, CaptureReleaser};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type RecordedFailure = (Option<SwitchHost>, SwitchFailureReason, Option<String>);
+
+    #[derive(Clone, Default)]
+    struct FakeSwitchNotifier {
+        failures: Rc<RefCell<Vec<RecordedFailure>>>,
+        clipboard_denials: Rc<RefCell<usize>>,
+    }
+
+    impl FakeSwitchNotifier {
+        fn failures(&self) -> Vec<RecordedFailure> {
+            self.failures.borrow().clone()
+        }
+    }
+
+    impl SwitchNotifier for FakeSwitchNotifier {
+        fn switch_failed(&self, target: Option<SwitchHost>, reason: SwitchFailureReason) {
+            self.failures.borrow_mut().push((target, reason, None));
+        }
+
+        fn switch_failed_with_detail(
+            &self,
+            target: Option<SwitchHost>,
+            reason: SwitchFailureReason,
+            detail: impl Into<String>,
+        ) {
+            self.failures
+                .borrow_mut()
+                .push((target, reason, Some(detail.into())));
+        }
+
+        fn clipboard_permission_denied(&self) {
+            *self.clipboard_denials.borrow_mut() += 1;
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeSwitchGateway {
+        local_host: SwitchHost,
+        server_host: SwitchHost,
+        now_ms: Rc<RefCell<u64>>,
+        prepare_result: Rc<RefCell<Option<Result<PreparedGrant, SwitchClientError>>>>,
+        commit_result: Rc<RefCell<Option<Result<u64, SwitchClientError>>>>,
+        confirm_calls: Rc<RefCell<Vec<bool>>>,
+        prepare_calls: Rc<RefCell<Vec<SwitchHost>>>,
+        commit_calls: Rc<RefCell<Vec<String>>>,
+        cancel_calls: Rc<RefCell<Vec<(String, String)>>>,
+        manual_recovery_calls: Rc<RefCell<Vec<SwitchHost>>>,
+    }
+
+    impl FakeSwitchGateway {
+        fn new(local_host: SwitchHost, server_host: SwitchHost) -> Self {
+            Self {
+                local_host,
+                server_host,
+                now_ms: Rc::new(RefCell::new(1_000)),
+                prepare_result: Rc::new(RefCell::new(Some(Ok(PreparedGrant {
+                    request_epoch: 7,
+                    grant_epoch: 9,
+                    lease_expires_at_ms: 6_000,
+                    grant_expires_at_ms: 5_000,
+                })))),
+                commit_result: Rc::new(RefCell::new(Some(Ok(7_000)))),
+                confirm_calls: Rc::new(RefCell::new(Vec::new())),
+                prepare_calls: Rc::new(RefCell::new(Vec::new())),
+                commit_calls: Rc::new(RefCell::new(Vec::new())),
+                cancel_calls: Rc::new(RefCell::new(Vec::new())),
+                manual_recovery_calls: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+
+        fn set_prepare_error(&self, error: SwitchClientError) {
+            *self.prepare_result.borrow_mut() = Some(Err(error));
+        }
+    }
+
+    impl SwitchGateway for FakeSwitchGateway {
+        fn server_host(&self) -> SwitchHost {
+            self.server_host
+        }
+
+        fn local_host(&self) -> SwitchHost {
+            self.local_host
+        }
+
+        fn lease_ttl_ms(&self) -> u64 {
+            5_000
+        }
+
+        fn edge_double_tap_timeout(&self) -> Duration {
+            Duration::from_secs(3)
+        }
+
+        fn renew_interval(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+
+        fn now_ms(&self) -> u64 {
+            *self.now_ms.borrow()
+        }
+
+        async fn confirm_local_capture<R: CaptureReleaser>(
+            &self,
+            release: &R,
+            force: bool,
+            _cancellation: &CancellationToken,
+        ) -> Result<(), SwitchClientError> {
+            self.confirm_calls.borrow_mut().push(force);
+            if force && !release.release().await {
+                return Err(SwitchClientError::NativeCaptureRelease);
+            }
+            Ok(())
+        }
+
+        async fn prepare(
+            &self,
+            context: &GateContext,
+            _readiness: PeerBundleReadiness,
+            _cancellation: &CancellationToken,
+        ) -> Result<PreparedGrant, SwitchClientError> {
+            self.prepare_calls.borrow_mut().push(context.target);
+            self.prepare_result
+                .borrow_mut()
+                .take()
+                .unwrap_or(Err(SwitchClientError::Timeout))
+        }
+
+        async fn commit(
+            &self,
+            context: &GateContext,
+            _grant: &GrantIdentity,
+            _cancellation: &CancellationToken,
+        ) -> Result<u64, SwitchClientError> {
+            self.commit_calls
+                .borrow_mut()
+                .push(context.lease.request_id.clone());
+            self.commit_result.borrow_mut().take().unwrap_or(Ok(7_000))
+        }
+
+        async fn renew(
+            &self,
+            _context: &GateContext,
+            _cancellation: &CancellationToken,
+        ) -> Result<u64, SwitchClientError> {
+            Ok(8_000)
+        }
+
+        async fn cancel(
+            &self,
+            context: &GateContext,
+            reason: &str,
+            _cancellation: &CancellationToken,
+        ) -> Result<(), SwitchClientError> {
+            self.cancel_calls
+                .borrow_mut()
+                .push((context.lease.request_id.clone(), reason.to_string()));
+            Ok(())
+        }
+
+        async fn publish_readiness(
+            &self,
+            _host: SwitchHost,
+            _readiness: PeerBundleReadiness,
+            _cancellation: &CancellationToken,
+        ) -> Result<(), SwitchClientError> {
+            Ok(())
+        }
+
+        async fn arm_manual_recovery(
+            &self,
+            target: SwitchHost,
+            _cancellation: &CancellationToken,
+        ) -> Result<(), SwitchClientError> {
+            self.manual_recovery_calls.borrow_mut().push(target);
+            Ok(())
+        }
+    }
+
+    fn add_ready_client<G: SwitchGateway, N: SwitchNotifier>(
+        service: &Service<G, N>,
+        target: Option<SwitchHost>,
+        session_epoch: u64,
+    ) -> ClientHandle {
+        let handle = service.client_manager.add_client();
+        service.client_manager.set_switch_target(handle, target);
+        service.client_manager.set_state(
+            handle,
+            lan_mouse_ipc::ClientState {
+                alive: true,
+                keyboard_ready: true,
+                pointer_ready: true,
+                peer_session_epoch: session_epoch,
+                peer_commit: Some(crate::config::local_commit()),
+                ..Default::default()
+            },
+        );
+        handle
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capture_candidate_without_target_or_controller_emits_typed_failure() {
+        LocalSet::new()
+            .run_until(async {
+                let notifier = FakeSwitchNotifier::default();
+                let mut service: Service<FakeSwitchGateway, FakeSwitchNotifier> =
+                    Service::with_adapters(None, notifier.clone());
+
+                let context_epoch = service.capture.context_epoch();
+                let unconfigured = add_ready_client(&service, None, 22);
+                service.handle_capture_event(ICaptureEvent::CaptureCandidate(
+                    unconfigured,
+                    context_epoch,
+                ));
+
+                let configured = add_ready_client(&service, Some(SwitchHost::Left), 22);
+                service.handle_capture_event(ICaptureEvent::CaptureCandidate(
+                    configured,
+                    context_epoch,
+                ));
+
+                assert_eq!(
+                    notifier.failures(),
+                    vec![
+                        (None, SwitchFailureReason::SwitchTargetNotConfigured, None),
+                        (
+                            Some(SwitchHost::Left),
+                            SwitchFailureReason::SwitchControllerNotConfigured,
+                            None,
+                        ),
+                    ]
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capture_candidate_prepares_grant_arms_capture_and_commits_in_memory() {
+        LocalSet::new()
+            .run_until(async {
+                let gateway =
+                    FakeSwitchGateway::new(SwitchHost::Controller, SwitchHost::Controller);
+                let notifier = FakeSwitchNotifier::default();
+                let mut service = Service::with_adapters(Some(gateway.clone()), notifier.clone());
+                let context_epoch = service.capture.context_epoch();
+                let handle = add_ready_client(&service, Some(SwitchHost::Left), 22);
+
+                // First contact primes edge intent, retreat rearms, second contact confirms and prepares.
+                service
+                    .handle_capture_event(ICaptureEvent::CaptureCandidate(handle, context_epoch));
+                assert!(matches!(
+                    service.bundle_lease.state(),
+                    BundleGateState::Local
+                ));
+                service.handle_capture_event(ICaptureEvent::EdgeRetreated(handle, context_epoch));
+                service
+                    .handle_capture_event(ICaptureEvent::CaptureCandidate(handle, context_epoch));
+                assert!(matches!(
+                    service.bundle_lease.state(),
+                    BundleGateState::Preparing(_)
+                ));
+
+                // Drive the spawned prepare task completion.
+                let prepared_event = service.switch_event_rx.recv().await.unwrap();
+                service.handle_switch_task_event(prepared_event);
+                assert!(matches!(
+                    service.bundle_lease.state(),
+                    BundleGateState::GrantArmed { .. }
+                ));
+                assert_eq!(*gateway.confirm_calls.borrow(), vec![true]);
+                assert_eq!(*gateway.prepare_calls.borrow(), vec![SwitchHost::Left]);
+
+                // Commit authorization transitions to RemoteOwned and runs gateway.commit.
+                let lease_epoch = service.bundle_lease.context().unwrap().lease.lease_epoch;
+                let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+                service.handle_capture_event(ICaptureEvent::CommitRequested {
+                    handle,
+                    lease_epoch,
+                    peer_session_epoch: 22,
+                    context_epoch,
+                    decision: decision_tx,
+                });
+                assert!(decision_rx.await.unwrap());
+                assert!(matches!(
+                    service.bundle_lease.state(),
+                    BundleGateState::RemoteOwned { .. }
+                ));
+
+                let committed_event = service.switch_event_rx.recv().await.unwrap();
+                service.handle_switch_task_event(committed_event);
+                assert_eq!(gateway.commit_calls.borrow().len(), 1);
+                assert!(notifier.failures().is_empty());
+
+                service.cancel_switch_task();
+                service.capture.terminate().await;
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepare_failure_notifies_typed_reason_and_cleans_up_without_sockets() {
+        LocalSet::new()
+            .run_until(async {
+                let gateway =
+                    FakeSwitchGateway::new(SwitchHost::Controller, SwitchHost::Controller);
+                gateway.set_prepare_error(SwitchClientError::Timeout);
+                let notifier = FakeSwitchNotifier::default();
+                let mut service = Service::with_adapters(Some(gateway.clone()), notifier.clone());
+                let context_epoch = service.capture.context_epoch();
+                let handle = add_ready_client(&service, Some(SwitchHost::Left), 22);
+
+                service
+                    .handle_capture_event(ICaptureEvent::CaptureCandidate(handle, context_epoch));
+                service.handle_capture_event(ICaptureEvent::EdgeRetreated(handle, context_epoch));
+                service
+                    .handle_capture_event(ICaptureEvent::CaptureCandidate(handle, context_epoch));
+
+                let prepared_event = service.switch_event_rx.recv().await.unwrap();
+                service.handle_switch_task_event(prepared_event);
+
+                assert!(matches!(
+                    service.bundle_lease.state(),
+                    BundleGateState::Local
+                ));
+                let failures = notifier.failures();
+                assert_eq!(failures.len(), 1);
+                assert_eq!(failures[0].0, Some(SwitchHost::Left));
+                assert_eq!(failures[0].1, SwitchFailureReason::ControllerTimeout);
+
+                // Drive the spawned cleanup task and verify cancel reason.
+                let cleanup_event = service.switch_event_rx.recv().await.unwrap();
+                service.handle_switch_task_event(cleanup_event);
+                assert_eq!(gateway.cancel_calls.borrow().len(), 1);
+                assert_eq!(gateway.cancel_calls.borrow()[0].1, "controller_timeout");
+
+                service.capture.terminate().await;
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capture_reconcile_confirms_local_capture_via_gateway() {
+        LocalSet::new()
+            .run_until(async {
+                let gateway =
+                    FakeSwitchGateway::new(SwitchHost::Controller, SwitchHost::Controller);
+                let notifier = FakeSwitchNotifier::default();
+                let mut service = Service::with_adapters(Some(gateway.clone()), notifier);
+
+                service.start_capture_reconcile();
+                assert!(service.capture_reconcile_task_epoch.is_some());
+
+                let confirmed_event = service.switch_event_rx.recv().await.unwrap();
+                service.handle_switch_task_event(confirmed_event);
+
+                assert!(service.capture_reconcile_task_epoch.is_none());
+                assert_eq!(*gateway.confirm_calls.borrow(), vec![false]);
+
+                service.capture.terminate().await;
+            })
+            .await;
     }
 }
