@@ -11,5 +11,6 @@ mod emulation;
 pub mod emulation_test;
 mod listen;
 mod notification;
+mod private_fs;
 pub mod service;
 mod switch;

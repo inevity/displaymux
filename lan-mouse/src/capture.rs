@@ -17,7 +17,9 @@ use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::connect::LanMouseConnection;
+use crate::{
+    connect::LanMouseConnection, notification::SwitchFailureReason, switch::CaptureReleaser,
+};
 
 pub(crate) struct Capture {
     context: CaptureContext,
@@ -72,6 +74,12 @@ impl CaptureReleaseHandle {
             },
             TestCaptureReleaseControl { request_rx },
         )
+    }
+}
+
+impl CaptureReleaser for CaptureReleaseHandle {
+    async fn release(&self) -> bool {
+        CaptureReleaseHandle::release(self).await
     }
 }
 
@@ -141,9 +149,9 @@ pub(crate) enum CaptureReleaseReason {
 }
 
 impl CaptureReleaseReason {
-    pub(crate) const fn failure_reason(self) -> Option<&'static str> {
+    pub(crate) const fn failure_reason(self) -> Option<SwitchFailureReason> {
         match self {
-            Self::LocalCaptureLost => Some("local_pointer_capture_lost"),
+            Self::LocalCaptureLost => Some(SwitchFailureReason::LocalPointerCaptureLost),
             Self::PeerLeft
             | Self::PeerReleaseRequested
             | Self::ServiceRequested
@@ -322,6 +330,45 @@ impl Capture {
 
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let (request_tx, mut request_rx) = channel();
+        let (_event_tx, event_rx) = channel();
+        let cancellation_token = CancellationToken::new();
+        let gate = Rc::new(RefCell::new(CaptureGate::default()));
+        let context = CaptureContext::default();
+        let native_released = Rc::new(Cell::new(true));
+        let task_cancel = cancellation_token.clone();
+        let task_gate = gate.clone();
+        let task_native_released = native_released.clone();
+        let task = spawn_local(async move {
+            loop {
+                tokio::select! {
+                    _ = task_cancel.cancelled() => break,
+                    req = request_rx.recv() => match req {
+                        Some(CaptureRequest::Release(completion)) => {
+                            task_gate.borrow_mut().clear();
+                            if let Some(completion) = completion {
+                                let _ = completion.send(task_native_released.get());
+                            }
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+        });
+        Self {
+            context,
+            native_released,
+            cancellation_token,
+            gate,
+            request_tx,
+            task,
+            event_rx,
+        }
     }
 }
 
@@ -1020,7 +1067,7 @@ mod tests {
         assert_eq!(CaptureReleaseReason::ReleaseBind.failure_reason(), None);
         assert_eq!(
             CaptureReleaseReason::LocalCaptureLost.failure_reason(),
-            Some("local_pointer_capture_lost")
+            Some(SwitchFailureReason::LocalPointerCaptureLost)
         );
     }
     use std::{cell::RefCell, rc::Rc};
@@ -1185,5 +1232,19 @@ mod tests {
         assert_eq!(rx.recv().await, Some("started"));
         drop(rx);
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn capture_release_handle_implements_capture_releaser() {
+        let handle = CaptureReleaseHandle::for_test(true);
+        assert!(CaptureReleaser::release(&handle).await);
+
+        let (controlled, mut control) = CaptureReleaseHandle::for_test_controlled();
+        let driver = async {
+            let completion = control.next_release().await;
+            completion.send(true).unwrap();
+        };
+        let (released, ()) = futures::join!(CaptureReleaser::release(&controlled), driver);
+        assert!(released);
     }
 }
