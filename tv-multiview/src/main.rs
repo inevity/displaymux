@@ -8,6 +8,7 @@ mod http;
 mod observability;
 mod protocol;
 mod ssap;
+mod wol;
 
 use config::DaemonConfig;
 use domain::ProtocolState;
