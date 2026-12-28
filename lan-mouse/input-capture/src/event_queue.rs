@@ -31,6 +31,7 @@ struct QueueState {
 pub(crate) enum PushOutcome {
     Queued,
     Overflow,
+    Closed,
 }
 
 pub(crate) enum QueuePoll {
@@ -52,7 +53,10 @@ impl EventQueue {
 
     pub(crate) fn push(&self, position: CaptureSource, event: CaptureEvent) -> PushOutcome {
         let mut state = self.lock();
-        if state.closed || state.overflowed {
+        if state.closed {
+            return PushOutcome::Closed;
+        }
+        if state.overflowed {
             return PushOutcome::Overflow;
         }
         if is_motion(&event) {
@@ -224,6 +228,25 @@ mod tests {
         let queue = EventQueue::new();
         queue.push(SOURCE, button(1));
         queue.close();
+
+        assert!(matches!(
+            queue.poll(&mut context()),
+            Poll::Ready(QueuePoll::Event(_))
+        ));
+        assert!(matches!(
+            queue.poll(&mut context()),
+            Poll::Ready(QueuePoll::Closed)
+        ));
+    }
+
+    #[test]
+    fn push_after_close_returns_closed_not_overflow() {
+        let queue = EventQueue::new();
+        assert_eq!(queue.push(SOURCE, button(1)), PushOutcome::Queued);
+        queue.close();
+
+        assert_eq!(queue.push(SOURCE, button(0)), PushOutcome::Closed);
+        assert_eq!(queue.push(SOURCE, motion(1.0)), PushOutcome::Closed);
 
         assert!(matches!(
             queue.poll(&mut context()),
