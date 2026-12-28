@@ -100,7 +100,7 @@ impl ClientRow {
             .sync_create()
             .build();
 
-        // bind resolving status to spinner visibility
+        // bind resolving status to spinner visibility and accessible busy state
         let resolve_binding = client_object
             .bind_property(
                 "resolving",
@@ -109,6 +109,9 @@ impl ClientRow {
             )
             .sync_create()
             .build();
+        self.imp()
+            .dns_loading_indicator
+            .update_state(&[gtk::accessible::State::Busy(client_object.resolving())]);
 
         // bind ips to tooltip-text
         let ip_binding = client_object

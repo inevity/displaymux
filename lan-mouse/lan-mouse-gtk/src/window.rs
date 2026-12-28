@@ -34,6 +34,60 @@ fn set_button_content_label(button: &gtk::Button, label: &str) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AnnouncementPriority {
+    Polite,
+    Assertive,
+}
+
+#[derive(Default)]
+pub(super) struct DnsAnnouncementTracker {
+    resolving_by_client: HashMap<ClientHandle, bool>,
+}
+
+impl DnsAnnouncementTracker {
+    pub(super) fn record_initial(&mut self, handle: ClientHandle, resolving: bool) {
+        self.resolving_by_client.insert(handle, resolving);
+    }
+
+    pub(super) fn remove(&mut self, handle: ClientHandle) {
+        self.resolving_by_client.remove(&handle);
+    }
+
+    pub(super) fn transition(
+        &mut self,
+        handle: ClientHandle,
+        resolving: bool,
+        resolved: bool,
+        hostname: Option<&str>,
+    ) -> Option<String> {
+        let prev_resolving = self
+            .resolving_by_client
+            .insert(handle, resolving)
+            .unwrap_or(false);
+        let host = hostname.map(str::trim).filter(|h| !h.is_empty());
+
+        match (prev_resolving, resolving) {
+            (false, true) => Some(match host {
+                Some(h) => format!("Resolving hostname {h}"),
+                None => "Resolving hostname".to_string(),
+            }),
+            (true, false) => Some(if resolved {
+                match host {
+                    Some(h) => format!("Resolved hostname {h}"),
+                    None => "Hostname resolved".to_string(),
+                }
+            } else {
+                match host {
+                    Some(h) => format!("No IP addresses found for {h}"),
+                    None => "No IP addresses found".to_string(),
+                }
+            }),
+            _ => None,
+        }
+    }
+}
+
 glib::wrapper! {
     pub struct Window(ObjectSubclass<imp::Window>)
         @extends adw::ApplicationWindow, gtk::Window, gtk::Widget,
@@ -312,10 +366,16 @@ impl Window {
         client: ClientConfig,
         state: ClientState,
     ) {
-        let client = ClientObject::new(handle, client, state.clone());
+        let resolving = state.resolving;
+        let resolved = !state.ips.is_empty();
+        let client = ClientObject::new(handle, client, state);
         self.clients().append(&client);
+        self.imp()
+            .dns_tracker
+            .borrow_mut()
+            .record_initial(handle, resolving);
         self.update_placeholder_visibility();
-        self.update_dns_state(handle, !state.ips.is_empty());
+        self.update_dns_state(handle, resolved);
     }
 
     pub(super) fn update_client_list(
@@ -352,6 +412,7 @@ impl Window {
         };
 
         self.clients().remove(idx as u32);
+        self.imp().dns_tracker.borrow_mut().remove(handle);
         if self.clients().n_items() == 0 {
             self.update_placeholder_visibility();
         }
@@ -381,9 +442,17 @@ impl Window {
         row.set_active(state.active);
 
         /* dns state */
+        let resolved = !state.ips.is_empty();
+        let hostname = client_object.hostname();
+        let dns_announcement = self.imp().dns_tracker.borrow_mut().transition(
+            handle,
+            state.resolving,
+            resolved,
+            hostname.as_deref(),
+        );
         client_object.set_resolving(state.resolving);
 
-        self.update_dns_state(handle, !state.ips.is_empty());
+        self.update_dns_state(handle, resolved);
         let ips = state
             .ips
             .into_iter()
@@ -397,6 +466,10 @@ impl Window {
             crate::client_object::peer_commit_to_string(state.peer_commit),
         );
         row.refresh_version_status();
+
+        if let Some(msg) = dns_announcement {
+            self.announce_status(&msg, AnnouncementPriority::Polite);
+        }
     }
 
     fn client_object_for_handle(&self, handle: ClientHandle) -> Option<ClientObject> {
@@ -484,9 +557,43 @@ impl Window {
         };
     }
 
-    pub(super) fn show_toast(&self, msg: &str) {
+    pub(super) fn announce_status(&self, msg: &str, priority: AnnouncementPriority) {
+        if msg.trim().is_empty() {
+            return;
+        }
+
+        #[cfg(feature = "v4_14")]
+        {
+            let gtk_priority = match priority {
+                AnnouncementPriority::Polite => gtk::AccessibleAnnouncementPriority::Medium,
+                AnnouncementPriority::Assertive => gtk::AccessibleAnnouncementPriority::High,
+            };
+            self.announce(msg, gtk_priority);
+        }
+
+        #[cfg(not(feature = "v4_14"))]
+        {
+            let _ = priority;
+            let announcer = &self.imp().status_announcer;
+            if announcer.text().as_str() == msg {
+                announcer.set_text("");
+            }
+            announcer.set_text(msg);
+        }
+    }
+
+    pub(super) fn show_status_toast(&self, msg: &str, priority: AnnouncementPriority) {
         let toast = adw::Toast::new(msg);
         self.add_toast(toast);
+        self.announce_status(msg, priority);
+    }
+
+    pub(super) fn show_toast(&self, msg: &str) {
+        self.show_status_toast(msg, AnnouncementPriority::Polite);
+    }
+
+    pub(super) fn show_error_toast(&self, msg: &str) {
+        self.show_status_toast(msg, AnnouncementPriority::Assertive);
     }
 
     pub(super) fn add_toast(&self, toast: adw::Toast) {
@@ -656,6 +763,144 @@ fn format_key_revoke_body(description: &str, fingerprint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_tracker_emits_single_debounced_start_and_success() {
+        let mut tracker = DnsAnnouncementTracker::default();
+        tracker.record_initial(1, false);
+
+        // Non-DNS updates stay silent.
+        assert_eq!(
+            tracker.transition(1, false, false, Some("peer.local")),
+            None
+        );
+
+        // First transition into resolving announces start once.
+        assert_eq!(
+            tracker.transition(1, true, false, Some("peer.local")),
+            Some("Resolving hostname peer.local".to_string())
+        );
+
+        // Duplicate resolving=true updates are coalesced.
+        assert_eq!(tracker.transition(1, true, false, Some("peer.local")), None);
+
+        // Completion with resolved IPs announces success once.
+        assert_eq!(
+            tracker.transition(1, false, true, Some("peer.local")),
+            Some("Resolved hostname peer.local".to_string())
+        );
+
+        // Subsequent non-resolving updates stay silent.
+        assert_eq!(tracker.transition(1, false, true, Some("peer.local")), None);
+    }
+
+    #[test]
+    fn dns_tracker_announces_failure_and_handles_missing_hostname() {
+        let mut tracker = DnsAnnouncementTracker::default();
+        tracker.record_initial(2, false);
+
+        assert_eq!(
+            tracker.transition(2, true, false, None),
+            Some("Resolving hostname".to_string())
+        );
+        assert_eq!(
+            tracker.transition(2, false, false, None),
+            Some("No IP addresses found".to_string())
+        );
+
+        assert_eq!(
+            tracker.transition(2, true, false, Some("ghost.local")),
+            Some("Resolving hostname ghost.local".to_string())
+        );
+        assert_eq!(
+            tracker.transition(2, false, false, Some("ghost.local")),
+            Some("No IP addresses found for ghost.local".to_string())
+        );
+    }
+
+    #[test]
+    fn dns_tracker_clears_state_on_remove() {
+        let mut tracker = DnsAnnouncementTracker::default();
+        tracker.record_initial(3, true);
+        tracker.remove(3);
+
+        // After removal, resolving=false does not emit a stale completion.
+        assert_eq!(tracker.transition(3, false, true, Some("peer")), None);
+    }
+
+    #[test]
+    #[ignore = "requires GTK display (run with xvfb-run -a ... -- --ignored --test-threads=1)"]
+    fn gtk_widgets_and_status_announcements_work_without_focus_theft() {
+        use std::collections::HashSet;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        adw::init().expect("libadwaita init");
+        gio::resources_register_include!("lan-mouse.gresource")
+            .expect("failed to register gresource");
+
+        let window: Window = glib::Object::builder().build();
+
+        let announcer = &window.imp().status_announcer;
+        assert_eq!(announcer.accessible_role(), gtk::AccessibleRole::Status);
+        assert!(!announcer.can_focus());
+        assert!(!announcer.is_focusable());
+
+        #[cfg(feature = "v4_14")]
+        assert!(!announcer.is_visible());
+
+        window.show_toast("Hostname copied to clipboard");
+        #[cfg(not(feature = "v4_14"))]
+        assert_eq!(announcer.text().as_str(), "Hostname copied to clipboard");
+
+        window.show_error_toast("backend error");
+        #[cfg(not(feature = "v4_14"))]
+        assert_eq!(announcer.text().as_str(), "backend error");
+
+        window.announce_status("backend error", AnnouncementPriority::Polite);
+        #[cfg(not(feature = "v4_14"))]
+        assert_eq!(announcer.text().as_str(), "backend error");
+
+        assert!(GtkWindowExt::focus(&window).as_ref() != Some(announcer.upcast_ref()));
+
+        // Verify ClientRow spinner binds resolving state cleanly.
+        let config = ClientConfig {
+            hostname: Some("peer.local".to_string()),
+            ..Default::default()
+        };
+        let state = ClientState::default();
+        let client_object = ClientObject::new(1, config.clone(), state.clone());
+        let row = ClientRow::new(&client_object);
+        row.bind(&client_object);
+        assert!(!row.imp().dns_loading_indicator.is_spinning());
+        client_object.set_resolving(true);
+        assert!(row.imp().dns_loading_indicator.is_spinning());
+        client_object.set_resolving(false);
+        assert!(!row.imp().dns_loading_indicator.is_spinning());
+
+        // Verify Window DNS transition announcements end-to-end.
+        window.new_client(1, config, state);
+        let resolving_state = ClientState {
+            resolving: true,
+            ..Default::default()
+        };
+        window.update_client_state(1, resolving_state.clone());
+        #[cfg(not(feature = "v4_14"))]
+        assert_eq!(announcer.text().as_str(), "Resolving hostname peer.local");
+
+        // Duplicate resolving update does not overwrite or re-emit.
+        window.update_client_state(1, resolving_state);
+
+        let mut ips = HashSet::new();
+        ips.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let resolved_state = ClientState {
+            resolving: false,
+            ips,
+            ..Default::default()
+        };
+        window.update_client_state(1, resolved_state);
+        #[cfg(not(feature = "v4_14"))]
+        assert_eq!(announcer.text().as_str(), "Resolved hostname peer.local");
+    }
 
     #[test]
     fn client_delete_body_uses_hostname_when_present() {

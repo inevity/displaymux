@@ -11,6 +11,15 @@
     color: @warning_color;
 }
 
+.sr-only {
+    opacity: 0;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    font-size: 1px;
+}
+
 label.hostname-fallback,
 .hostname-fallback > box > list label.title {
     font-style: italic;

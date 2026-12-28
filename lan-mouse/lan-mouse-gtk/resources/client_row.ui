@@ -22,6 +22,10 @@
 		</child>
 		<child type="suffix">
 			<object class="GtkSpinner" id="dns_loading_indicator">
+				<accessibility>
+					<property name="label" translatable="yes">Resolving hostname</property>
+					<state name="busy">false</state>
+				</accessibility>
 			</object>
 		</child>
 		<!-- host -->

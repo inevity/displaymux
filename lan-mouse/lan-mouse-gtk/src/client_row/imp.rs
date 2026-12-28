@@ -102,6 +102,10 @@ impl ObjectImpl for ClientRow {
             }
         ));
         self.set_state_handler.replace(Some(handler));
+        self.dns_loading_indicator
+            .connect_spinning_notify(|spinner| {
+                spinner.update_state(&[gtk::accessible::State::Busy(spinner.is_spinning())]);
+            });
     }
 
     fn signals() -> &'static [glib::subclass::Signal] {
