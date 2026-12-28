@@ -267,7 +267,11 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let conn = LanMouseConnection::new(
+            cert.clone(),
+            client_manager.clone(),
+            authorized_keys.clone(),
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -536,9 +540,10 @@ impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
         let capture_reconcile_interval = capture_reconcile_interval(switch_controller.as_ref());
         let (switch_event_tx, switch_event_rx) = mpsc::channel(8);
         let client_manager = ClientManager::default();
+        let authorized_keys: Arc<RwLock<HashMap<String, String>>> = Default::default();
         let cert = webrtc_dtls::crypto::Certificate::generate_self_signed(["ignored".to_owned()])
             .expect("test dtls cert");
-        let conn = LanMouseConnection::new(cert, client_manager.clone());
+        let conn = LanMouseConnection::new(cert, client_manager.clone(), authorized_keys.clone());
         let capture = Capture::for_test();
         let emulation = Emulation::new(
             Some(input_emulation::Backend::Dummy),
@@ -553,7 +558,7 @@ impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
             emulation,
             frontend_listener: None,
             resolver,
-            authorized_keys: Default::default(),
+            authorized_keys,
             public_key_fingerprint: String::new(),
             client_manager,
             frontend_event_pending: Default::default(),
@@ -2375,7 +2380,7 @@ mod tests {
         let listener = LanMouseListener::new(0, cert.clone(), authorized_keys.clone())
             .await
             .unwrap();
-        let conn = LanMouseConnection::new(cert, client_manager.clone());
+        let conn = LanMouseConnection::new(cert, client_manager.clone(), authorized_keys.clone());
         let capture = if disabled_capture {
             Capture::new_disabled_for_test(conn.sender(), Vec::new())
         } else {
