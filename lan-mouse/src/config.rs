@@ -1,5 +1,6 @@
 use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
+use crate::private_fs;
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env::{self, VarError};
 use std::fmt::Display;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -426,9 +427,9 @@ pub struct Config {
     /// the (optional) toml config and it's path
     config_toml: Option<ConfigToml>,
     // filesystem watcher
-    watcher: notify::RecommendedWatcher,
+    watcher: Option<notify::RecommendedWatcher>,
     // channel for filesystem events
-    watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    watch_rx: Option<tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>>,
 }
 
 #[derive(Clone)]
@@ -507,39 +508,38 @@ const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
     [KeyLeftCtrl, KeyLeftShift, KeyLeftMeta, KeyLeftAlt];
 
 impl Config {
-    pub fn new() -> Result<Self, ConfigError> {
-        let args = Args::parse();
+    pub fn load() -> Result<Self, ConfigError> {
+        Self::load_from_args(Args::parse())
+    }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path: PathBuf::from("/tmp/lan-mouse-test.pem"),
+            config_path: PathBuf::from("/tmp/lan-mouse-test.toml"),
+            config_dir: PathBuf::from("/tmp"),
+            config_toml: None,
+            watcher: None,
+            watch_rx: None,
+        }
+    }
+
+    fn load_from_args(args: Args) -> Result<Self, ConfigError> {
         // --config <file> overrules default location
-        let config_path = args
-            .config
-            .clone()
-            .unwrap_or(default_path()?.join(CONFIG_FILE_NAME));
+        let config_path = match args.config.clone() {
+            Some(path) => path,
+            None => default_path()?.join(CONFIG_FILE_NAME),
+        };
         let config_dir = config_path
             .parent()
             .expect("config directory")
             .to_path_buf();
 
-        // Ensure the config directory exists and write a default config file
-        // if none is present. Runs on every Config::new(), regardless of which
-        // entry path (GUI main, spawned daemon, CLI, test commands) we're on,
-        // so a fresh Mac never hits "No such file or directory" on config.toml
-        // and notify::Watcher (which requires the dir to exist on macOS
-        // FSEvents and some Linux backends) has a concrete path to watch.
-        fs::create_dir_all(&config_dir)?;
-        if !config_path.exists() {
-            let default_toml = toml::to_string_pretty(&ConfigToml::default())
-                .expect("default ConfigToml serialization cannot fail");
-            fs::write(&config_path, default_toml)?;
-        }
-
         let config_toml = match ConfigToml::new(&config_path) {
-            Err(e) => {
-                log::warn!("{config_path:?}: {e}");
-                log::warn!("Continuing without config file ...");
-                None
-            }
             Ok(c) => Some(c),
+            Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
         };
         if let Some(controller) = config_toml
             .as_ref()
@@ -552,47 +552,85 @@ impl Config {
         }
 
         // --cert-path <file> overrules default location
-        let cert_path = args
+        let cert_path = match args
             .cert_path
             .clone()
-            .or(config_toml.as_ref().and_then(|c| c.cert_path.clone()))
-            .unwrap_or(default_path()?.join(CERT_FILE_NAME));
+            .or_else(|| config_toml.as_ref().and_then(|c| c.cert_path.clone()))
+        {
+            Some(path) => path,
+            None => default_path()?.join(CERT_FILE_NAME),
+        };
 
-        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
-        let watcher = RecommendedWatcher::new(
-            move |res| {
-                let _ = tx.blocking_send(res);
-            },
-            notify::Config::default(),
-        )?;
-        let mut config = Config {
+        Ok(Config {
             args,
             cert_path,
             config_path,
             config_dir,
             config_toml,
-            watcher,
-            watch_rx,
-        };
-        config.watch()?;
-        Ok(config)
+            watcher: None,
+            watch_rx: None,
+        })
+    }
+
+    /// Ensure the config directory and default config file exist, then start
+    /// watching the config directory for live reloads. Intended for daemon mode.
+    pub fn enable_watching(&mut self) -> Result<(), ConfigError> {
+        if self.watcher.is_some() {
+            return Ok(());
+        }
+
+        private_fs::create_private_dir_all(&self.config_dir)?;
+        if !self.config_path.exists() {
+            let default_toml = toml::to_string_pretty(&ConfigToml::default())
+                .expect("default ConfigToml serialization cannot fail");
+            match private_fs::create_new_private_file(&self.config_path, 0o600) {
+                Ok(mut f) => {
+                    f.write_all(default_toml.as_bytes())?;
+                    f.sync_all()?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        let mut watcher = RecommendedWatcher::new(
+            move |res| {
+                let _ = tx.blocking_send(res);
+            },
+            notify::Config::default(),
+        )?;
+        watcher.watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
+        self.watcher = Some(watcher);
+        self.watch_rx = Some(watch_rx);
+        Ok(())
     }
 
     fn watch(&mut self) -> Result<(), notify::Error> {
-        self.watcher
-            .watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
+        if let Some(watcher) = self.watcher.as_mut() {
+            watcher.watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
+        }
         Ok(())
     }
 
     fn unwatch(&mut self) -> Result<(), notify::Error> {
-        self.watcher.unwatch(&self.config_dir)?;
+        if let Some(watcher) = self.watcher.as_mut() {
+            watcher.unwatch(&self.config_dir)?;
+        }
         Ok(())
     }
 
     pub async fn changed(&mut self) -> Result<(), notify::Error> {
         loop {
-            let event = self.watch_rx.recv().await.expect("channel closed");
-            let event = event.expect("filesystem event");
+            let Some(watch_rx) = self.watch_rx.as_mut() else {
+                return futures::future::pending().await;
+            };
+            let Some(event) = watch_rx.recv().await else {
+                self.watch_rx = None;
+                self.watcher = None;
+                return Err(notify::Error::generic("config watcher channel closed"));
+            };
+            let event = event?;
             if event.paths.contains(&self.config_path)
                 && matches!(
                     event.kind,
@@ -761,7 +799,7 @@ impl Config {
         Ok(changed)
     }
 
-    pub fn write_back(&mut self) -> Result<(), io::Error> {
+    pub fn write_back(&mut self) -> Result<(), ConfigError> {
         log::info!("writing config to {:?}", &self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
@@ -776,18 +814,20 @@ impl Config {
          * For now we just override the config file.
          */
 
-        let _ = self.unwatch();
+        self.unwatch()?;
         /* write new config to file */
-        if let Some(p) = self.config_path().parent() {
-            fs::create_dir_all(p)?;
-        }
-        {
-            let mut f = File::create(self.config_path())?;
+        let write_result = (|| -> io::Result<()> {
+            if let Some(p) = self.config_path().parent() {
+                private_fs::create_private_dir_all(p)?;
+            }
+            let mut f = private_fs::open_private_file_for_write(self.config_path(), 0o600)?;
             f.write_all(new_config.as_bytes())?;
             f.sync_all()?;
-        }
-
-        let _ = self.watch();
+            Ok(())
+        })();
+        let watch_result = self.watch();
+        write_result?;
+        watch_result?;
 
         Ok(())
     }
@@ -897,5 +937,192 @@ mod tests {
                 max_bytes: 3 * 1024 * 1024,
             })
         );
+    }
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "lan-mouse-config-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_args(config_path: PathBuf, cert_path: PathBuf) -> Args {
+        Args {
+            port: None,
+            config: Some(config_path),
+            capture_backend: None,
+            emulation_backend: None,
+            cert_path: Some(cert_path),
+            command: None,
+        }
+    }
+
+    #[test]
+    fn load_skips_disk_writes_when_config_is_absent() {
+        let root = TestDir::new("absent");
+        let missing_dir = root.path().join("nested");
+        let config_path = missing_dir.join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+
+        let config = Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+
+        assert!(!missing_dir.exists());
+        assert!(!config_path.exists());
+        assert!(config.config_toml.is_none());
+        assert!(config.watcher.is_none());
+        assert!(config.watch_rx.is_none());
+    }
+
+    #[test]
+    fn load_fails_with_toml_error_on_malformed_config() {
+        let root = TestDir::new("malformed");
+        let config_path = root.path().join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+        fs::write(&config_path, "port = \"not-a-port\"\n").unwrap();
+
+        let err = Config::load_from_args(test_args(config_path, cert_path))
+            .err()
+            .expect("malformed config must fail to load");
+
+        assert!(matches!(err, ConfigError::Toml(_)));
+    }
+
+    #[test]
+    fn enable_watching_creates_default_config_and_starts_watcher() {
+        let root = TestDir::new("enable-watching");
+        let config_dir = root.path().join("daemon-dir");
+        let config_path = config_dir.join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+
+        let mut config = Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        assert!(!config_path.exists());
+
+        config.enable_watching().unwrap();
+
+        assert!(config_path.exists());
+        assert!(config.watcher.is_some());
+        assert!(config.watch_rx.is_some());
+    }
+
+    #[tokio::test]
+    async fn changed_propagates_watcher_error_and_handles_closed_channel() {
+        let root = TestDir::new("watcher-error");
+        let config_path = root.path().join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+
+        let mut config = Config::load_from_args(test_args(config_path, cert_path)).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        config.watch_rx = Some(rx);
+
+        tx.send(Err(notify::Error::generic("simulated watcher failure")))
+            .await
+            .unwrap();
+        let err = config
+            .changed()
+            .await
+            .expect_err("notify error should propagate");
+        assert!(err.to_string().contains("simulated watcher failure"));
+
+        drop(tx);
+        let err = config
+            .changed()
+            .await
+            .expect_err("closed watcher channel should return an error instead of panicking");
+        assert!(err.to_string().contains("closed"));
+        assert!(config.watch_rx.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enable_watching_creates_config_dir_and_file_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new("enable-watching-perms");
+        let config_dir = root.path().join("private-config-dir");
+        let config_path = config_dir.join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+
+        let mut config = Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.enable_watching().unwrap();
+
+        let dir_mode = fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode & 0o077,
+            0,
+            "config dir should have no group/other bits, got {dir_mode:o}"
+        );
+        assert_eq!(dir_mode, 0o700);
+
+        let file_mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode & 0o077,
+            0,
+            "config file should have no group/other bits, got {file_mode:o}"
+        );
+        assert_eq!(file_mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_back_creates_private_config_and_tightens_existing_permissive_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new("write-back-perms");
+        let config_dir = root.path().join("private-write-back-dir");
+        let config_path = config_dir.join(CONFIG_FILE_NAME);
+        let cert_path = root.path().join(CERT_FILE_NAME);
+
+        // 1. Fresh creation via write_back
+        let mut config =
+            Config::load_from_args(test_args(config_path.clone(), cert_path.clone())).unwrap();
+        config.write_back().unwrap();
+
+        let dir_mode = fs::metadata(&config_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode & 0o077, 0);
+        assert_eq!(dir_mode, 0o700);
+
+        let file_mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode & 0o077, 0);
+        assert_eq!(file_mode, 0o600);
+
+        // 2. Pre-existing permissive 0644 file is tightened on write_back
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let mut config = Config::load_from_args(test_args(config_path.clone(), cert_path)).unwrap();
+        config.write_back().unwrap();
+
+        let tightened_mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            tightened_mode & 0o077,
+            0,
+            "rewritten config should have no group/other bits, got {tightened_mode:o}"
+        );
+        assert_eq!(tightened_mode, 0o600);
     }
 }

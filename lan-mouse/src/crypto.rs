@@ -1,16 +1,14 @@
-use std::fs;
-use std::io::{self, BufWriter, Read, Write};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::{fs::File, io::BufReader};
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use webrtc_dtls::crypto::Certificate;
 
 use lan_mouse_clipboard::TlsIdentity;
+
+use crate::private_fs;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -60,25 +58,26 @@ pub(crate) fn load_or_generate_key_and_cert(path: &Path) -> Result<Certificate, 
     if path.exists() && path.is_file() {
         Ok(load_certificate(path)?)
     } else {
-        generate_key_and_cert(path)
+        match generate_key_and_cert(path) {
+            Ok(cert) => Ok(cert),
+            Err(Error::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
+                load_certificate(path)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
 pub(crate) fn generate_key_and_cert(path: &Path) -> Result<Certificate, Error> {
     let cert = Certificate::generate_self_signed(["ignored".to_owned()])?;
     let serialized = cert.serialize_pem();
-    let parent = path.parent().expect("is a path");
-    fs::create_dir_all(parent)?;
-    let f = File::create(path)?;
-    #[cfg(unix)]
-    {
-        let mut perm = f.metadata()?.permissions();
-        perm.set_mode(0o400); /* r-- --- --- */
-        f.set_permissions(perm)?;
+    if let Some(parent) = path.parent() {
+        private_fs::create_private_dir_all(parent)?;
     }
-    /* FIXME windows permissions */
+    let f = private_fs::create_new_private_file(path, 0o400)?;
     let mut writer = BufWriter::new(f);
     writer.write_all(serialized.as_bytes())?;
+    writer.flush()?;
     Ok(cert)
 }
 
@@ -98,5 +97,74 @@ mod tests {
             identity.fingerprint().to_string(),
             certificate_fingerprint(&certificate)
         );
+    }
+
+    #[test]
+    fn generate_key_and_cert_refuses_to_overwrite_existing_file() {
+        use std::env;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!(
+            "lan-mouse-crypto-test-existing-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cert_path = root.join("nested").join("lan-mouse.pem");
+
+        let first = generate_key_and_cert(&cert_path).expect("initial cert generation");
+        assert!(matches!(
+            generate_key_and_cert(&cert_path),
+            Err(Error::Io(ref io_err)) if io_err.kind() == io::ErrorKind::AlreadyExists
+        ));
+
+        let loaded = load_or_generate_key_and_cert(&cert_path).expect("load existing cert");
+        assert_eq!(
+            certificate_fingerprint(&first),
+            certificate_fingerprint(&loaded)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generate_key_and_cert_enforces_owner_only_permissions() {
+        use std::env;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!(
+            "lan-mouse-crypto-test-perms-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let parent_dir = root.join("private-dir");
+        let cert_path = parent_dir.join("lan-mouse.pem");
+
+        generate_key_and_cert(&cert_path).expect("cert generation");
+
+        let dir_mode = fs::metadata(&parent_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode & 0o077,
+            0,
+            "parent dir should have no group/other bits, got {dir_mode:o}"
+        );
+        assert_eq!(dir_mode, 0o700);
+
+        let file_mode = fs::metadata(&cert_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode & 0o077,
+            0,
+            "cert file should have no group/other bits, got {file_mode:o}"
+        );
+        assert_eq!(file_mode, 0o400);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -19,13 +19,14 @@ use lan_mouse_ipc::SwitchHost;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigClient;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const TRANSFER_BUDGET: Duration = Duration::from_secs(10);
 const RECONNECT_INITIAL: Duration = Duration::from_millis(250);
@@ -40,11 +41,19 @@ pub(crate) enum PeerEndpoint {
 }
 
 impl PeerEndpoint {
-    async fn connect(&self) -> io::Result<TcpStream> {
-        match self {
-            Self::Ip(address) => TcpStream::connect(address).await,
-            Self::Hostname(hostname, port) => TcpStream::connect((hostname.as_str(), *port)).await,
-        }
+    async fn connect(&self) -> Result<TcpStream, EstablishError> {
+        let connect = async {
+            match self {
+                Self::Ip(address) => TcpStream::connect(address).await,
+                Self::Hostname(hostname, port) => {
+                    TcpStream::connect((hostname.as_str(), *port)).await
+                }
+            }
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| EstablishError::Timeout)?
+            .map_err(EstablishError::Io)
     }
 }
 
@@ -628,6 +637,76 @@ async fn run_connector(
     }
 }
 
+async fn race_endpoint_connects<F, Fut>(
+    endpoints: &[PeerEndpoint],
+    cancellation: &CancellationToken,
+    mut connect: F,
+) -> Result<TcpStream, EstablishError>
+where
+    F: FnMut(PeerEndpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<TcpStream, EstablishError>> + 'static,
+{
+    if endpoints.is_empty() {
+        return Err(EstablishError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "clipboard peer has no endpoint",
+        )));
+    }
+    if cancellation.is_cancelled() {
+        return Err(EstablishError::Canceled);
+    }
+
+    let mut join_set = JoinSet::new();
+    for endpoint in endpoints.iter().cloned() {
+        join_set.spawn_local(connect(endpoint));
+    }
+
+    let mut last_error = None;
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                join_set.abort_all();
+                return Err(EstablishError::Canceled);
+            }
+            result = join_set.join_next() => result,
+        };
+        let Some(result) = next else {
+            break;
+        };
+        match result {
+            Ok(Ok(stream)) => {
+                join_set.abort_all();
+                return Ok(stream);
+            }
+            Ok(Err(error)) => {
+                last_error = Some(error);
+            }
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => {
+                last_error = Some(EstablishError::Io(io::Error::other(error)));
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        EstablishError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "clipboard peer has no endpoint",
+        ))
+    }))
+}
+
+async fn connect_any_endpoint(
+    endpoints: &[PeerEndpoint],
+    cancellation: &CancellationToken,
+) -> Result<TcpStream, EstablishError> {
+    race_endpoint_connects(endpoints, cancellation, |endpoint| async move {
+        endpoint.connect().await
+    })
+    .await
+}
+
 async fn connect_peer(
     peer: &ClipboardPeerConfig,
     config: Arc<rustls::ClientConfig>,
@@ -637,47 +716,31 @@ async fn connect_peer(
     max_bytes: usize,
     cancellation: &CancellationToken,
 ) -> Result<(AuthenticatedPeer, ClipboardHello, TlsStream<TcpStream>), EstablishError> {
-    let mut last_error = None;
-    for endpoint in &peer.endpoints {
-        let result = tokio::select! {
-            _ = cancellation.cancelled() => return Err(EstablishError::Canceled),
-            result = endpoint.connect() => result,
-        };
-        let stream = match result {
-            Ok(stream) => stream,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-        let connector = TlsConnector::from(config.clone());
-        let stream = tokio::time::timeout(
-            HANDSHAKE_BUDGET,
-            connector.connect(clipboard_server_name(), stream),
-        )
-        .await
-        .map_err(|_| EstablishError::Timeout)??;
-        authenticate_alpn(stream.get_ref().1.alpn_protocol())?;
-        let authenticated_peer = AuthenticatedPeer {
-            host_id: peer.host_id.clone(),
-            fingerprint: peer.fingerprint,
-        };
-        let stream = TlsStream::Client(stream);
-        let (stream, hello) = exchange_hello(
-            stream,
-            &authenticated_peer,
-            local_host,
-            process_session_id,
-            capabilities,
-            max_bytes,
-            cancellation,
-        )
-        .await?;
-        return Ok((authenticated_peer, hello, stream));
-    }
-    Err(EstablishError::Io(last_error.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "clipboard peer has no endpoint")
-    })))
+    let stream = connect_any_endpoint(&peer.endpoints, cancellation).await?;
+    let connector = TlsConnector::from(config);
+    let stream = tokio::time::timeout(
+        HANDSHAKE_BUDGET,
+        connector.connect(clipboard_server_name(), stream),
+    )
+    .await
+    .map_err(|_| EstablishError::Timeout)??;
+    authenticate_alpn(stream.get_ref().1.alpn_protocol())?;
+    let authenticated_peer = AuthenticatedPeer {
+        host_id: peer.host_id.clone(),
+        fingerprint: peer.fingerprint,
+    };
+    let stream = TlsStream::Client(stream);
+    let (stream, hello) = exchange_hello(
+        stream,
+        &authenticated_peer,
+        local_host,
+        process_session_id,
+        capabilities,
+        max_bytes,
+        cancellation,
+    )
+    .await?;
+    Ok((authenticated_peer, hello, stream))
 }
 
 async fn run_listener(
@@ -895,5 +958,326 @@ mod tests {
             EstablishError::InvalidLimit.reason(),
             ClipboardReason::Oversize
         );
+    }
+
+    struct AbortCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for AbortCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_endpoints_returns_not_found_io_error() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let cancellation = CancellationToken::new();
+                let err = connect_any_endpoint(&[], &cancellation)
+                    .await
+                    .expect_err("empty endpoints must fail");
+                match err {
+                    EstablishError::Io(io_err) => {
+                        assert_eq!(io_err.kind(), io::ErrorKind::NotFound);
+                    }
+                    other => panic!("expected Io(NotFound), got {other:?}"),
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn connect_races_past_stalled_endpoint_and_aborts_loser() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind local listener");
+                let live_addr = listener.local_addr().expect("listener addr");
+                let accept_task = tokio::task::spawn_local(async move { listener.accept().await });
+
+                let stalled_addr = SocketAddr::from(([192, 0, 2, 1], 4242));
+                let endpoints = vec![PeerEndpoint::Ip(stalled_addr), PeerEndpoint::Ip(live_addr)];
+                let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let cancellation = CancellationToken::new();
+
+                let started = tokio::time::Instant::now();
+                let stream = race_endpoint_connects(&endpoints, &cancellation, {
+                    let dropped = dropped.clone();
+                    move |endpoint| {
+                        let dropped = dropped.clone();
+                        async move {
+                            match endpoint {
+                                PeerEndpoint::Ip(addr) if addr == stalled_addr => {
+                                    let _guard = AbortCounter(dropped);
+                                    tokio::time::timeout(
+                                        CONNECT_TIMEOUT,
+                                        std::future::pending::<io::Result<TcpStream>>(),
+                                    )
+                                    .await
+                                    .map_err(|_| EstablishError::Timeout)?
+                                    .map_err(EstablishError::Io)
+                                }
+                                other => other.connect().await,
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("should fail over immediately to reachable listener");
+                let elapsed = started.elapsed();
+
+                assert_eq!(stream.peer_addr().expect("peer addr"), live_addr);
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "failover took too long: {elapsed:?}"
+                );
+                let (_accepted, _) = accept_task
+                    .await
+                    .expect("accept task joined")
+                    .expect("listener accepted");
+                // Allow aborted task to drop on the local runtime.
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    dropped.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "stalled losing connect task should be aborted"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn connect_returns_timeout_when_all_endpoints_expire() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(5));
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let endpoints = vec![
+                    PeerEndpoint::Ip(SocketAddr::from(([192, 0, 2, 1], 4242))),
+                    PeerEndpoint::Ip(SocketAddr::from(([198, 51, 100, 1], 4242))),
+                ];
+                let cancellation = CancellationToken::new();
+                let test_timeout = Duration::from_millis(50);
+                let started = tokio::time::Instant::now();
+
+                let err =
+                    race_endpoint_connects(&endpoints, &cancellation, |_endpoint| async move {
+                        tokio::time::timeout(
+                            test_timeout,
+                            std::future::pending::<io::Result<TcpStream>>(),
+                        )
+                        .await
+                        .map_err(|_| EstablishError::Timeout)?
+                        .map_err(EstablishError::Io)
+                    })
+                    .await
+                    .expect_err("all stalled endpoints must time out");
+
+                assert!(
+                    matches!(err, EstablishError::Timeout),
+                    "expected EstablishError::Timeout, got {err:?}"
+                );
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed >= test_timeout && elapsed < Duration::from_secs(1),
+                    "expected concurrent timeout near {test_timeout:?}, elapsed {elapsed:?}"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn connect_cancels_promptly_and_aborts_pending_endpoints() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let endpoints = vec![
+                    PeerEndpoint::Ip(SocketAddr::from(([192, 0, 2, 1], 4242))),
+                    PeerEndpoint::Ip(SocketAddr::from(([198, 51, 100, 1], 4242))),
+                ];
+                let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let cancellation = CancellationToken::new();
+                let cancel_trigger = cancellation.clone();
+                tokio::task::spawn_local(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    cancel_trigger.cancel();
+                });
+
+                let started = tokio::time::Instant::now();
+                let err = race_endpoint_connects(&endpoints, &cancellation, {
+                    let dropped = dropped.clone();
+                    move |_endpoint| {
+                        let dropped = dropped.clone();
+                        async move {
+                            let _guard = AbortCounter(dropped);
+                            tokio::time::timeout(
+                                CONNECT_TIMEOUT,
+                                std::future::pending::<io::Result<TcpStream>>(),
+                            )
+                            .await
+                            .map_err(|_| EstablishError::Timeout)?
+                            .map_err(EstablishError::Io)
+                        }
+                    }
+                })
+                .await
+                .expect_err("canceled connect must return Canceled");
+
+                assert!(
+                    matches!(err, EstablishError::Canceled),
+                    "expected EstablishError::Canceled, got {err:?}"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "cancellation took too long: {:?}",
+                    started.elapsed()
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    dropped.load(std::sync::atomic::Ordering::SeqCst),
+                    endpoints.len(),
+                    "all pending connect tasks should be aborted on cancellation"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn connect_peer_succeeds_over_tls_past_unreachable_endpoint() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let make_identity = || {
+                    let certified = rcgen::generate_simple_self_signed(vec![
+                        "lan-mouse-clipboard.invalid".to_string(),
+                    ])
+                    .expect("generate self-signed cert");
+                    TlsIdentity::new(
+                        vec![certified.cert.der().clone()],
+                        certified.key_pair.serialize_der(),
+                    )
+                    .expect("build tls identity")
+                };
+
+                let client_identity = make_identity();
+                let server_identity = make_identity();
+                let server_host = HostId::from("left");
+                let client_host = HostId::from("right");
+                let server_session = ProcessSessionId::new(1);
+                let client_session = ProcessSessionId::new(2);
+
+                let authorized =
+                    AuthorizedPeers::new([(client_identity.fingerprint(), client_host.clone())]);
+                let server_cfg =
+                    server_config(&server_identity, authorized.clone()).expect("server config");
+                let client_cfg = client_config(&client_identity, server_identity.fingerprint())
+                    .expect("client config");
+
+                // Reserve and immediately release a loopback port so it refuses connections.
+                let closed_addr = {
+                    let temp = TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind temp listener");
+                    temp.local_addr().expect("temp addr")
+                };
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind live tls listener");
+                let live_addr = listener.local_addr().expect("live addr");
+
+                let server_cancel = CancellationToken::new();
+                let server_task = tokio::task::spawn_local({
+                    let server_host = server_host.clone();
+                    let server_cancel = server_cancel.clone();
+                    async move {
+                        let (stream, _) = listener.accept().await.expect("accept client");
+                        let acceptor = TlsAcceptor::from(server_cfg);
+                        let stream = acceptor.accept(stream).await.expect("tls accept");
+                        authenticate_alpn(stream.get_ref().1.alpn_protocol()).expect("server alpn");
+                        let auth_peer = authenticate_peer_certificates(
+                            stream.get_ref().1.peer_certificates(),
+                            &authorized,
+                        )
+                        .expect("server auth peer");
+                        let (_stream, hello) = exchange_hello(
+                            TlsStream::Server(stream),
+                            &auth_peer,
+                            server_host,
+                            server_session,
+                            CLIPBOARD_TEXT_V1,
+                            1024,
+                            &server_cancel,
+                        )
+                        .await
+                        .expect("server exchange hello");
+                        hello
+                    }
+                });
+
+                let peer = ClipboardPeerConfig {
+                    host_id: server_host.clone(),
+                    fingerprint: server_identity.fingerprint(),
+                    endpoints: vec![PeerEndpoint::Ip(closed_addr), PeerEndpoint::Ip(live_addr)],
+                };
+                let client_cancel = CancellationToken::new();
+                let (authenticated_peer, hello, _stream) = connect_peer(
+                    &peer,
+                    client_cfg,
+                    client_host.clone(),
+                    client_session,
+                    CLIPBOARD_TEXT_V1,
+                    1024,
+                    &client_cancel,
+                )
+                .await
+                .expect("connect_peer should succeed on reachable endpoint");
+
+                assert_eq!(authenticated_peer.host_id, server_host);
+                assert_eq!(hello.host_id, server_host);
+                assert_eq!(hello.process_session_id, server_session);
+
+                let server_seen_hello = server_task.await.expect("server task finished");
+                assert_eq!(server_seen_hello.host_id, client_host);
+                assert_eq!(server_seen_hello.process_session_id, client_session);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn connect_any_endpoint_fails_over_past_unreachable_test_net_ip() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind local listener");
+                let live_addr = listener.local_addr().expect("listener addr");
+                let accept_task = tokio::task::spawn_local(async move { listener.accept().await });
+
+                let endpoints = vec![
+                    PeerEndpoint::Ip(SocketAddr::from(([192, 0, 2, 1], 4242))),
+                    PeerEndpoint::Ip(live_addr),
+                ];
+                let cancellation = CancellationToken::new();
+                let started = tokio::time::Instant::now();
+                let stream = connect_any_endpoint(&endpoints, &cancellation)
+                    .await
+                    .expect("should connect to local listener immediately");
+                let elapsed = started.elapsed();
+
+                assert_eq!(stream.peer_addr().expect("peer addr"), live_addr);
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "expected immediate failover past stalled IP, took {elapsed:?}"
+                );
+                let (_accepted, _) = accept_task
+                    .await
+                    .expect("accept task joined")
+                    .expect("listener accepted");
+            })
+            .await;
     }
 }

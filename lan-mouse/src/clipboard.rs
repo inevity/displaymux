@@ -32,7 +32,7 @@ use crate::{
         ClipboardTransportRole, configured_peers, host_id, text_v1_capability,
     },
     config::{ClipboardConfig, ConfigClient},
-    notification::SystemNotifier,
+    notification::SwitchNotifier,
 };
 
 // The service loop can have one pending notice from each transition class:
@@ -136,7 +136,7 @@ pub(crate) struct ClipboardRuntime {
 }
 
 impl ClipboardRuntime {
-    pub(crate) fn start(
+    pub(crate) fn start<N: SwitchNotifier>(
         config: ClipboardConfig,
         local_host: Option<SwitchHost>,
         server_host: Option<SwitchHost>,
@@ -144,7 +144,7 @@ impl ClipboardRuntime {
         identity: Option<TlsIdentity>,
         clients: Vec<ConfigClient>,
         authorized_fingerprints: HashMap<String, String>,
-        system_notifier: SystemNotifier,
+        system_notifier: N,
     ) -> Self {
         let (hook_tx, hook_rx) = mpsc::channel(SERVICE_HOOK_CLASS_COUNT);
         let handle = ClipboardHandle { hook_tx };
@@ -216,6 +216,15 @@ impl ClipboardRuntime {
         &self.handle
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let (hook_tx, _hook_rx) = mpsc::channel(SERVICE_HOOK_CLASS_COUNT);
+        Self {
+            handle: ClipboardHandle { hook_tx },
+            task: None,
+        }
+    }
+
     pub(crate) fn shutdown(&mut self) {
         let _ = self.handle.try_send(ServiceHook::Shutdown);
         if let Some(task) = self.task.take() {
@@ -230,13 +239,13 @@ impl Drop for ClipboardRuntime {
     }
 }
 
-async fn run(
+async fn run<N: SwitchNotifier>(
     mut core: RuntimeCore,
     mut hook_rx: mpsc::Receiver<ServiceHook>,
     mut transport_config: Option<ClipboardTransportConfig>,
     mut actor_init: Option<oneshot::Receiver<Result<SpawnedActor, ClipboardReason>>>,
     mut actor_completion_rx: mpsc::Receiver<(ActorCommand, ActorEvent)>,
-    system_notifier: SystemNotifier,
+    system_notifier: N,
 ) {
     let mut transport = transport_config.clone().map(ClipboardTransport::start);
     let mut actor = None;
@@ -329,9 +338,9 @@ async fn run(
     }
 }
 
-fn record_backend_unavailable(
+fn record_backend_unavailable<N: SwitchNotifier>(
     current_reason: &mut Option<ClipboardReason>,
-    system_notifier: &SystemNotifier,
+    system_notifier: &N,
     reason: ClipboardReason,
 ) {
     if *current_reason == Some(reason) {
@@ -1466,24 +1475,19 @@ impl RuntimeCore {
             }
             return;
         }
+        let handoff_id = payload.handoff.handoff_id;
         let target_host = payload.handoff.target_token.owner_host_id.clone();
         let target_session = payload.handoff.target_process_session_id;
         let Some((peer, outbound)) = self.network_peers.get(&target_host) else {
-            self.skip(
-                payload.handoff.handoff_id,
-                ClipboardReason::ChannelUnavailable,
-            );
+            self.skip(handoff_id, ClipboardReason::ChannelUnavailable);
             return;
         };
         if peer.process_session_id != target_session
             || outbound
-                .try_send_payload(WireMessage::SnapshotDeliver(payload.clone()))
+                .try_send_payload(WireMessage::SnapshotDeliver(payload))
                 .is_err()
         {
-            self.skip(
-                payload.handoff.handoff_id,
-                ClipboardReason::ChannelUnavailable,
-            );
+            self.skip(handoff_id, ClipboardReason::ChannelUnavailable);
         }
     }
 

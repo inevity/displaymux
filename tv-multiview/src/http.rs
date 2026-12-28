@@ -175,7 +175,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         return error.into_response();
     }
     let now_ms = state.coordinator.now_ms();
-    let protocol = (*state.snapshot_rx.borrow()).as_ref().clone();
+    let protocol = state.snapshot_rx.borrow().clone();
     let runtime = state.runtime_metrics.snapshot();
     let observation_age_ms = protocol.observed_input.and_then(|host| {
         protocol
@@ -1422,5 +1422,115 @@ mod tests {
         assert!(!manual.fallback_required);
         assert_eq!(manual.keyboard_owner, Host::Controller);
         assert_eq!(manual.pointer_owner, Host::Controller);
+    }
+
+    #[tokio::test]
+    async fn status_response_matches_state_with_full_request_history() {
+        use crate::domain::{EnterRequest, GrantIdentity, LeaseIdentity, RequestStatus};
+
+        let mut initial = ProtocolState::new(Host::Controller, 32);
+        let fence = initial.native_capture_fence.clone();
+        initial =
+            crate::protocol::apply(&initial, Event::NativeCaptureReleased { fence }, 0, TIMING)
+                .unwrap()
+                .next;
+        initial = crate::protocol::apply(
+            &initial,
+            Event::TransportSynchronized {
+                mode: TvMode::Fullscreen,
+                input: Some(Host::Controller),
+                signals: BTreeMap::from([
+                    (Host::Controller, true),
+                    (Host::Right, true),
+                    (Host::Left, false),
+                ]),
+            },
+            1,
+            TIMING,
+        )
+        .unwrap()
+        .next;
+        initial = crate::protocol::apply(
+            &initial,
+            Event::PeerReadinessUpdated {
+                host: Host::Right,
+                readiness: PeerReadiness {
+                    online: true,
+                    keyboard_ready: true,
+                    pointer_ready: true,
+                    session_epoch: 9,
+                    observed_at_ms: 2,
+                },
+            },
+            2,
+            TIMING,
+        )
+        .unwrap()
+        .next;
+        for i in 0..32usize {
+            initial.archive_request(EnterRequest {
+                request_id: format!("hist-request-{i:02}"),
+                client_id: "hub".to_string(),
+                target: Host::Right,
+                request_epoch: i as u64 + 1,
+                lease: LeaseIdentity {
+                    lease_id: format!("lease-{i:02}"),
+                    lease_epoch: i as u64 + 1,
+                    peer_session_epoch: 9,
+                    expires_at_ms: 10_000,
+                },
+                status: RequestStatus::Cancelled,
+                switch_epoch: Some(i as u64 + 1),
+                grant: Some(GrantIdentity {
+                    grant_epoch: i as u64 + 1,
+                    switch_epoch: i as u64 + 1,
+                    expires_at_ms: 10_000,
+                }),
+                deadline_ms: 5_000,
+                reason: Some("archived".to_string()),
+            });
+        }
+
+        let expected_fence = initial.native_capture_fence.clone();
+        let (handle, _effects, task) = coordinator::spawn(initial, TIMING, 8, 4);
+        let app = router(
+            handle.clone(),
+            "test-token".to_string(),
+            500,
+            RuntimeMetrics::default(),
+        );
+
+        let response = app
+            .oneshot(
+                authenticated(Request::builder().uri("/status"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["data"]["mode"], "fullscreen");
+        assert_eq!(body["data"]["observed_input"], "controller");
+        assert_eq!(body["data"]["protocol_phase"], "idle");
+        assert_eq!(body["data"]["healthy"], true);
+        assert_eq!(body["data"]["ready"], true);
+        assert_eq!(body["data"]["keyboard_owner"], "controller");
+        assert_eq!(body["data"]["pointer_owner"], "controller");
+        assert_eq!(body["data"]["request_history_len"], 32);
+        assert_eq!(body["data"]["retained_request_limit"], 32);
+        assert_eq!(body["data"]["remote_online"]["right"], true);
+        assert_eq!(body["data"]["remote_online"]["left"], false);
+        assert_eq!(body["data"]["input_signal"]["controller"], true);
+        assert_eq!(body["data"]["input_signal"]["right"], true);
+        assert_eq!(
+            body["data"]["native_capture_fence"]["session_id"],
+            expected_fence.session_id
+        );
+        assert_eq!(
+            body["data"]["native_capture_fence"]["generation"],
+            expected_fence.generation
+        );
+        task.abort();
     }
 }
