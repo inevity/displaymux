@@ -1,16 +1,23 @@
 use super::{codec, key_store};
 use crate::{
-    config::DaemonConfig,
+    config::{CertificateFingerprint, ConfigError, DaemonConfig},
     coordinator::{CoordinatorHandle, EffectReceivers},
     domain::{Host, TvMode},
     observability::RuntimeMetrics,
     protocol::{Effect, Event},
 };
 use futures_util::{SinkExt, StreamExt};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
@@ -148,6 +155,87 @@ async fn run(
     }
 }
 
+#[derive(Debug)]
+struct PinnedTvCertVerifier {
+    expected: CertificateFingerprint,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedTvCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let observed = CertificateFingerprint::from_certificate(end_entity.as_ref());
+        if observed.constant_time_eq(&self.expected) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            warn!(
+                event = "tls_fingerprint_mismatch",
+                expected = %self.expected,
+                observed = %observed,
+                "TV TLS certificate fingerprint mismatch"
+            );
+            Err(RustlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_tls_config(expected: CertificateFingerprint) -> Result<Arc<ClientConfig>, SsapError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedTvCertVerifier {
+        expected,
+        provider: provider.clone(),
+    });
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
 async fn connect_and_run(
     config: &DaemonConfig,
     client_key: &str,
@@ -156,12 +244,31 @@ async fn connect_and_run(
     backoff: &mut ReconnectBackoff,
     runtime_metrics: &RuntimeMetrics,
 ) -> Result<(), SsapError> {
-    let tls = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .danger_accept_invalid_hostnames(true)
-        .build()?;
-    let url = format!("wss://{}:3001/", config.tv_ip);
-    let connect = connect_async_tls_with_config(url, None, false, Some(Connector::NativeTls(tls)));
+    let url = format!("wss://{}/", SocketAddr::new(config.tv_ip, 3001));
+    connect_and_run_url(
+        &url,
+        config,
+        client_key,
+        coordinator,
+        effects,
+        backoff,
+        runtime_metrics,
+    )
+    .await
+}
+
+async fn connect_and_run_url(
+    url: &str,
+    config: &DaemonConfig,
+    client_key: &str,
+    coordinator: &CoordinatorHandle,
+    effects: &mut EffectReceivers,
+    backoff: &mut ReconnectBackoff,
+    runtime_metrics: &RuntimeMetrics,
+) -> Result<(), SsapError> {
+    let expected_fingerprint = config.tv_cert_fingerprint()?;
+    let tls = build_tls_config(expected_fingerprint)?;
+    let connect = connect_async_tls_with_config(url, None, false, Some(Connector::Rustls(tls)));
     let (mut socket, _) =
         tokio::time::timeout(Duration::from_millis(config.timeouts.command_ms), connect)
             .await
@@ -620,7 +727,9 @@ fn parse_mac(mac: &str) -> Result<[u8; 6], SsapError> {
 #[derive(Debug, Error)]
 enum SsapError {
     #[error("TLS configuration failed: {0}")]
-    Tls(#[from] native_tls::Error),
+    Tls(#[from] RustlsError),
+    #[error("invalid TLS fingerprint configuration: {0}")]
+    InvalidConfig(#[from] ConfigError),
     #[error("WebSocket transport failed: {0}")]
     WebSocket(#[from] tungstenite::Error),
     #[error("SSAP JSON failed: {0}")]
@@ -651,7 +760,7 @@ impl SsapError {
 
     fn public_reason(&self) -> &'static str {
         match self {
-            Self::Tls(_) => "tls_configuration",
+            Self::Tls(_) | Self::InvalidConfig(_) => "tls_configuration",
             Self::WebSocket(_) => "websocket_transport",
             Self::Json(_) => "invalid_ssap_json",
             Self::Codec(_) => "ssap_command_failed",
@@ -762,6 +871,7 @@ mod tests {
             r#"
 bind_address = "127.0.0.1:8765"
 tv_ip = "192.0.2.10"
+tv_cert_fingerprint = "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:01:23:45:67:89:ab:cd:ef:fe:dc:ba:98:76:54:32:10"
 server_host = "controller"
 controller_token = "test-token"
 client_key_path = "/tmp/client-key.sqlite"
@@ -1322,5 +1432,146 @@ left = "HDMI_2"
             elapsed
         );
         coordinator_task.abort();
+    }
+
+    fn self_signed_server_config(
+        subject: &str,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (Arc<rustls::ServerConfig>, CertificateFingerprint) {
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed([subject.to_string()]).unwrap();
+        let cert_der = cert.der().to_owned();
+        let fingerprint = CertificateFingerprint::from_certificate(cert_der.as_ref());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        (Arc::new(server_config), fingerprint)
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_rejects_mismatched_certificate_before_registration() {
+        let (server_config, _server_fp) = self_signed_server_config(
+            "untrusted-test.invalid",
+            &[&rustls::version::TLS13, &rustls::version::TLS12],
+        );
+        let (_, different_fp) =
+            self_signed_server_config("expected-tv.local", &[&rustls::version::TLS13]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls_stream = match acceptor.accept(tcp).await {
+                Ok(stream) => stream,
+                Err(_) => return None,
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tls_stream).await else {
+                return None;
+            };
+            ws.next().await.and_then(Result::ok)
+        });
+
+        let mut config = test_config();
+        config.tv_cert_fingerprint = different_fp.to_string();
+        let (coordinator, mut effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        let mut backoff = ReconnectBackoff::new(1_000, 60_000);
+        let url = format!("wss://{addr}/");
+        let result = connect_and_run_url(
+            &url,
+            &config,
+            "inert-canary-client-key-0001",
+            &coordinator,
+            &mut effects,
+            &mut backoff,
+            &RuntimeMetrics::default(),
+        )
+        .await;
+
+        assert!(matches!(result, Err(SsapError::WebSocket(_))));
+        let received = server.await.unwrap();
+        assert!(
+            received.is_none(),
+            "client-key or WebSocket frame must not be transmitted on fingerprint mismatch, got {received:?}"
+        );
+        coordinator_task.abort();
+    }
+
+    async fn assert_pinned_handshake_succeeds_for_version(
+        version: &'static rustls::SupportedProtocolVersion,
+    ) {
+        let (server_config, server_fp) = self_signed_server_config("lg-webos-tv.local", &[version]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls_stream = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(
+                tls_stream.get_ref().1.protocol_version(),
+                Some(version.version)
+            );
+            let mut ws = tokio_tungstenite::accept_async(tls_stream).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap();
+            let _ = ws.close(None).await;
+            first
+        });
+
+        let mut config = test_config();
+        config.tv_cert_fingerprint = server_fp.to_string();
+        let (coordinator, mut effects, coordinator_task) = coordinator::spawn(
+            ProtocolState::new(Host::Controller, 32),
+            timing(&config),
+            8,
+            4,
+        );
+        let mut backoff = ReconnectBackoff::new(1_000, 60_000);
+        let url = format!("wss://{addr}/");
+        let result = connect_and_run_url(
+            &url,
+            &config,
+            "expected-client-key",
+            &coordinator,
+            &mut effects,
+            &mut backoff,
+            &RuntimeMetrics::default(),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(SsapError::Closed | SsapError::WebSocket(_))
+        ));
+        let first_frame = server.await.unwrap();
+        let Message::Text(text) = first_frame else {
+            panic!("expected registration text frame, got {first_frame:?}");
+        };
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["type"], "register");
+        assert_eq!(parsed["payload"]["client-key"], "expected-client-key");
+        coordinator_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_accepts_matching_certificate_over_tls13() {
+        assert_pinned_handshake_succeeds_for_version(&rustls::version::TLS13).await;
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_accepts_matching_certificate_over_tls12() {
+        assert_pinned_handshake_succeeds_for_version(&rustls::version::TLS12).await;
     }
 }

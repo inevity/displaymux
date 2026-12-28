@@ -48,6 +48,7 @@ lan_mouse_fingerprint_files:
 
 # Display-controller configuration.
 tv_ip: "REPLACE_TV_ADDRESS"
+tv_cert_fingerprint: "REPLACE_TV_TLS_FINGERPRINT"
 daemon_port: 8765
 tv_multiview_log_level: info  # debug|info|warn|error|trace
 tv_multiview_client_key_paths:
