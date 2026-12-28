@@ -193,6 +193,7 @@ impl ObjectImpl for Window {
         if let Ok(hostname) = hostname::get() {
             self.hostname_label
                 .set_text(hostname.to_str().expect("hostname: invalid utf8"));
+            self.hostname_label.remove_css_class("hostname-fallback");
         }
         self.parent_constructed();
         self.set_port(DEFAULT_PORT);
