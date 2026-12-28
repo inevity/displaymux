@@ -2505,10 +2505,11 @@ mod tests {
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
         let cancel_driver = async {
-            let _completion = control.next_release().await;
+            let completion = control.next_release().await;
             trigger.cancel();
+            completion
         };
-        let (result, ()) = futures::join!(
+        let (result, _completion) = futures::join!(
             SwitchController::release_local_capture(&controlled, &cancel),
             cancel_driver,
         );
