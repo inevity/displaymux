@@ -1004,9 +1004,9 @@ impl<T> DropGuard<T> {
 
 impl<T> Drop for DropGuard<T> {
     fn drop(&mut self) {
-        self.tx
-            .send(self.on_drop.take().expect("item"))
-            .expect("channel closed");
+        if let Some(item) = self.on_drop.take() {
+            let _ = self.tx.send(item);
+        }
     }
 }
 
@@ -1176,5 +1176,14 @@ mod tests {
 
         let (authorized, ()) = futures::join!(request, decision);
         assert!(!authorized);
+    }
+
+    #[tokio::test]
+    async fn drop_guard_does_not_panic_when_receiver_is_closed() {
+        let (tx, mut rx) = channel();
+        let guard = DropGuard::new(tx, "started", "stopped");
+        assert_eq!(rx.recv().await, Some("started"));
+        drop(rx);
+        drop(guard);
     }
 }
