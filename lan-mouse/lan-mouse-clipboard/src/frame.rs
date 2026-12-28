@@ -25,6 +25,7 @@ const HANDOFF_BYTES: usize = 16 + 8;
 const MAX_TOKEN_BYTES: usize = TOKEN_FIXED_BYTES + MAX_HOST_ID_BYTES;
 const ENVELOPE_FIXED_BYTES: usize = HANDOFF_BYTES + MAX_TOKEN_BYTES * 2 + 16 * 2;
 const MAX_HEADER_BYTES: usize = 16 + MAX_TOKEN_BYTES + 1 + ENVELOPE_FIXED_BYTES;
+const COALESCE_FRAME_THRESHOLD_BYTES: usize = 16 * 1024;
 pub(crate) const ASYNC_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
 const EMPTY_SHA256: [u8; 32] = [
     0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
@@ -394,8 +395,23 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     cancellation: &CancellationToken,
 ) -> Result<(), FrameError> {
     let deadline = Instant::now() + transfer_budget;
-    write_all_before(writer, &frame.prefix, deadline, cancellation).await?;
-    write_all_before(writer, &frame.header, deadline, cancellation).await?;
+    let coalesce_payload =
+        frame.payload.is_some() && frame.encoded_len() <= COALESCE_FRAME_THRESHOLD_BYTES;
+    let header_len = frame.prefix.len() + frame.header.len();
+    let mut coalesced = Vec::with_capacity(if coalesce_payload {
+        frame.encoded_len()
+    } else {
+        header_len
+    });
+    coalesced.extend_from_slice(&frame.prefix);
+    coalesced.extend_from_slice(&frame.header);
+    if coalesce_payload {
+        if let Some(payload) = &frame.payload {
+            coalesced.extend_from_slice(payload.as_bytes());
+        }
+        return write_all_before(writer, &coalesced, deadline, cancellation).await;
+    }
+    write_all_before(writer, &coalesced, deadline, cancellation).await?;
     if let Some(payload) = &frame.payload {
         write_all_before(writer, payload.as_bytes(), deadline, cancellation).await?;
     }
@@ -1584,5 +1600,102 @@ mod tests {
             decode_bytes(&frame.to_vec(), large_size).await,
             Err(FrameError::InvalidUtf8)
         ));
+    }
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        writes: Vec<usize>,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.push(bytes.len());
+            self.bytes.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_frame_coalesces_control_and_small_payload_frames() {
+        for message in every_message() {
+            let frame = encode_message(&message, MAX_PAYLOAD).unwrap();
+            assert!(frame.encoded_len() <= COALESCE_FRAME_THRESHOLD_BYTES);
+
+            let mut writer = RecordingWriter::default();
+            write_frame(&mut writer, &frame, BUDGET, &CancellationToken::new())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                writer.writes,
+                vec![frame.encoded_len()],
+                "expected 1 coalesced write for {:?}",
+                message.message_type()
+            );
+            assert_eq!(writer.bytes, frame.to_vec());
+        }
+
+        // Exact 16 KiB boundary still coalesces into a single write.
+        let sample =
+            encode_message(&WireMessage::SnapshotDeliver(text_payload()), MAX_PAYLOAD).unwrap();
+        let overhead = PREFIX_BYTES + sample.header.len();
+        let exact_payload_len = COALESCE_FRAME_THRESHOLD_BYTES - overhead;
+        let boundary_message = WireMessage::SnapshotDeliver(ClipboardPayload {
+            handoff: envelope(),
+            snapshot_id: snapshot_id(6),
+            data: ClipboardData::from_string("b".repeat(exact_payload_len)),
+        });
+        let boundary_frame = encode_message(&boundary_message, exact_payload_len).unwrap();
+        assert_eq!(boundary_frame.encoded_len(), COALESCE_FRAME_THRESHOLD_BYTES);
+
+        let mut writer = RecordingWriter::default();
+        write_frame(
+            &mut writer,
+            &boundary_frame,
+            BUDGET,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer.writes, vec![COALESCE_FRAME_THRESHOLD_BYTES]);
+        assert_eq!(writer.bytes, boundary_frame.to_vec());
+    }
+
+    #[tokio::test]
+    async fn write_frame_splits_large_payload_into_two_writes_matching_to_vec() {
+        let sample =
+            encode_message(&WireMessage::SnapshotDeliver(text_payload()), MAX_PAYLOAD).unwrap();
+        let overhead = PREFIX_BYTES + sample.header.len();
+
+        for payload_len in [COALESCE_FRAME_THRESHOLD_BYTES - overhead + 1, 32 * 1024] {
+            let message = WireMessage::SnapshotDeliver(ClipboardPayload {
+                handoff: envelope(),
+                snapshot_id: snapshot_id(7),
+                data: ClipboardData::from_string("c".repeat(payload_len)),
+            });
+            let frame = encode_message(&message, payload_len).unwrap();
+            assert!(frame.encoded_len() > COALESCE_FRAME_THRESHOLD_BYTES);
+
+            let mut writer = RecordingWriter::default();
+            write_frame(&mut writer, &frame, BUDGET, &CancellationToken::new())
+                .await
+                .unwrap();
+
+            assert_eq!(writer.writes, vec![overhead, payload_len]);
+            assert_eq!(writer.bytes, frame.to_vec());
+        }
     }
 }
