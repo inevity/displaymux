@@ -2186,6 +2186,7 @@ dependencies = [
  "tracing",
  "webrtc-dtls",
  "webrtc-util",
+ "windows",
 ]
 
 [[package]]
