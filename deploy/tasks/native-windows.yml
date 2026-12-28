@@ -429,6 +429,19 @@
     state: directory
   when: displaymux_host_role == 'controller'
 
+- name: Deploy controller TLS certificate on Windows
+  ansible.windows.win_copy:
+    src: "{{ tv_multiview_tls_cert_file }}"
+    dest: "{{ ansible_facts.env.LOCALAPPDATA }}\\tv-multiview\\tls-cert.pem"
+  when: displaymux_host_role == 'controller'
+
+- name: Deploy controller TLS private key on Windows
+  ansible.windows.win_copy:
+    src: "{{ tv_multiview_tls_key_file }}"
+    dest: "{{ ansible_facts.env.LOCALAPPDATA }}\\tv-multiview\\tls-key.pem"
+  no_log: true
+  when: displaymux_host_role == 'controller'
+
 - name: Deploy selected Windows controller configuration
   ansible.windows.win_template:
     src: templates/tv-multiview-config.toml.j2
@@ -440,13 +453,21 @@
            ((ansible_facts.env.LOCALAPPDATA | replace('\\', '/'))
              ~ '/lg-buddy/.aiopylgtv.sqlite')
          ) }}
+    effective_tv_multiview_tls_cert_path: >-
+      {{ (ansible_facts.env.LOCALAPPDATA | replace('\\', '/')) ~ '/tv-multiview/tls-cert.pem' }}
+    effective_tv_multiview_tls_key_path: >-
+      {{ (ansible_facts.env.LOCALAPPDATA | replace('\\', '/')) ~ '/tv-multiview/tls-key.pem' }}
   no_log: true
   when: displaymux_host_role == 'controller'
 
-- name: Remove stale Windows controller configuration
+- name: Remove stale Windows controller configuration and TLS material
   ansible.windows.win_file:
-    path: "{{ tv_multiview_config_path }}"
+    path: "{{ item }}"
     state: absent
+  loop:
+    - "{{ tv_multiview_config_path }}"
+    - "{{ ansible_facts.env.LOCALAPPDATA }}\\tv-multiview\\tls-cert.pem"
+    - "{{ ansible_facts.env.LOCALAPPDATA }}\\tv-multiview\\tls-key.pem"
   when: displaymux_host_role != 'controller'
 
 - name: Deploy bounded Windows log wrapper

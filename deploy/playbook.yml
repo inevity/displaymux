@@ -160,6 +160,58 @@
         creates: "{{ lan_mouse_controller_token_file }}"
       no_log: true
 
+    - name: Ensure controller TLS state directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ tv_multiview_tls_cert_file | dirname }}"
+        - "{{ tv_multiview_tls_key_file | dirname }}"
+
+    - name: Generate persistent controller TLS certificate and key
+      ansible.builtin.shell: |
+        set -eu
+        umask 077
+        controller_host="{{ hostvars[displaymux_host_assignments['controller']].ansible_host }}"
+        controller_name="{{ displaymux_host_assignments['controller'] }}"
+        case "$controller_host" in
+          *[!0-9.:]*|"")
+            san="DNS:${controller_host},DNS:${controller_name}"
+            ;;
+          *)
+            san="IP:${controller_host},DNS:${controller_name}"
+            ;;
+        esac
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+          -keyout "{{ tv_multiview_tls_key_file }}" \
+          -out "{{ tv_multiview_tls_cert_file }}" \
+          -days 3650 \
+          -subj "/CN=tv-multiview" \
+          -addext "subjectAltName=${san}" \
+          -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+          -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign" \
+          -addext "extendedKeyUsage=serverAuth"
+        chmod 0600 "{{ tv_multiview_tls_key_file }}"
+        chmod 0644 "{{ tv_multiview_tls_cert_file }}"
+      args:
+        creates: "{{ tv_multiview_tls_cert_file }}"
+      no_log: true
+
+    - name: Compute controller TLS certificate SHA-256 fingerprint
+      ansible.builtin.shell: |
+        set -eu
+        openssl x509 -in "{{ tv_multiview_tls_cert_file }}" -noout -fingerprint -sha256 \
+          | sed 's/^[^=]*=//' | tr '[:upper:]' '[:lower:]'
+      register: controller_tls_fingerprint
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Record controller TLS certificate fingerprint
+      ansible.builtin.set_fact:
+        prepared_tv_multiview_tls_fingerprint: "{{ controller_tls_fingerprint.stdout | trim }}"
+      when: not ansible_check_mode
+
 - name: Build and deploy lan-mouse on all native hosts in parallel
   hosts: linux_desktop:mac_desktop:windows_desktop
   gather_facts: true
@@ -167,6 +219,7 @@
   vars:
     prepared_cargo_lock_sha256: "{{ hostvars['localhost'].prepared_cargo_lock_sha256 }}"
     prepared_github_release: "{{ hostvars['localhost'].prepared_github_release | default({}) }}"
+    tv_multiview_tls_fingerprint: "{{ hostvars['localhost'].prepared_tv_multiview_tls_fingerprint | default('') }}"
     source_bundle: "{{ playbook_dir }}/osswitch-source.bundle"
     vendor_archive: "{{ playbook_dir }}/osswitch-vendor-{{ prepared_cargo_lock_sha256[:12] }}.zip"
     lan_mouse_build_cache: "{{ ansible_facts.env.HOME | default('') }}/.cache/lan-mouse-build"

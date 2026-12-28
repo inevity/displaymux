@@ -1,9 +1,22 @@
-use crate::config::SwitchControllerConfig;
+use crate::config::{SwitchControllerConfig, is_loopback_controller_url};
 use futures::StreamExt;
+use lan_mouse_clipboard::CertificateFingerprint;
 use lan_mouse_ipc::{ClientHandle, SwitchHost};
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{Certificate, Client, Response, StatusCode, Url};
+use rustls::{
+    CertificateError, ClientConfig as RustlsClientConfig, DigitallySignedStruct,
+    Error as RustlsError, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -557,6 +570,8 @@ pub(crate) enum SwitchClientError {
     },
     #[error("controller URL cannot accept path segments")]
     InvalidBaseUrl,
+    #[error("controller TLS configuration failed: {0}")]
+    TlsConfig(String),
     #[error(transparent)]
     Request(#[from] reqwest::Error),
     #[error(transparent)]
@@ -580,7 +595,7 @@ impl SwitchClientError {
             Self::ProtocolVersion(_) => "controller_protocol_mismatch",
             Self::Denied { .. } => unreachable!("handled above"),
             Self::Http { .. } => "controller_http_error",
-            Self::InvalidBaseUrl => "controller_configuration_invalid",
+            Self::InvalidBaseUrl | Self::TlsConfig(_) => "controller_configuration_invalid",
             Self::Request(_) => "controller_request_failed",
             Self::Json(_) => "controller_response_invalid",
         };
@@ -624,12 +639,150 @@ fn controller_denial_notification(status: &str, reason: &str) -> (&'static str, 
     (code, detail.to_string())
 }
 
+#[derive(Debug)]
+struct PinnedFingerprintVerifier {
+    expected: CertificateFingerprint,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedFingerprintVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let actual = CertificateFingerprint::from_certificate(end_entity.as_ref());
+        if actual == self.expected {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(RustlsError::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn verify_cert_file_matches_fingerprint(
+    cert_path: &Path,
+    expected: CertificateFingerprint,
+) -> Result<(), SwitchClientError> {
+    let mut certs = CertificateDer::pem_file_iter(cert_path).map_err(|error| {
+        SwitchClientError::TlsConfig(format!(
+            "failed to read tls_cert_path {}: {error}",
+            cert_path.display()
+        ))
+    })?;
+    let Some(first) = certs.next() else {
+        return Err(SwitchClientError::TlsConfig(format!(
+            "tls_cert_path {} contains no certificates",
+            cert_path.display()
+        )));
+    };
+    let cert = first.map_err(|error| {
+        SwitchClientError::TlsConfig(format!(
+            "failed to parse tls_cert_path {}: {error}",
+            cert_path.display()
+        ))
+    })?;
+    let actual = CertificateFingerprint::from_certificate(cert.as_ref());
+    if actual != expected {
+        return Err(SwitchClientError::TlsConfig(
+            "tls_cert_path certificate does not match tls_fingerprint".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl SwitchController {
     pub(crate) fn new(config: SwitchControllerConfig) -> Result<Self, SwitchClientError> {
-        let http = Client::builder()
+        if config.url.scheme() == "http" && !is_loopback_controller_url(&config.url) {
+            return Err(SwitchClientError::InvalidBaseUrl);
+        }
+
+        let mut builder = Client::builder()
             .timeout(Duration::from_millis(config.http_timeout_ms))
-            .no_proxy()
-            .build()?;
+            .no_proxy();
+
+        if let Some(ref fingerprint) = config.tls_fingerprint {
+            let expected = CertificateFingerprint::parse(fingerprint.trim()).map_err(|_| {
+                SwitchClientError::TlsConfig("invalid tls_fingerprint".to_string())
+            })?;
+            if let Some(ref cert_path) = config.tls_cert_path {
+                verify_cert_file_matches_fingerprint(cert_path, expected)?;
+            }
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let verifier = Arc::new(PinnedFingerprintVerifier {
+                expected,
+                provider: provider.clone(),
+            });
+            let mut tls_config = RustlsClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|error| SwitchClientError::TlsConfig(error.to_string()))?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            builder = builder.use_preconfigured_tls(tls_config);
+        } else if let Some(ref cert_path) = config.tls_cert_path {
+            let pem_bytes = fs::read(cert_path).map_err(|error| {
+                SwitchClientError::TlsConfig(format!(
+                    "failed to read tls_cert_path {}: {error}",
+                    cert_path.display()
+                ))
+            })?;
+            let cert = Certificate::from_pem(&pem_bytes).map_err(|error| {
+                SwitchClientError::TlsConfig(format!(
+                    "invalid PEM certificate in {}: {error}",
+                    cert_path.display()
+                ))
+            })?;
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(cert);
+        } else if config.url.scheme() == "https" {
+            return Err(SwitchClientError::TlsConfig(
+                "https:// controller URLs require tls_cert_path or tls_fingerprint".to_string(),
+            ));
+        }
+
+        let http = builder.build()?;
         Ok(Self {
             config,
             http,
@@ -1886,6 +2039,8 @@ mod tests {
             edge_double_tap_ms: 500,
             lease_ttl_ms: 5_000,
             renew_interval_ms: 1_000,
+            tls_cert_path: None,
+            tls_fingerprint: None,
         })
         .unwrap();
         let context = GateContext {
@@ -1978,6 +2133,8 @@ mod tests {
             edge_double_tap_ms: 500,
             lease_ttl_ms: 5_000,
             renew_interval_ms: 1_000,
+            tls_cert_path: None,
+            tls_fingerprint: None,
         })
         .unwrap();
 
@@ -2090,6 +2247,8 @@ mod tests {
             edge_double_tap_ms: 500,
             lease_ttl_ms: 5_000,
             renew_interval_ms: 1_000,
+            tls_cert_path: None,
+            tls_fingerprint: None,
         })
         .unwrap()
     }
@@ -2807,5 +2966,203 @@ mod tests {
 
         shutdown.cancel();
         let _ = server.await;
+    }
+
+    async fn spawn_https_once(
+        body: Value,
+    ) -> (
+        Url,
+        String,
+        String,
+        tokio::task::JoinHandle<Result<String, std::io::Error>>,
+    ) {
+        let certified = rcgen::generate_simple_self_signed([
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .unwrap();
+        let cert_pem = certified.cert.pem();
+        let cert_der = certified.cert.der().to_owned();
+        let key_der = rustls::pki_types::PrivateKeyDer::from(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
+        );
+        let fingerprint = CertificateFingerprint::from_certificate(cert_der.as_ref()).to_string();
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let mut tls = acceptor.accept(tcp).await?;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = tls.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = body.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(response.as_bytes()).await?;
+            tls.shutdown().await?;
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        });
+
+        (
+            Url::parse(&format!("https://{addr}/")).unwrap(),
+            fingerprint,
+            cert_pem,
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn https_controller_pins_tls_fingerprint() {
+        let ok_body = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "server_now_ms": 1_000,
+            "data": {
+                "target": "left",
+                "armed": true
+            }
+        });
+
+        // Matching fingerprint succeeds.
+        let (base_url, fingerprint, _cert_pem, server) = spawn_https_once(ok_body.clone()).await;
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: base_url,
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Controller,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 2_000,
+            request_timeout_ms: 5_000,
+            poll_interval_ms: 10,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+            tls_cert_path: None,
+            tls_fingerprint: Some(fingerprint),
+        })
+        .unwrap();
+        controller
+            .arm_manual_recovery(SwitchHost::Left, &CancellationToken::new())
+            .await
+            .unwrap();
+        let req = server.await.unwrap().unwrap();
+        assert!(req.to_ascii_lowercase().contains("authorization: bearer test-token"));
+
+        // Mismatched fingerprint fails handshake.
+        let (base_url, _fingerprint, _cert_pem, server) = spawn_https_once(ok_body).await;
+        let wrong_fp = "00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00".to_string();
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: base_url,
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Controller,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 2_000,
+            request_timeout_ms: 5_000,
+            poll_interval_ms: 10,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+            tls_cert_path: None,
+            tls_fingerprint: Some(wrong_fp),
+        })
+        .unwrap();
+        let err = controller
+            .arm_manual_recovery(SwitchHost::Left, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SwitchClientError::Request(_)));
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn https_controller_pins_tls_cert_path() {
+        let ok_body = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "server_now_ms": 1_000,
+            "data": {
+                "target": "left",
+                "armed": true
+            }
+        });
+        let temp_dir = std::env::temp_dir().join(format!(
+            "lan-mouse-switch-tls-cert-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Matching PEM cert succeeds.
+        let (base_url, _fingerprint, cert_pem, server) = spawn_https_once(ok_body.clone()).await;
+        let cert_path = temp_dir.join("controller-cert.pem");
+        fs::write(&cert_path, cert_pem).unwrap();
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: base_url,
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Controller,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 2_000,
+            request_timeout_ms: 5_000,
+            poll_interval_ms: 10,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+            tls_cert_path: Some(cert_path),
+            tls_fingerprint: None,
+        })
+        .unwrap();
+        controller
+            .arm_manual_recovery(SwitchHost::Left, &CancellationToken::new())
+            .await
+            .unwrap();
+        let _ = server.await.unwrap().unwrap();
+
+        // Different PEM cert fails handshake.
+        let (base_url, _fingerprint, _cert_pem, server) = spawn_https_once(ok_body).await;
+        let other = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+        let wrong_cert_path = temp_dir.join("wrong-cert.pem");
+        fs::write(&wrong_cert_path, other.cert.pem()).unwrap();
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: base_url,
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Controller,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 2_000,
+            request_timeout_ms: 5_000,
+            poll_interval_ms: 10,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+            tls_cert_path: Some(wrong_cert_path),
+            tls_fingerprint: None,
+        })
+        .unwrap();
+        let err = controller
+            .arm_manual_recovery(SwitchHost::Left, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SwitchClientError::Request(_)));
+        let _ = server.await;
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

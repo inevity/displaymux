@@ -146,6 +146,10 @@ struct SwitchControllerToml {
     edge_double_tap_ms: u64,
     lease_ttl_ms: u64,
     renew_interval_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls_cert_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls_fingerprint: Option<String>,
 }
 
 #[derive(Clone)]
@@ -160,6 +164,22 @@ pub(crate) struct SwitchControllerConfig {
     pub(crate) edge_double_tap_ms: u64,
     pub(crate) lease_ttl_ms: u64,
     pub(crate) renew_interval_ms: u64,
+    pub(crate) tls_cert_path: Option<PathBuf>,
+    pub(crate) tls_fingerprint: Option<String>,
+}
+
+pub(crate) fn is_loopback_controller_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl TryFrom<SwitchControllerToml> for SwitchControllerConfig {
@@ -176,6 +196,38 @@ impl TryFrom<SwitchControllerToml> for SwitchControllerConfig {
         {
             return Err(ConfigError::SwitchController(
                 "url must be an http(s) base URL without credentials, query, or fragment"
+                    .to_string(),
+            ));
+        }
+        if url.scheme() == "http" && !is_loopback_controller_url(&url) {
+            return Err(ConfigError::SwitchController(
+                "http:// controller URLs are only permitted for loopback hosts (127.0.0.1, ::1, localhost); use https:// for remote hosts"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref path) = config.tls_cert_path {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::SwitchController(
+                    "tls_cert_path must not be empty".to_string(),
+                ));
+            }
+        }
+        let tls_fingerprint = match config.tls_fingerprint {
+            Some(ref value) => {
+                let parsed = lan_mouse_clipboard::CertificateFingerprint::parse(value.trim())
+                    .map_err(|_| {
+                        ConfigError::SwitchController(
+                            "tls_fingerprint must be a colon-separated SHA-256 hex fingerprint"
+                                .to_string(),
+                        )
+                    })?;
+                Some(parsed.to_string())
+            }
+            None => None,
+        };
+        if url.scheme() == "https" && config.tls_cert_path.is_none() && tls_fingerprint.is_none() {
+            return Err(ConfigError::SwitchController(
+                "https:// controller URLs require tls_cert_path or tls_fingerprint for certificate pinning"
                     .to_string(),
             ));
         }
@@ -231,6 +283,8 @@ impl TryFrom<SwitchControllerToml> for SwitchControllerConfig {
             edge_double_tap_ms: config.edge_double_tap_ms,
             lease_ttl_ms: config.lease_ttl_ms,
             renew_interval_ms: config.renew_interval_ms,
+            tls_cert_path: config.tls_cert_path,
+            tls_fingerprint,
         })
     }
 }
@@ -828,6 +882,8 @@ mod tests {
             edge_double_tap_ms: 500,
             lease_ttl_ms: 5_000,
             renew_interval_ms: 1_000,
+            tls_cert_path: None,
+            tls_fingerprint: None,
         }
     }
 
@@ -866,6 +922,81 @@ mod tests {
         let mut config = controller_toml();
         config.url = "http://user:secret@127.0.0.1:9876".to_string();
 
+        assert!(matches!(
+            SwitchControllerConfig::try_from(config),
+            Err(ConfigError::SwitchController(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_non_loopback_http_controller_url() {
+        for url in [
+            "http://192.0.2.10:8765",
+            "http://controller.lan:8765",
+            "http://0.0.0.0:8765",
+        ] {
+            let mut config = controller_toml();
+            config.url = url.to_string();
+            assert!(
+                matches!(
+                    SwitchControllerConfig::try_from(config),
+                    Err(ConfigError::SwitchController(_))
+                ),
+                "expected {url} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_loopback_http_controller_urls() {
+        for url in [
+            "http://127.0.0.1:8765",
+            "http://[::1]:8765",
+            "http://localhost:8765",
+        ] {
+            let mut config = controller_toml();
+            config.url = url.to_string();
+            SwitchControllerConfig::try_from(config)
+                .unwrap_or_else(|err| panic!("expected {url} to succeed, got {err}"));
+        }
+    }
+
+    #[test]
+    fn requires_tls_pinning_for_https_controller_url() {
+        let mut config = controller_toml();
+        config.url = "https://192.0.2.10:8765".to_string();
+        assert!(matches!(
+            SwitchControllerConfig::try_from(config.clone()),
+            Err(ConfigError::SwitchController(_))
+        ));
+
+        let mut with_cert = config.clone();
+        with_cert.tls_cert_path = Some(PathBuf::from("/tmp/controller-cert.pem"));
+        let parsed = SwitchControllerConfig::try_from(with_cert).unwrap();
+        assert_eq!(
+            parsed.tls_cert_path,
+            Some(PathBuf::from("/tmp/controller-cert.pem"))
+        );
+
+        let mut with_fp = config;
+        with_fp.tls_fingerprint = Some(
+            "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+                .to_string(),
+        );
+        let parsed = SwitchControllerConfig::try_from(with_fp).unwrap();
+        assert_eq!(
+            parsed.tls_fingerprint.as_deref(),
+            Some(
+                "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_tls_fingerprint() {
+        let mut config = controller_toml();
+        config.url = "https://192.0.2.10:8765".to_string();
+        config.tls_fingerprint = Some("not-a-fingerprint".to_string());
         assert!(matches!(
             SwitchControllerConfig::try_from(config),
             Err(ConfigError::SwitchController(_))
