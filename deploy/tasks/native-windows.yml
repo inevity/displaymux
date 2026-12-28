@@ -46,10 +46,22 @@
     - lan_mouse_install_method == 'native_build'
     - not win_rustup.stat.exists
   block:
-    - name: Download rustup-init for Windows
-      ansible.windows.win_get_url:
-        url: https://win.rustup.rs/x86_64
-        dest: "{{ win_build_cache }}\\rustup-init.exe"
+    - name: Download and verify rustup-init for Windows
+      block:
+        - name: Download rustup-init for Windows
+          ansible.windows.win_get_url:
+            url: "{{ lan_mouse_windows_rustup_init_url }}"
+            dest: "{{ win_build_cache }}\\rustup-init.exe"
+            checksum: "{{ lan_mouse_windows_rustup_init_sha256 }}"
+            checksum_algorithm: sha256
+            force: true
+      rescue:
+        - name: Report rustup-init download or checksum verification failure
+          ansible.builtin.fail:
+            msg: >-
+              Failed to download or verify rustup-init.exe ({{ ansible_failed_result.msg | default('unknown error') }}).
+              If upstream retired the pinned version, update lan_mouse_windows_rustup_init_url
+              and lan_mouse_windows_rustup_init_sha256 in group_vars/all.yml.
 
     - name: Install rustup without modifying the interactive user PATH
       ansible.windows.win_shell: |
@@ -86,15 +98,27 @@
     - not (win_use_msvc | bool)
     - not win_mingw_gcc.stat.exists
   block:
-    - name: Download MSYS2 self-extracting base archive
-      ansible.windows.win_get_url:
-        url: https://repo.msys2.org/distrib/msys2-x86_64-latest.sfx.exe
-        dest: "{{ win_build_cache }}\\msys2-x86_64-latest.sfx.exe"
+    - name: Download and verify MSYS2 self-extracting base archive
+      block:
+        - name: Download MSYS2 self-extracting base archive
+          ansible.windows.win_get_url:
+            url: "{{ lan_mouse_windows_msys2_sfx_url }}"
+            dest: "{{ win_build_cache }}\\msys2-base-x86_64.sfx.exe"
+            checksum: "{{ lan_mouse_windows_msys2_sfx_sha256 }}"
+            checksum_algorithm: sha256
+            force: true
+      rescue:
+        - name: Report MSYS2 download or checksum verification failure
+          ansible.builtin.fail:
+            msg: >-
+              Failed to download or verify the MSYS2 base archive ({{ ansible_failed_result.msg | default('unknown error') }}).
+              If upstream retired the pinned release, update lan_mouse_windows_msys2_sfx_url
+              and lan_mouse_windows_msys2_sfx_sha256 in group_vars/all.yml.
 
     - name: Extract MSYS2 under the configured Windows build root
       ansible.windows.win_shell: |
         $ErrorActionPreference = 'Stop'
-        & "{{ win_build_cache }}\msys2-x86_64-latest.sfx.exe" -y "-o{{ win_build_cache }}"
+        & "{{ win_build_cache }}\msys2-base-x86_64.sfx.exe" -y "-o{{ win_build_cache }}"
         if ($LASTEXITCODE -ne 0) { throw "MSYS2 extraction exited with code $LASTEXITCODE" }
       args:
         creates: "{{ win_msys2_root }}\\usr\\bin\\bash.exe"
@@ -147,10 +171,37 @@
     - win_use_msvc | bool
     - win_vs_installation_probe.stdout | trim | length == 0
   block:
-    - name: Download Visual Studio Build Tools bootstrapper
-      ansible.windows.win_get_url:
-        url: https://aka.ms/vs/17/release/vs_BuildTools.exe
-        dest: "{{ win_build_cache }}\\vs_BuildTools.exe"
+    - name: Download and verify Visual Studio Build Tools bootstrapper
+      block:
+        - name: Download Visual Studio Build Tools bootstrapper
+          ansible.windows.win_get_url:
+            url: "{{ lan_mouse_windows_vs_buildtools_url }}"
+            dest: "{{ win_build_cache }}\\vs_BuildTools.exe"
+            checksum: "{{ lan_mouse_windows_vs_buildtools_sha256 }}"
+            checksum_algorithm: sha256
+            force: true
+      rescue:
+        - name: Report Visual Studio Build Tools download or checksum verification failure
+          ansible.builtin.fail:
+            msg: >-
+              Failed to download or verify vs_BuildTools.exe ({{ ansible_failed_result.msg | default('unknown error') }}).
+              If Microsoft retired the pinned bootstrapper, update lan_mouse_windows_vs_buildtools_url
+              and lan_mouse_windows_vs_buildtools_sha256 in group_vars/all.yml.
+
+    - name: Verify Visual Studio Build Tools Authenticode signature
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Stop'
+        $path = "{{ win_build_cache }}\vs_BuildTools.exe"
+        $expectedSubject = "{{ lan_mouse_windows_vs_buildtools_signer_subject }}"
+        $sig = Get-AuthenticodeSignature -FilePath $path
+        if ($sig.Status -ne 'Valid') {
+          throw "vs_BuildTools.exe Authenticode signature status is '$($sig.Status)' ($($sig.StatusMessage)). Verify the download or update lan_mouse_windows_vs_buildtools_url and lan_mouse_windows_vs_buildtools_sha256."
+        }
+        if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -ne $expectedSubject) {
+          $actualSubject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '<none>' }
+          throw "vs_BuildTools.exe signer subject '$actualSubject' does not match expected '$expectedSubject'. If Microsoft rotated the signing certificate, update lan_mouse_windows_vs_buildtools_signer_subject."
+        }
+      changed_when: false
 
     - name: Install Visual C++ x64 build workload
       ansible.windows.win_shell: |

@@ -59,6 +59,16 @@ cp group_vars/all.example.yml group_vars/all.yml
   method, and native build features.
 - Keep `lan_mouse_rust_toolchain` aligned with the version pinned by the root
   `rust-toolchain.toml` so native builds and release builds use the same compiler.
+- Windows native-build bootstrap installers are pinned to immutable URLs and
+  SHA-256 digests in `group_vars/all.yml`:
+  - `lan_mouse_windows_rustup_init_url` and `lan_mouse_windows_rustup_init_sha256`
+  - `lan_mouse_windows_msys2_sfx_url` and `lan_mouse_windows_msys2_sfx_sha256`
+  - `lan_mouse_windows_vs_buildtools_url`, `lan_mouse_windows_vs_buildtools_sha256`,
+    and `lan_mouse_windows_vs_buildtools_signer_subject` (verified via
+    `Get-AuthenticodeSignature` before executing `vs_BuildTools.exe`).
+  When an upstream vendor retires a pinned installer or rotates its signing
+  certificate, update the corresponding URL, SHA-256 digest, or signer subject
+  variable intentionally in `group_vars/all.yml`.
 - Windows SSH credentials — keep them in Ansible Vault or pass them as extra
   variables instead of committing new plaintext credentials.
 - Native-build mode uses the DisplayMux repository containing this `deploy/`
