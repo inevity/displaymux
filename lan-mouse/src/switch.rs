@@ -740,7 +740,7 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
         let actual = CertificateFingerprint::from_certificate(end_entity.as_ref());
-        if actual == self.expected {
+        if actual.constant_time_eq(&self.expected) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(RustlsError::InvalidCertificate(
@@ -807,7 +807,7 @@ fn verify_cert_file_matches_fingerprint(
         ))
     })?;
     let actual = CertificateFingerprint::from_certificate(cert.as_ref());
-    if actual != expected {
+    if !actual.constant_time_eq(&expected) {
         return Err(SwitchClientError::TlsConfig(
             "tls_cert_path certificate does not match tls_fingerprint".to_string(),
         ));
