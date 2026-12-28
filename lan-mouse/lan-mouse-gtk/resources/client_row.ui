@@ -13,11 +13,13 @@
 		<child type="suffix">
 			<object class="GtkButton" id="dns_button">
 				<signal name="clicked" handler="handle_request_dns" swapped="true"/>
-				<!--<property name="icon-name">network-wired-disconnected-symbolic</property>-->
-				<property name="icon-name">network-wired-symbolic</property>
+				<property name="icon-name">network-wired-disconnected-symbolic</property>
 				<property name="valign">center</property>
 				<property name="halign">end</property>
 				<property name="tooltip-text" translatable="yes">resolve host</property>
+				<accessibility>
+					<property name="label" translatable="yes">DNS unresolved, resolve host</property>
+				</accessibility>
 			</object>
 		</child>
 		<child type="suffix">

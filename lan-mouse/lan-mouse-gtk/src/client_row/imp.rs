@@ -215,12 +215,59 @@ impl ClientRow {
     }
 
     pub(super) fn set_dns_state(&self, resolved: bool) {
+        let ips = self
+            .client_object
+            .borrow()
+            .as_ref()
+            .map(|co| co.ips())
+            .unwrap_or_default();
+        let (icon_name, accessible_label, accessible_description, tooltip_text) =
+            dns_status_presentation(resolved, &ips);
+
+        self.dns_button.set_icon_name(icon_name);
         if resolved {
-            self.dns_button.set_css_classes(&["success"])
+            self.dns_button.remove_css_class("warning");
+            self.dns_button.add_css_class("success");
         } else {
-            self.dns_button.set_css_classes(&["warning"])
+            self.dns_button.remove_css_class("success");
+            self.dns_button.add_css_class("warning");
         }
+        self.dns_button.update_property(&[
+            gtk::accessible::Property::Label(accessible_label),
+            gtk::accessible::Property::Description(&accessible_description),
+        ]);
+        self.dns_button.set_tooltip_text(Some(&tooltip_text));
     }
+}
+
+pub(super) fn dns_status_presentation(
+    resolved: bool,
+    ips: &[String],
+) -> (&'static str, &'static str, String, String) {
+    let (icon_name, accessible_label) = if resolved {
+        ("network-wired-symbolic", "DNS resolved, refresh host")
+    } else {
+        (
+            "network-wired-disconnected-symbolic",
+            "DNS unresolved, resolve host",
+        )
+    };
+
+    let (accessible_description, tooltip_text) = if !resolved || ips.is_empty() {
+        (
+            "No IP addresses associated with this client".to_string(),
+            "no ip addresses associated with this client".to_string(),
+        )
+    } else {
+        (format!("Resolved IPs: {}", ips.join(", ")), ips.join("\n"))
+    };
+
+    (
+        icon_name,
+        accessible_label,
+        accessible_description,
+        tooltip_text,
+    )
 }
 
 impl WidgetImpl for ClientRow {}
@@ -228,3 +275,46 @@ impl BoxImpl for ClientRow {}
 impl ListBoxRowImpl for ClientRow {}
 impl PreferencesRowImpl for ClientRow {}
 impl ExpanderRowImpl for ClientRow {}
+
+#[cfg(test)]
+mod tests {
+    use super::dns_status_presentation;
+
+    #[test]
+    fn unresolved_empty_ips() {
+        let (icon, label, description, tooltip) = dns_status_presentation(false, &[]);
+        assert_eq!(icon, "network-wired-disconnected-symbolic");
+        assert_eq!(label, "DNS unresolved, resolve host");
+        assert_eq!(description, "No IP addresses associated with this client");
+        assert_eq!(tooltip, "no ip addresses associated with this client");
+    }
+
+    #[test]
+    fn resolved_single_ip() {
+        let ips = vec!["192.168.1.10".to_string()];
+        let (icon, label, description, tooltip) = dns_status_presentation(true, &ips);
+        assert_eq!(icon, "network-wired-symbolic");
+        assert_eq!(label, "DNS resolved, refresh host");
+        assert_eq!(description, "Resolved IPs: 192.168.1.10");
+        assert_eq!(tooltip, "192.168.1.10");
+    }
+
+    #[test]
+    fn resolved_multiple_ips() {
+        let ips = vec!["192.168.1.10".to_string(), "fe80::1".to_string()];
+        let (icon, label, description, tooltip) = dns_status_presentation(true, &ips);
+        assert_eq!(icon, "network-wired-symbolic");
+        assert_eq!(label, "DNS resolved, refresh host");
+        assert_eq!(description, "Resolved IPs: 192.168.1.10, fe80::1");
+        assert_eq!(tooltip, "192.168.1.10\nfe80::1");
+    }
+
+    #[test]
+    fn resolved_with_empty_ips_falls_back_to_no_ips_text() {
+        let (icon, label, description, tooltip) = dns_status_presentation(true, &[]);
+        assert_eq!(icon, "network-wired-symbolic");
+        assert_eq!(label, "DNS resolved, refresh host");
+        assert_eq!(description, "No IP addresses associated with this client");
+        assert_eq!(tooltip, "no ip addresses associated with this client");
+    }
+}
