@@ -1,20 +1,78 @@
 use crate::domain::Host;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env, fmt, fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 const CONFIG_ENV: &str = "TV_MULTIVIEW_CONFIG";
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct CertificateFingerprint([u8; 32]);
+
+impl CertificateFingerprint {
+    pub fn from_certificate(certificate: &[u8]) -> Self {
+        Self(Sha256::digest(certificate).into())
+    }
+
+    pub fn parse(value: &str) -> Result<Self, ConfigError> {
+        let mut bytes = [0_u8; 32];
+        let mut fields = value.split(':');
+        for byte in &mut bytes {
+            let field = fields.next().ok_or(ConfigError::InvalidTvCertFingerprint)?;
+            if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ConfigError::InvalidTvCertFingerprint);
+            }
+            *byte =
+                u8::from_str_radix(field, 16).map_err(|_| ConfigError::InvalidTvCertFingerprint)?;
+        }
+        if fields.next().is_some() {
+            return Err(ConfigError::InvalidTvCertFingerprint);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        bool::from(self.0.ct_eq(&other.0))
+    }
+}
+
+impl fmt::Debug for CertificateFingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CertificateFingerprint(")?;
+        for (index, byte) in self.0.iter().enumerate() {
+            if index != 0 {
+                formatter.write_str(":")?;
+            }
+            write!(formatter, "{byte:02x}")?;
+        }
+        formatter.write_str(")")
+    }
+}
+
+impl fmt::Display for CertificateFingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, byte) in self.0.iter().enumerate() {
+            if index != 0 {
+                formatter.write_str(":")?;
+            }
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     pub bind_address: SocketAddr,
     pub tv_ip: IpAddr,
+    pub tv_cert_fingerprint: String,
     pub server_host: Host,
     pub controller_token: String,
     pub client_key_path: PathBuf,
@@ -105,6 +163,7 @@ impl DaemonConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.tv_cert_fingerprint()?;
         if self.controller_token.is_empty() {
             return Err(ConfigError::EmptyControllerToken);
         }
@@ -149,6 +208,10 @@ impl DaemonConfig {
         Ok(())
     }
 
+    pub fn tv_cert_fingerprint(&self) -> Result<CertificateFingerprint, ConfigError> {
+        CertificateFingerprint::parse(&self.tv_cert_fingerprint)
+    }
+
     pub fn input_for(&self, host: Host) -> Option<&str> {
         self.inputs.get(&host).map(String::as_str)
     }
@@ -169,6 +232,8 @@ pub enum ConfigError {
     },
     #[error("invalid TOML configuration: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("tv_cert_fingerprint must be a colon-separated 32-byte SHA-256 hex digest")]
+    InvalidTvCertFingerprint,
     #[error("controller_token must not be empty")]
     EmptyControllerToken,
     #[error("missing HDMI input mapping for server host {0}")]
@@ -185,9 +250,12 @@ pub enum ConfigError {
 mod tests {
     use super::*;
 
+    const VALID_FINGERPRINT: &str = "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:01:23:45:67:89:ab:cd:ef:fe:dc:ba:98:76:54:32:10";
+
     const VALID: &str = r#"
 bind_address = "127.0.0.1:8765"
 tv_ip = "192.0.2.10"
+tv_cert_fingerprint = "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:01:23:45:67:89:ab:cd:ef:fe:dc:ba:98:76:54:32:10"
 server_host = "controller"
 controller_token = "test-token"
 client_key_path = "/tmp/key.sqlite"
@@ -204,6 +272,53 @@ left = "HDMI_2"
         config.validate().unwrap();
         assert_eq!(config.server_host, Host::Controller);
         assert_eq!(config.input_for(Host::Left), Some("HDMI_2"));
+        assert_eq!(
+            config.tv_cert_fingerprint().unwrap().to_string(),
+            VALID_FINGERPRINT
+        );
+    }
+
+    #[test]
+    fn parses_uppercase_tv_cert_fingerprint() {
+        let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+        config.tv_cert_fingerprint = VALID_FINGERPRINT.to_ascii_uppercase();
+        config.validate().unwrap();
+        assert_eq!(
+            config.tv_cert_fingerprint().unwrap(),
+            CertificateFingerprint::parse(VALID_FINGERPRINT).unwrap()
+        );
+    }
+
+    #[test]
+    fn rejects_missing_tv_cert_fingerprint_field() {
+        let without_fp = VALID.replace(
+            &format!("tv_cert_fingerprint = \"{VALID_FINGERPRINT}\"\n"),
+            "",
+        );
+        assert!(toml::from_str::<DaemonConfig>(&without_fp).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_or_malformed_tv_cert_fingerprint() {
+        for invalid in [
+            "",
+            "00:11:22",
+            &format!("{VALID_FINGERPRINT}:00"),
+            &VALID_FINGERPRINT.replace("ff", "zz"),
+            &VALID_FINGERPRINT.replace("00", "+0"),
+            &VALID_FINGERPRINT.replace(':', ""),
+            &format!(" {VALID_FINGERPRINT}"),
+        ] {
+            let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+            config.tv_cert_fingerprint = invalid.to_string();
+            assert!(
+                matches!(
+                    config.validate(),
+                    Err(ConfigError::InvalidTvCertFingerprint)
+                ),
+                "expected InvalidTvCertFingerprint for {invalid:?}"
+            );
+        }
     }
 
     #[test]
