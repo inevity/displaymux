@@ -105,11 +105,8 @@ impl ClientRow {
         let ip_binding = client_object
             .bind_property("ips", &self.imp().dns_button.get(), "tooltip-text")
             .transform_to(|_, ips: Vec<String>| {
-                if ips.is_empty() {
-                    Some("no ip addresses associated with this client".into())
-                } else {
-                    Some(ips.join("\n"))
-                }
+                let (_, _, _, tooltip_text) = imp::dns_status_presentation(!ips.is_empty(), &ips);
+                Some(tooltip_text)
             })
             .sync_create()
             .build();
@@ -123,6 +120,9 @@ impl ClientRow {
         bindings.push(position_binding);
         bindings.push(resolve_binding);
         bindings.push(ip_binding);
+
+        // Sync initial DNS status icon, CSS class, tooltip, and accessible properties.
+        self.set_dns_state(!client_object.ips().is_empty());
 
         // Render the initial collapsed subtitle from whatever
         // peer_commit the ClientObject was created with. Subsequent

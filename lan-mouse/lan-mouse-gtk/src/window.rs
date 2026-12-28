@@ -358,13 +358,14 @@ impl Window {
         /* dns state */
         client_object.set_resolving(state.resolving);
 
-        self.update_dns_state(handle, !state.ips.is_empty());
+        let resolved = !state.ips.is_empty();
         let ips = state
             .ips
             .into_iter()
             .map(|ip| ip.to_string())
             .collect::<Vec<_>>();
         client_object.set_ips(ips);
+        self.update_dns_state(handle, resolved);
 
         /* peer build version (drives the version-match indicator) */
         client_object.set_property(
