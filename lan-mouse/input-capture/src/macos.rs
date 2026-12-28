@@ -55,36 +55,41 @@ struct Bounds {
 
 const EDGE_REARM_DISTANCE: f64 = 3.0;
 const ACTIVE_DISPLAY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 fn covering_bounds(rectangles: impl IntoIterator<Item = (f64, f64, f64, f64)>) -> Option<Bounds> {
-    let rectangles = rectangles.into_iter().collect::<Vec<_>>();
-    if rectangles.iter().any(|&(x, y, width, height)| {
-        !x.is_finite()
+    let mut bounds: Option<Bounds> = None;
+    for (x, y, width, height) in rectangles {
+        let xmax = x + width;
+        let ymax = y + height;
+        if !x.is_finite()
             || !y.is_finite()
             || !width.is_finite()
             || !height.is_finite()
             || width <= 0.0
             || height <= 0.0
-            || !(x + width).is_finite()
-            || !(y + height).is_finite()
-    }) {
-        return None;
+            || !xmax.is_finite()
+            || !ymax.is_finite()
+        {
+            return None;
+        }
+        bounds = Some(match bounds {
+            None => Bounds {
+                xmin: x,
+                xmax,
+                ymin: y,
+                ymax,
+            },
+            Some(mut current) => {
+                current.xmin = current.xmin.min(x);
+                current.xmax = current.xmax.max(xmax);
+                current.ymin = current.ymin.min(y);
+                current.ymax = current.ymax.max(ymax);
+                current
+            }
+        });
     }
-    let mut rectangles = rectangles.into_iter();
-    let (xmin, ymin, width, height) = rectangles.next()?;
-    let mut bounds = Bounds {
-        xmin,
-        xmax: xmin + width,
-        ymin,
-        ymax: ymin + height,
-    };
-    for (xmin, ymin, width, height) in rectangles {
-        bounds.xmin = bounds.xmin.min(xmin);
-        bounds.xmax = bounds.xmax.max(xmin + width);
-        bounds.ymin = bounds.ymin.min(ymin);
-        bounds.ymax = bounds.ymax.max(ymin + height);
-    }
-    Some(bounds)
+    bounds
 }
 
 fn point_in_bounds(bounds: &Bounds, location: CGPoint) -> bool {
@@ -155,6 +160,51 @@ fn dispatch_capture_events(
     }
 
     capture_position.is_some() && !lan_mouse_event
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EventSendOutcome {
+    Delivered,
+    DroppedMotion,
+    DroppedEvent,
+    BeginOverflow,
+    Closed,
+}
+
+fn try_send_capture_event(
+    event_tx: &Sender<(CaptureSource, CaptureEvent)>,
+    source: CaptureSource,
+    event: CaptureEvent,
+) -> EventSendOutcome {
+    match event_tx.try_send((source, event)) {
+        Ok(()) => EventSendOutcome::Delivered,
+        Err(mpsc::error::TrySendError::Full((_, CaptureEvent::Begin))) => {
+            EventSendOutcome::BeginOverflow
+        }
+        Err(mpsc::error::TrySendError::Full((
+            _,
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { .. })),
+        ))) => EventSendOutcome::DroppedMotion,
+        Err(mpsc::error::TrySendError::Full(_)) => EventSendOutcome::DroppedEvent,
+        Err(mpsc::error::TrySendError::Closed(_)) => EventSendOutcome::Closed,
+    }
+}
+
+fn recover_from_begin_overflow(
+    current_pos: &mut Option<Position>,
+    rearm_pos: &mut Option<Position>,
+    lan_mouse_event: bool,
+    restore_cursor: impl FnOnce() -> Result<(), CaptureError>,
+) {
+    if current_pos.is_some() {
+        if let Err(error) = restore_cursor() {
+            tracing::warn!(%error, "Could not restore cursor after capture begin overflow");
+        }
+        *current_pos = None;
+    }
+    if lan_mouse_event {
+        *rearm_pos = None;
+    }
 }
 
 trait CursorOps {
@@ -355,6 +405,7 @@ struct InputCaptureState {
     context: CaptureContext,
     observed_context_epoch: u64,
     display_changing: Arc<AtomicBool>,
+    bounds_dirty: Arc<AtomicBool>,
     /// the currently entered capture position, if any
     current_pos: Option<Position>,
     /// released edge waiting for authoritative inward pointer motion
@@ -388,6 +439,7 @@ impl InputCaptureState {
             observed_context_epoch: context.epoch(),
             context,
             display_changing: Arc::new(AtomicBool::new(false)),
+            bounds_dirty: Arc::new(AtomicBool::new(true)),
             current_pos: None,
             rearm_pos: None,
             bounds: Bounds::default(),
@@ -442,6 +494,9 @@ impl InputCaptureState {
 
     // Get the max bounds of all displays
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
+        // Clear before querying so a reconfiguration callback racing with the
+        // WindowServer IPC re-marks bounds_dirty without being lost.
+        self.bounds_dirty.store(false, Ordering::Release);
         let result = CGDisplay::active_displays()
             .map_err(MacosCaptureCreationError::ActiveDisplays)
             .and_then(|ids| {
@@ -475,9 +530,13 @@ impl InputCaptureState {
                 self.bounds = bounds;
                 self.display_geometry = geometry;
                 self.bounds_ready = true;
+                if self.display_changing.load(Ordering::Acquire) {
+                    self.bounds_dirty.store(true, Ordering::Release);
+                }
                 Ok(())
             }
             Err(error) => {
+                self.bounds_dirty.store(true, Ordering::Release);
                 if self.bounds_ready {
                     self.context.invalidate();
                 }
@@ -497,13 +556,25 @@ impl InputCaptureState {
     }
 
     fn refresh_for_motion(&mut self) -> bool {
+        self.refresh_for_motion_with(|state| {
+            state.update_bounds().inspect_err(|error| {
+                tracing::debug!(%error, "No current display geometry for capture");
+            })
+        })
+    }
+
+    fn refresh_for_motion_with<E>(
+        &mut self,
+        update_bounds: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> bool {
         self.synchronize_context();
         if self.display_changing.load(Ordering::Acquire) {
             return false;
         }
         let epoch = self.context.epoch();
-        if let Err(error) = self.update_bounds() {
-            tracing::debug!(%error, "No current display geometry for capture");
+        if (!self.bounds_ready || self.bounds_dirty.load(Ordering::Acquire))
+            && update_bounds(self).is_err()
+        {
             return false;
         }
         // A motion sampled across a configuration change cannot prove either
@@ -1016,27 +1087,64 @@ fn create_event_tap<'a>(
             }
         }
 
-        // Release is serviced by another task that needs this mutex. The
-        // consumer can be awaiting that release while this queue is full.
         let source =
             capture_position.and_then(|position| state.source(position, observation_epoch));
         let retreat_source =
             retreat_position.and_then(|position| state.source(position, observation_epoch));
-        drop(state);
         if let Some(source) = retreat_source {
-            let _ = event_tx.blocking_send((source, CaptureEvent::EdgeRetreated));
+            if matches!(
+                try_send_capture_event(&event_tx, source, CaptureEvent::EdgeRetreated),
+                EventSendOutcome::DroppedEvent
+            ) {
+                log::warn!("dropping edge-retreat event: capture event channel is full");
+            }
         }
-        let drop_event = dispatch_capture_events(
+        let mut begin_failed = false;
+        let mut drop_event = dispatch_capture_events(
             lan_mouse_event,
             capture_position,
             &res_events,
-            |_position, event| {
+            |position, event| {
                 // The event channel may already be closed when InputCapture is dropped.
                 if let Some(source) = source {
-                    let _ = event_tx.blocking_send((source, event));
+                    match try_send_capture_event(&event_tx, source, event) {
+                        EventSendOutcome::Delivered => {}
+                        EventSendOutcome::DroppedMotion => {
+                            log::trace!(
+                                "dropping relative motion event for {position}: capture event channel is full"
+                            );
+                        }
+                        EventSendOutcome::DroppedEvent => {
+                            log::warn!(
+                                "dropping capture event {event} for {position}: capture event channel is full"
+                            );
+                        }
+                        EventSendOutcome::BeginOverflow => {
+                            log::error!(
+                                "failed to queue capture begin for {position}: channel full; releasing capture"
+                            );
+                            begin_failed = true;
+                        }
+                        EventSendOutcome::Closed => {
+                            if matches!(event, CaptureEvent::Begin) {
+                                begin_failed = true;
+                            }
+                        }
+                    }
                 }
             },
         );
+        if begin_failed {
+            let mut current_pos = state.current_pos;
+            let mut rearm_pos = state.rearm_pos;
+            recover_from_begin_overflow(&mut current_pos, &mut rearm_pos, lan_mouse_event, || {
+                state.restore_cursor()
+            });
+            state.current_pos = current_pos;
+            state.rearm_pos = rearm_pos;
+            drop_event = false;
+        }
+        drop(state);
         if drop_event {
             // Returning Drop should stop the event from being processed
             // but core fundation still returns the event
@@ -1088,6 +1196,7 @@ fn event_tap_thread(
             notify: notify_tx.clone(),
             context: state.context.clone(),
             changing: state.display_changing.clone(),
+            bounds_dirty: state.bounds_dirty.clone(),
         }
     };
 
@@ -1172,6 +1281,7 @@ struct DisplayNotifications {
     notify: UnboundedSender<ProducerEvent>,
     context: CaptureContext,
     changing: Arc<AtomicBool>,
+    bounds_dirty: Arc<AtomicBool>,
 }
 
 /// Quartz display-reconfiguration callback. Fires twice per change:
@@ -1189,6 +1299,7 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
     // unregistration. Its shared fields support calls from Quartz threads.
     let notifications = unsafe { &*(user_info as *const DisplayNotifications) };
     let beginning = flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG != 0;
+    notifications.bounds_dirty.store(true, Ordering::Release);
     notifications.changing.store(beginning, Ordering::Release);
     notifications.context.invalidate();
     if beginning {
@@ -1237,7 +1348,7 @@ impl MacOSInputCapture {
         };
         let cursor_disassociated = state.cursor_disassociated_flag.clone();
         let state = Arc::new(Mutex::new(state));
-        let (event_tx, event_rx) = mpsc::channel(32);
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let producer_event_tx = event_tx.clone();
         let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -1660,6 +1771,31 @@ mod tests {
         assert!(crossing_requires_native_grab(false));
     }
 
+    fn test_capture_state(bounds_ready: bool, bounds_dirty: bool) -> InputCaptureState {
+        let context = CaptureContext::default();
+        InputCaptureState {
+            active_clients: Lazy::new(HashMap::new),
+            observed_context_epoch: context.epoch(),
+            context,
+            display_changing: Arc::new(AtomicBool::new(false)),
+            bounds_dirty: Arc::new(AtomicBool::new(bounds_dirty)),
+            current_pos: None,
+            rearm_pos: None,
+            bounds: Bounds {
+                xmin: 0.0,
+                xmax: 1920.0,
+                ymin: 0.0,
+                ymax: 1080.0,
+            },
+            display_geometry: vec![(1, (0.0, 0.0, 1920.0, 1080.0))],
+            bounds_ready,
+            cursor_hidden: false,
+            cursor_disassociated: false,
+            cursor_disassociated_flag: Arc::new(AtomicBool::new(false)),
+            modifier_state: Default::default(),
+        }
+    }
+
     #[derive(Debug, Default)]
     struct MockCursorOps {
         warps: Vec<CGPoint>,
@@ -1725,6 +1861,151 @@ mod tests {
                 &mut self.ops,
             )
         }
+    }
+
+    #[test]
+    fn steady_state_motion_does_not_trigger_update_bounds() {
+        let mut state = test_capture_state(true, false);
+        let mut refresh_calls = 0usize;
+
+        for _ in 0..10_000 {
+            let ready = state.refresh_for_motion_with(|state| -> Result<(), ()> {
+                refresh_calls += 1;
+                state.bounds_dirty.store(false, Ordering::Release);
+                state.bounds_ready = true;
+                Ok(())
+            });
+            assert!(ready);
+        }
+
+        assert_eq!(refresh_calls, 0);
+    }
+
+    #[test]
+    fn dirty_or_unready_bounds_trigger_single_refresh_and_reconfiguration_marks_dirty() {
+        let mut state = test_capture_state(false, false);
+        let mut refresh_calls = 0usize;
+
+        assert!(state.refresh_for_motion_with(|state| -> Result<(), ()> {
+            refresh_calls += 1;
+            state.bounds_ready = true;
+            state.bounds_dirty.store(false, Ordering::Release);
+            Ok(())
+        }));
+        assert_eq!(refresh_calls, 1);
+
+        // Steady state after initial refresh does not call update_bounds again.
+        assert!(state.refresh_for_motion_with(|_| -> Result<(), ()> {
+            refresh_calls += 1;
+            Ok(())
+        }));
+        assert_eq!(refresh_calls, 1);
+
+        // Simulate Quartz display reconfiguration begin/end callbacks.
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+        let notifications = DisplayNotifications {
+            notify: notify_tx,
+            context: state.context.clone(),
+            changing: state.display_changing.clone(),
+            bounds_dirty: state.bounds_dirty.clone(),
+        };
+        let user_info = (&notifications as *const DisplayNotifications) as *mut c_void;
+
+        // Begin configuration: display_changing = true, bounds_dirty = true.
+        display_reconfiguration_callback(1, 1 << 0, user_info);
+        assert!(state.display_changing.load(Ordering::Acquire));
+        assert!(state.bounds_dirty.load(Ordering::Acquire));
+        assert!(!state.refresh_for_motion_with(|_| -> Result<(), ()> {
+            refresh_calls += 1;
+            Ok(())
+        }));
+        assert_eq!(refresh_calls, 1);
+
+        // End configuration: display_changing = false, bounds_dirty = true.
+        display_reconfiguration_callback(1, 1 << 2, user_info);
+        assert!(!state.display_changing.load(Ordering::Acquire));
+        assert!(state.bounds_dirty.load(Ordering::Acquire));
+        assert!(matches!(
+            notify_rx.try_recv(),
+            Ok(ProducerEvent::DisplayReconfigured)
+        ));
+
+        // First motion after reconfiguration refreshes bounds once even before
+        // ProducerEvent::DisplayReconfigured runs on the async task.
+        assert!(state.refresh_for_motion_with(|state| -> Result<(), ()> {
+            refresh_calls += 1;
+            state.bounds_dirty.store(false, Ordering::Release);
+            Ok(())
+        }));
+        assert_eq!(refresh_calls, 2);
+
+        // Subsequent motion uses cached bounds again.
+        assert!(state.refresh_for_motion_with(|_| -> Result<(), ()> {
+            refresh_calls += 1;
+            Ok(())
+        }));
+        assert_eq!(refresh_calls, 2);
+    }
+
+    #[test]
+    fn covering_bounds_rejects_invalid_rectangles_in_single_pass() {
+        assert!(covering_bounds([]).is_none());
+        assert!(covering_bounds([(0.0, 0.0, 0.0, 100.0)]).is_none());
+        assert!(covering_bounds([(0.0, 0.0, 100.0, -1.0)]).is_none());
+        assert!(covering_bounds([(f64::INFINITY, 0.0, 100.0, 100.0)]).is_none());
+        assert!(covering_bounds([(f64::MAX, 0.0, f64::MAX, 100.0)]).is_none());
+        assert!(covering_bounds([(0.0, 0.0, 100.0, 100.0), (0.0, 0.0, f64::NAN, 100.0)]).is_none());
+        assert_eq!(
+            covering_bounds([(0.0, 0.0, 1920.0, 1080.0), (-1280.0, -200.0, 1280.0, 800.0),]),
+            Some(Bounds {
+                xmin: -1280.0,
+                xmax: 1920.0,
+                ymin: -200.0,
+                ymax: 1080.0,
+            })
+        );
+    }
+
+    #[test]
+    fn full_channel_drops_motion_and_reports_begin_overflow_without_blocking() {
+        let context = CaptureContext::default();
+        let source = context.source(Position::Left, 1);
+        let (event_tx, _event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let motion = CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+            time: 0,
+            dx: 1.0,
+            dy: 0.0,
+        }));
+
+        for _ in 0..EVENT_CHANNEL_CAPACITY {
+            assert_eq!(
+                try_send_capture_event(&event_tx, source, motion),
+                EventSendOutcome::Delivered
+            );
+        }
+
+        // Channel is now full: relative motion is dropped immediately without blocking.
+        assert_eq!(
+            try_send_capture_event(&event_tx, source, motion),
+            EventSendOutcome::DroppedMotion
+        );
+
+        // Critical Begin overflow is reported immediately so the callback can release capture.
+        assert_eq!(
+            try_send_capture_event(&event_tx, source, CaptureEvent::Begin),
+            EventSendOutcome::BeginOverflow
+        );
+
+        // Verify recovery clears current_pos and restores cursor association and visibility.
+        let mut current_pos = Some(Position::Left);
+        let mut rearm_pos = None;
+        let mut cursor_restored = false;
+        recover_from_begin_overflow(&mut current_pos, &mut rearm_pos, false, || {
+            cursor_restored = true;
+            Ok(())
+        });
+        assert!(cursor_restored);
+        assert_eq!(current_pos, None);
     }
 
     #[test]
