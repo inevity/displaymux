@@ -54,7 +54,7 @@ fn main() {
 }
 
 fn run() -> Result<(), LanMouseError> {
-    let config = config::Config::new()?;
+    let config = config::Config::load()?;
     match config.command() {
         Some(command) => match command {
             Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
@@ -128,7 +128,8 @@ fn start_service() -> Result<Child, io::Error> {
     Ok(child)
 }
 
-async fn run_service(config: Config) -> Result<(), ServiceError> {
+async fn run_service(mut config: Config) -> Result<(), LanMouseError> {
+    config.enable_watching()?;
     let release_bind = config.release_bind();
     let config_path = config.config_path().to_owned();
     let mut service = Service::new(config).await?;
