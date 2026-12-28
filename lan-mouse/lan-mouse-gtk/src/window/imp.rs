@@ -27,12 +27,16 @@ pub struct Window {
     pub client_placeholder: TemplateChild<ActionRow>,
     #[template_child]
     pub port_entry: TemplateChild<Entry>,
+    #[template_child(id = "copy-hostname-button")]
+    pub copy_hostname_button: TemplateChild<Button>,
     #[template_child]
     pub hostname_copy_icon: TemplateChild<Image>,
     #[template_child]
     pub hostname_label: TemplateChild<Label>,
     #[template_child]
     pub toast_overlay: TemplateChild<ToastOverlay>,
+    #[template_child]
+    pub status_announcer: TemplateChild<Label>,
     #[template_child]
     pub capture_emulation_group: TemplateChild<PreferencesGroup>,
     #[template_child]
@@ -52,6 +56,9 @@ pub struct Window {
     pub capture_active: Cell<bool>,
     pub emulation_active: Cell<bool>,
     pub authorization_window: RefCell<Option<AuthorizationWindow>>,
+    pub(super) dns_tracker: RefCell<super::DnsAnnouncementTracker>,
+    hostname_copy_gen: Cell<u64>,
+    fingerprint_copy_gen: Cell<u64>,
 }
 
 #[glib::object_subclass]
@@ -81,21 +88,39 @@ impl Window {
     }
 
     #[template_callback]
-    fn handle_copy_hostname(&self, _: &Button) {
+    fn handle_copy_hostname(&self, button: &Button) {
         if let Ok(hostname) = hostname::get() {
+            let hostname_str = hostname
+                .to_str()
+                .expect("hostname: invalid utf8")
+                .to_owned();
             let display = gdk::Display::default().unwrap();
             let clipboard = display.clipboard();
-            clipboard.set_text(hostname.to_str().expect("hostname: invalid utf8"));
+            clipboard.set_text(&hostname_str);
             let icon = self.hostname_copy_icon.clone();
             icon.set_icon_name(Some("emblem-ok-symbolic"));
             icon.set_css_classes(&["success"]);
+            button.update_property(&[gtk::accessible::Property::Label(
+                "Hostname copied to clipboard",
+            )]);
+            self.obj().show_toast("Hostname copied to clipboard");
+            let gen = self.hostname_copy_gen.get().wrapping_add(1);
+            self.hostname_copy_gen.set(gen);
+            let default_label = format!("Copy hostname {hostname_str}");
             glib::spawn_future_local(clone!(
+                #[weak(rename_to = imp)]
+                self,
                 #[weak]
                 icon,
+                #[weak]
+                button,
                 async move {
                     glib::timeout_future_seconds(1).await;
-                    icon.set_icon_name(Some("edit-copy-symbolic"));
-                    icon.set_css_classes(&[]);
+                    if imp.hostname_copy_gen.get() == gen {
+                        icon.set_icon_name(Some("edit-copy-symbolic"));
+                        icon.set_css_classes(&[]);
+                        button.update_property(&[gtk::accessible::Property::Label(&default_label)]);
+                    }
                 }
             ));
         }
@@ -109,13 +134,27 @@ impl Window {
         clipboard.set_text(&fingerprint);
         button.set_icon_name("emblem-ok-symbolic");
         button.set_css_classes(&["success"]);
+        button.update_property(&[gtk::accessible::Property::Label(
+            "Certificate fingerprint copied to clipboard",
+        )]);
+        self.obj()
+            .show_toast("Certificate fingerprint copied to clipboard");
+        let gen = self.fingerprint_copy_gen.get().wrapping_add(1);
+        self.fingerprint_copy_gen.set(gen);
         glib::spawn_future_local(clone!(
+            #[weak(rename_to = imp)]
+            self,
             #[weak]
             button,
             async move {
                 glib::timeout_future_seconds(1).await;
-                button.set_icon_name("edit-copy-symbolic");
-                button.set_css_classes(&[]);
+                if imp.fingerprint_copy_gen.get() == gen {
+                    button.set_icon_name("edit-copy-symbolic");
+                    button.set_css_classes(&[]);
+                    button.update_property(&[gtk::accessible::Property::Label(
+                        "Copy certificate fingerprint",
+                    )]);
+                }
             }
         ));
     }
@@ -191,9 +230,15 @@ impl Window {
 impl ObjectImpl for Window {
     fn constructed(&self) {
         if let Ok(hostname) = hostname::get() {
-            self.hostname_label
-                .set_text(hostname.to_str().expect("hostname: invalid utf8"));
+            let hostname_str = hostname.to_str().expect("hostname: invalid utf8");
+            self.hostname_label.set_text(hostname_str);
+            self.copy_hostname_button
+                .update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Copy hostname {hostname_str}"
+                ))]);
         }
+        #[cfg(feature = "v4_14")]
+        self.status_announcer.set_visible(false);
         self.parent_constructed();
         self.set_port(DEFAULT_PORT);
         let obj = self.obj();

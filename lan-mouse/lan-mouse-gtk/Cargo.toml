@@ -6,6 +6,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/feschber/lan-mouse"
 
+[features]
+default = []
+v4_14 = ["gtk/v4_14"]
+
 [dependencies]
 gtk = { package = "gtk4", version = "0.9.0", features = ["v4_2"] }
 adw = { package = "libadwaita", version = "0.7.0", features = ["v1_1"] }

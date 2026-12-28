@@ -126,6 +126,9 @@
                               <object class="GtkButton" id="copy-hostname-button">
                                     <!--<property name="icon-name">edit-copy-symbolic</property>-->
                                 <property name="valign">center</property>
+                                <accessibility>
+                                  <property name="label" translatable="yes">Copy hostname</property>
+                                </accessibility>
                                 <signal name="clicked" handler="handle_copy_hostname" swapped="true"/>
                                 <child>
                                   <object class="GtkBox">
@@ -191,6 +194,9 @@
                               <object class="GtkButton" id="copy-fingerprint-button">
                                 <property name="icon-name">edit-copy-symbolic</property>
                                 <property name="valign">center</property>
+                                <accessibility>
+                                  <property name="label" translatable="yes">Copy certificate fingerprint</property>
+                                </accessibility>
                                 <signal name="clicked" handler="handle_copy_fingerprint" swapped="true"/>
                               </object>
                             </child>
@@ -270,6 +276,19 @@
                 </property>
               </object>
             </child>
+          </object>
+        </child>
+        <child>
+          <object class="GtkLabel" id="status_announcer">
+            <property name="accessible-role">status</property>
+            <property name="can-focus">false</property>
+            <property name="can-target">false</property>
+            <property name="focusable">false</property>
+            <property name="ellipsize">end</property>
+            <property name="max-width-chars">1</property>
+            <style>
+              <class name="sr-only"/>
+            </style>
           </object>
         </child>
       </object>
