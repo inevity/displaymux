@@ -1007,9 +1007,11 @@ mod tests {
         let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let raw_addr = raw_listener.local_addr().unwrap();
 
+        let (done_tx, done_rx) = oneshot::channel::<()>();
         let accept_task = tokio::spawn(async move {
             let _first = raw_listener.accept().await.unwrap();
             let _second = raw_listener.accept().await.unwrap();
+            let _ = done_rx.await;
         });
 
         let ip_stream = PeerEndpoint::Ip(raw_addr).connect().await.unwrap();
@@ -1020,6 +1022,7 @@ mod tests {
             .await
             .unwrap();
         assert!(host_stream.nodelay().unwrap());
+        let _ = done_tx.send(());
         accept_task.await.unwrap();
 
         // Verify end-to-end client (connect_peer) and server (run_listener_on) TLS sockets
