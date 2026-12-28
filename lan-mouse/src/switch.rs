@@ -8,6 +8,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 const PROTOCOL_VERSION: u16 = 3;
+const POLL_WAIT_HEADER: &str = "x-poll-wait-ms";
 // Controller responses contain one state record. Capping them prevents a
 // broken or unauthenticated endpoint from turning control traffic into an
 // unbounded allocation.
@@ -808,6 +809,7 @@ impl SwitchController {
             )
             .await?;
 
+        let mut polled = false;
         loop {
             self.validate_request(context, &result.envelope.data)?;
             match result.envelope.data.status {
@@ -847,25 +849,36 @@ impl SwitchController {
                 }
             }
 
-            let now_ms = self.now_ms();
+            let mut now_ms = self.now_ms();
             if now_ms >= deadline_ms {
                 return Err(SwitchClientError::Timeout);
             }
-            let sleep_ms = self
-                .config
-                .poll_interval_ms
-                .min(deadline_ms.saturating_sub(now_ms));
-            tokio::select! {
-                _ = cancellation.cancelled() => return Err(SwitchClientError::Cancelled),
-                _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+            if polled && result.elapsed_ms < self.config.poll_interval_ms {
+                let sleep_ms = self
+                    .config
+                    .poll_interval_ms
+                    .saturating_sub(result.elapsed_ms)
+                    .min(deadline_ms.saturating_sub(now_ms));
+                if sleep_ms > 0 {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return Err(SwitchClientError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                    }
+                    now_ms = self.now_ms();
+                    if now_ms >= deadline_ms {
+                        return Err(SwitchClientError::Timeout);
+                    }
+                }
             }
-            if self.now_ms() >= deadline_ms {
-                return Err(SwitchClientError::Timeout);
-            }
+
+            let max_wait_ms = self.config.http_timeout_ms.saturating_mul(3) / 4;
+            let wait_ms = max_wait_ms.min(deadline_ms.saturating_sub(now_ms));
+            polled = true;
             result = self
                 .request_enter(
                     self.http
                         .get(self.endpoint(["enter", "request", &context.lease.request_id])?)
+                        .query(&[("wait_ms", wait_ms)])
                         .bearer_auth(&self.config.token),
                     cancellation,
                 )
@@ -1103,10 +1116,14 @@ impl SwitchController {
     ) -> Result<TimedEnvelope<RemoteEnterRequest>, SwitchClientError> {
         let request_started_ms = self.now_ms();
         let response = self.send(request, cancellation).await?;
+        let response_received_ms = self.now_ms();
+        let elapsed_ms = response_received_ms.saturating_sub(request_started_ms);
+        let poll_wait_ms = parse_poll_wait_ms(response.headers()).min(elapsed_ms);
         let envelope = self.decode(response, cancellation).await?;
         Ok(TimedEnvelope {
             envelope,
-            request_started_ms,
+            request_started_ms: request_started_ms.saturating_add(poll_wait_ms),
+            elapsed_ms,
         })
     }
 
@@ -1192,6 +1209,14 @@ impl SwitchController {
     }
 }
 
+fn parse_poll_wait_ms(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get(POLL_WAIT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 fn local_deadline(
     request_started_ms: u64,
     server_now_ms: u64,
@@ -1209,6 +1234,7 @@ fn local_deadline(
 struct TimedEnvelope<T> {
     envelope: ApiEnvelope<T>,
     request_started_ms: u64,
+    elapsed_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -2804,6 +2830,558 @@ mod tests {
             err,
             SwitchClientError::Http { ref code, .. } if code == "readiness_failed"
         ));
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    async fn spawn_mock_http_server_with_headers<F, Fut>(
+        handler: F,
+    ) -> (Url, CancellationToken, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, Vec<(&'static str, String)>, Value)>
+            + Send
+            + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let server_shutdown = shutdown.clone();
+        let handler = std::sync::Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = server_shutdown.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let request = read_http_request(&mut stream).await;
+                    let request_line = request.lines().next().unwrap_or_default().to_string();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let target = parts.next().unwrap_or_default().to_string();
+                    let (status_code, extra_headers, body) = handler(method, target).await;
+                    let status_text = match status_code {
+                        200 => "OK",
+                        202 => "Accepted",
+                        500 => "Internal Server Error",
+                        _ => "Error",
+                    };
+                    let body = body.to_string();
+                    let mut response = format!(
+                        "HTTP/1.1 {status_code} {status_text}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+                        body.len()
+                    );
+                    for (name, value) in extra_headers {
+                        response.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    response.push_str("\r\n");
+                    response.push_str(&body);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            shutdown,
+            task,
+        )
+    }
+
+    fn parse_wait_ms_query(target: &str) -> Option<u64> {
+        let (_, query) = target.split_once('?')?;
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "wait_ms").then(|| value.parse::<u64>().ok())?
+        })
+    }
+
+    fn enter_envelope_at(
+        server_now_ms: u64,
+        status: &str,
+        lease_expires_at_ms: u64,
+        grant: Option<u64>,
+    ) -> Value {
+        json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "server_now_ms": server_now_ms,
+            "data": {
+                "request_id": "request-1",
+                "target": "left",
+                "request_epoch": 7,
+                "lease": {
+                    "lease_id": "lease-1",
+                    "lease_epoch": 3,
+                    "peer_session_epoch": 22,
+                    "expires_at_ms": lease_expires_at_ms
+                },
+                "status": status,
+                "grant": grant.map(|expires_at_ms| json!({
+                    "grant_epoch": 9,
+                    "expires_at_ms": expires_at_ms
+                })),
+                "reason": null
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn enter_and_poll_completes_with_single_long_poll_get() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        };
+
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let seen_wait_ms = Arc::new(AtomicU64::new(0));
+        let get_count_handler = get_count.clone();
+        let seen_wait_ms_handler = seen_wait_ms.clone();
+
+        let (base_url, shutdown, server) =
+            spawn_mock_http_server_with_headers(move |method, target| {
+                let get_count = get_count_handler.clone();
+                let seen_wait_ms = seen_wait_ms_handler.clone();
+                async move {
+                    match (
+                        method.as_str(),
+                        target.split('?').next().unwrap_or_default(),
+                    ) {
+                        ("POST", "/internal/readiness/left") => (200, vec![], readiness_envelope()),
+                        ("POST", "/enter/left") => {
+                            (202, vec![], enter_envelope("switching", 5_000, None))
+                        }
+                        ("GET", "/enter/request/request-1") => {
+                            get_count.fetch_add(1, Ordering::SeqCst);
+                            let wait_ms = parse_wait_ms_query(&target).unwrap_or(0);
+                            seen_wait_ms.store(wait_ms, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            (
+                                200,
+                                vec![(POLL_WAIT_HEADER, "40".to_string())],
+                                enter_envelope("grant", 5_000, Some(4_000)),
+                            )
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+            })
+            .await;
+
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: base_url,
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Controller,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 1_000,
+            request_timeout_ms: 3_000,
+            poll_interval_ms: 250,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+        })
+        .unwrap();
+
+        let start = Instant::now();
+        let prepared = controller
+            .prepare(&test_context(), test_readiness(), &CancellationToken::new())
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(prepared.grant_epoch, 9);
+        assert_eq!(get_count.load(Ordering::SeqCst), 1);
+        let wait_ms = seen_wait_ms.load(Ordering::SeqCst);
+        assert!(
+            (1..=750).contains(&wait_ms),
+            "expected wait_ms bounded by http_timeout_ms * 3 / 4 (750), got {wait_ms}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(220),
+            "expected no pre-poll poll_interval_ms sleep, took {elapsed:?}"
+        );
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn enter_and_poll_falls_back_to_poll_interval_against_immediate_202_server() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let get_count_handler = get_count.clone();
+
+        let (base_url, shutdown, server) =
+            spawn_mock_http_server_with_headers(move |method, target| {
+                let get_count = get_count_handler.clone();
+                async move {
+                    match (
+                        method.as_str(),
+                        target.split('?').next().unwrap_or_default(),
+                    ) {
+                        ("POST", "/internal/readiness/left") => (200, vec![], readiness_envelope()),
+                        ("POST", "/enter/left") => {
+                            (202, vec![], enter_envelope("switching", 5_000, None))
+                        }
+                        ("GET", "/enter/request/request-1") => {
+                            let attempt = get_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            if attempt < 3 {
+                                (202, vec![], enter_envelope("switching", 5_000, None))
+                            } else {
+                                (200, vec![], enter_envelope("grant", 5_000, Some(4_000)))
+                            }
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+            })
+            .await;
+
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: base_url,
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Controller,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 1_000,
+            request_timeout_ms: 2_000,
+            poll_interval_ms: 60,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+        })
+        .unwrap();
+
+        let start = Instant::now();
+        controller
+            .prepare(&test_context(), test_readiness(), &CancellationToken::new())
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "expected fallback sleep between immediate 202 polls, took {elapsed:?}"
+        );
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn enter_and_poll_cancellation_aborts_long_poll_immediately() {
+        let (base_url, shutdown, server) =
+            spawn_mock_http_server_with_headers(move |method, target| async move {
+                match (
+                    method.as_str(),
+                    target.split('?').next().unwrap_or_default(),
+                ) {
+                    ("POST", "/internal/readiness/left") => (200, vec![], readiness_envelope()),
+                    ("POST", "/enter/left") => {
+                        (202, vec![], enter_envelope("switching", 5_000, None))
+                    }
+                    ("GET", "/enter/request/request-1") => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        (200, vec![], enter_envelope("grant", 5_000, Some(4_000)))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            })
+            .await;
+
+        let controller = test_controller(base_url);
+        let cancellation = CancellationToken::new();
+        let trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            trigger.cancel();
+        });
+
+        let start = Instant::now();
+        let err = controller
+            .prepare(&test_context(), test_readiness(), &cancellation)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SwitchClientError::Cancelled));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "expected prompt cancellation during long-poll wait"
+        );
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn long_poll_adjusts_local_deadline_with_clamped_poll_wait_header() {
+        // Case 1: Accurate x-poll-wait-ms keeps a short grant TTL valid after waiting.
+        let (base_url, shutdown, server) =
+            spawn_mock_http_server_with_headers(move |method, target| async move {
+                match (
+                    method.as_str(),
+                    target.split('?').next().unwrap_or_default(),
+                ) {
+                    ("POST", "/internal/readiness/left") => (200, vec![], readiness_envelope()),
+                    ("POST", "/enter/left") => (
+                        202,
+                        vec![],
+                        enter_envelope_at(2_000, "switching", 5_000, None),
+                    ),
+                    ("GET", "/enter/request/request-1") => {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        (
+                            200,
+                            vec![(POLL_WAIT_HEADER, "120".to_string())],
+                            enter_envelope_at(2_120, "grant", 5_120, Some(2_370)),
+                        )
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            })
+            .await;
+
+        let controller = test_controller(base_url);
+        let prepared = controller
+            .prepare(&test_context(), test_readiness(), &CancellationToken::new())
+            .await
+            .unwrap();
+        let after_ms = controller.now_ms();
+        assert!(
+            prepared.grant_expires_at_ms > after_ms + 150,
+            "expected grant deadline adjusted for 120ms wait: grant_expires_at_ms={}, after_ms={after_ms}",
+            prepared.grant_expires_at_ms
+        );
+        assert!(
+            prepared.grant_expires_at_ms <= after_ms + 250,
+            "expected conservative grant deadline <= after_ms + 250: grant_expires_at_ms={}, after_ms={after_ms}",
+            prepared.grant_expires_at_ms
+        );
+        shutdown.cancel();
+        let _ = server.await;
+
+        // Case 2: Overstated x-poll-wait-ms is clamped to locally measured request duration.
+        let (base_url, shutdown, server) =
+            spawn_mock_http_server_with_headers(move |method, target| async move {
+                match (
+                    method.as_str(),
+                    target.split('?').next().unwrap_or_default(),
+                ) {
+                    ("POST", "/internal/readiness/left") => (200, vec![], readiness_envelope()),
+                    ("POST", "/enter/left") => (
+                        202,
+                        vec![],
+                        enter_envelope_at(2_000, "switching", 5_000, None),
+                    ),
+                    ("GET", "/enter/request/request-1") => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        (
+                            200,
+                            vec![(POLL_WAIT_HEADER, "999999".to_string())],
+                            enter_envelope_at(2_020, "grant", 5_020, Some(2_270)),
+                        )
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            })
+            .await;
+
+        let controller = test_controller(base_url);
+        let prepared = controller
+            .prepare(&test_context(), test_readiness(), &CancellationToken::new())
+            .await
+            .unwrap();
+        let after_ms = controller.now_ms();
+        assert!(
+            prepared.grant_expires_at_ms <= after_ms + 250,
+            "expected overstated x-poll-wait-ms to be clamped: grant_expires_at_ms={}, after_ms={after_ms}",
+            prepared.grant_expires_at_ms
+        );
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn long_poll_benchmark_reduces_requests_and_latency_vs_fixed_interval_polling() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let switch_delay = Duration::from_millis(260);
+        let poll_interval_ms = 120u64;
+        let switch_started_at = Arc::new(Mutex::new(None::<Instant>));
+        let get_count = Arc::new(AtomicUsize::new(0));
+
+        let started_handler = switch_started_at.clone();
+        let get_count_handler = get_count.clone();
+
+        let (base_url, shutdown, server) =
+            spawn_mock_http_server_with_headers(move |method, target| {
+                let started = started_handler.clone();
+                let get_count = get_count_handler.clone();
+                async move {
+                    match (
+                        method.as_str(),
+                        target.split('?').next().unwrap_or_default(),
+                    ) {
+                        ("POST", "/internal/readiness/left") => (200, vec![], readiness_envelope()),
+                        ("POST", "/enter/left") => {
+                            *started.lock().unwrap() = Some(Instant::now());
+                            (202, vec![], enter_envelope("switching", 5_000, None))
+                        }
+                        ("GET", "/enter/request/request-1") => {
+                            get_count.fetch_add(1, Ordering::SeqCst);
+                            let wait_ms = parse_wait_ms_query(&target).unwrap_or(0);
+                            let switch_start = started.lock().unwrap().unwrap();
+                            let remaining = switch_delay.saturating_sub(switch_start.elapsed());
+                            if wait_ms > 0 && !remaining.is_zero() {
+                                let wait_for = remaining.min(Duration::from_millis(wait_ms));
+                                let wait_start = Instant::now();
+                                tokio::time::sleep(wait_for).await;
+                                let waited_ms = wait_start.elapsed().as_millis();
+                                if switch_start.elapsed() >= switch_delay {
+                                    (
+                                        200,
+                                        vec![(POLL_WAIT_HEADER, waited_ms.to_string())],
+                                        enter_envelope("grant", 5_000, Some(4_000)),
+                                    )
+                                } else {
+                                    (
+                                        202,
+                                        vec![(POLL_WAIT_HEADER, waited_ms.to_string())],
+                                        enter_envelope("switching", 5_000, None),
+                                    )
+                                }
+                            } else if switch_start.elapsed() >= switch_delay {
+                                (200, vec![], enter_envelope("grant", 5_000, Some(4_000)))
+                            } else {
+                                (202, vec![], enter_envelope("switching", 5_000, None))
+                            }
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+            })
+            .await;
+
+        let controller = SwitchController::new(SwitchControllerConfig {
+            url: base_url,
+            token: "test-token".to_string(),
+            local_host: SwitchHost::Controller,
+            server_host: SwitchHost::Controller,
+            http_timeout_ms: 2_000,
+            request_timeout_ms: 5_000,
+            poll_interval_ms,
+            edge_double_tap_ms: 500,
+            lease_ttl_ms: 5_000,
+            renew_interval_ms: 1_000,
+        })
+        .unwrap();
+        let context = test_context();
+        let readiness = test_readiness();
+        let cancellation = CancellationToken::new();
+
+        // Warm up loopback HTTP client and Tokio runtime.
+        controller
+            .publish_readiness(context.target, readiness, &cancellation)
+            .await
+            .unwrap();
+
+        // Baseline: previous fixed-interval polling loop (sleep poll_interval_ms before each GET without wait_ms).
+        get_count.store(0, Ordering::SeqCst);
+        let baseline_start = Instant::now();
+        controller
+            .publish_readiness(context.target, readiness, &cancellation)
+            .await
+            .unwrap();
+        let create_body = CreateEnterRequest {
+            client_id: controller.config.local_host.to_string(),
+            request_id: context.lease.request_id.clone(),
+            lease_id: context.lease.lease_id.clone(),
+            lease_epoch: context.lease.lease_epoch,
+            peer_session_epoch: context.lease.peer_session_epoch,
+            lease_ttl_ms: controller.config.lease_ttl_ms,
+        };
+        let mut baseline_res = controller
+            .request_enter(
+                controller
+                    .http
+                    .post(
+                        controller
+                            .endpoint(["enter", &context.target.to_string()])
+                            .unwrap(),
+                    )
+                    .bearer_auth(&controller.config.token)
+                    .json(&create_body),
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        while matches!(
+            baseline_res.envelope.data.status,
+            RemoteRequestStatus::Waking | RemoteRequestStatus::Switching
+        ) {
+            tokio::time::sleep(Duration::from_millis(poll_interval_ms)).await;
+            baseline_res = controller
+                .request_enter(
+                    controller
+                        .http
+                        .get(
+                            controller
+                                .endpoint(["enter", "request", &context.lease.request_id])
+                                .unwrap(),
+                        )
+                        .bearer_auth(&controller.config.token),
+                    &cancellation,
+                )
+                .await
+                .unwrap();
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        let baseline_gets = get_count.load(Ordering::SeqCst);
+
+        // Patched: long-polling via controller.prepare.
+        get_count.store(0, Ordering::SeqCst);
+        let long_poll_start = Instant::now();
+        controller
+            .prepare(&context, readiness, &cancellation)
+            .await
+            .unwrap();
+        let long_poll_elapsed = long_poll_start.elapsed();
+        let long_poll_gets = get_count.load(Ordering::SeqCst);
+
+        eprintln!(
+            "enter status long-poll benchmark (switch_delay={switch_delay:?}, poll_interval_ms={poll_interval_ms}): \
+             baseline={{gets={baseline_gets}, elapsed={baseline_elapsed:?}}}, \
+             long_poll={{gets={long_poll_gets}, elapsed={long_poll_elapsed:?}}}"
+        );
+
+        assert_eq!(long_poll_gets, 1);
+        assert!(
+            baseline_gets >= 3,
+            "expected fixed-interval baseline to require >= 3 GETs, got {baseline_gets}"
+        );
+        assert!(
+            long_poll_gets < baseline_gets,
+            "expected fewer GET requests with long-polling: long_poll={long_poll_gets}, baseline={baseline_gets}"
+        );
+        assert!(
+            long_poll_elapsed < baseline_elapsed,
+            "expected lower completion latency with long-polling: long_poll={long_poll_elapsed:?}, baseline={baseline_elapsed:?}"
+        );
+        assert!(
+            long_poll_elapsed.as_millis() * 100 <= baseline_elapsed.as_millis() * 90,
+            "expected long-poll latency <= 90% of fixed-interval baseline: long_poll={long_poll_elapsed:?}, baseline={baseline_elapsed:?}"
+        );
 
         shutdown.cancel();
         let _ = server.await;

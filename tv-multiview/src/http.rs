@@ -8,19 +8,24 @@ use crate::{
     protocol::{Event, ProtocolError},
 };
 use axum::{
-    extract::{rejection::JsonRejection, Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Path, Query, Request, State,
+    },
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, str::FromStr, sync::Arc};
+use std::{collections::BTreeMap, str::FromStr, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 const PROTOCOL_VERSION: u16 = 3;
 const AUTHORIZATION: &str = "authorization";
+const MAX_POLL_WAIT_MS: u64 = 30_000;
+const POLL_WAIT_HEADER: HeaderName = HeaderName::from_static("x-poll-wait-ms");
 
 #[derive(Clone)]
 struct AppState {
@@ -343,14 +348,53 @@ async fn poll_enter(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(request_id): Path<String>,
+    query: Result<Query<PollEnterQuery>, QueryRejection>,
 ) -> Response {
     if let Err(error) = authorize(&headers, &state.controller_token) {
         return error.into_response();
     }
-    request_response(
-        &state.snapshot_rx.borrow(),
-        &request_id,
-        state.coordinator.now_ms(),
+    let query = match query_params(query) {
+        Ok(query) => query,
+        Err(error) => return error.into_response(),
+    };
+    let mut snapshot_rx = state.snapshot_rx.clone();
+    let mut snapshot = snapshot_rx.borrow_and_update().clone();
+    let wait_ms = query.wait_ms.unwrap_or(0).min(MAX_POLL_WAIT_MS);
+    if wait_ms == 0 || !is_pending_request(&snapshot, &request_id) {
+        return request_response(&snapshot, &request_id, state.coordinator.now_ms());
+    }
+
+    let wait_started_ms = state.coordinator.now_ms();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        match tokio::time::timeout_at(deadline, snapshot_rx.changed()).await {
+            Ok(Ok(())) => {
+                snapshot = snapshot_rx.borrow_and_update().clone();
+                if !is_pending_request(&snapshot, &request_id) {
+                    break;
+                }
+            }
+            Ok(Err(_)) => return coordinator_error(CoordinatorError::Closed),
+            Err(_) => {
+                snapshot = snapshot_rx.borrow_and_update().clone();
+                break;
+            }
+        }
+    }
+
+    let server_now_ms = state.coordinator.now_ms();
+    let waited_ms = server_now_ms.saturating_sub(wait_started_ms);
+    let mut response = request_response(&snapshot, &request_id, server_now_ms);
+    response
+        .headers_mut()
+        .insert(POLL_WAIT_HEADER, HeaderValue::from(waited_ms));
+    response
+}
+
+fn is_pending_request(state: &ProtocolState, request_id: &str) -> bool {
+    matches!(
+        state.request(request_id).map(|request| request.status),
+        Some(RequestStatus::Waking | RequestStatus::Switching)
     )
 }
 
@@ -672,6 +716,16 @@ fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiFailure> {
     })
 }
 
+fn query_params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiFailure> {
+    query
+        .map(|Query(query)| query)
+        .map_err(|rejection| ApiFailure {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_query",
+            message: rejection.body_text(),
+        })
+}
+
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -693,6 +747,11 @@ fn api_error(status: StatusCode, code: &'static str, message: impl Into<String>)
         }),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PollEnterQuery {
+    wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1532,5 +1591,263 @@ mod tests {
             expected_fence.generation
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn poll_enter_without_wait_ms_or_zero_returns_immediately() {
+        let (app, _, _effects) = ready_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                authenticated(Request::builder().method("POST").uri("/enter/right"))
+                    .header("content-type", "application/json")
+                    .body(create_body("request-1", "lease-1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+
+        for uri in [
+            "/enter/request/request-1",
+            "/enter/request/request-1?wait_ms=0",
+        ] {
+            let start = tokio::time::Instant::now();
+            let polled = app
+                .clone()
+                .oneshot(
+                    authenticated(Request::builder().uri(uri))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(start.elapsed() < Duration::from_millis(100));
+            assert_eq!(polled.status(), StatusCode::ACCEPTED);
+            assert!(polled.headers().get(POLL_WAIT_HEADER).is_none());
+            assert_eq!(body_json(polled).await["data"]["status"], "switching");
+        }
+
+        let start = tokio::time::Instant::now();
+        let missing = app
+            .oneshot(
+                authenticated(Request::builder().uri("/enter/request/missing?wait_ms=5000"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert!(missing.headers().get(POLL_WAIT_HEADER).is_none());
+    }
+
+    #[tokio::test]
+    async fn poll_enter_long_poll_wakes_immediately_on_snapshot_update() {
+        let (app, handle, _effects) = ready_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                authenticated(Request::builder().method("POST").uri("/enter/right"))
+                    .header("content-type", "application/json")
+                    .body(create_body("request-1", "lease-1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+
+        let poll_app = app.clone();
+        let start = tokio::time::Instant::now();
+        let poll_task = tokio::spawn(async move {
+            poll_app
+                .oneshot(
+                    authenticated(Request::builder().uri("/enter/request/request-1?wait_ms=5000"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let switch_epoch = handle.snapshot().switch_epoch;
+        handle
+            .apply(Event::CommandAcknowledged {
+                switch_epoch,
+                target: Host::Right,
+            })
+            .await
+            .unwrap();
+        handle
+            .apply(Event::Observation {
+                switch_epoch,
+                mode: TvMode::Fullscreen,
+                input: Some(Host::Right),
+                signals: BTreeMap::from([
+                    (Host::Controller, true),
+                    (Host::Right, true),
+                    (Host::Left, false),
+                ]),
+            })
+            .await
+            .unwrap();
+
+        let response = poll_task.await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "expected immediate wake on snapshot update, took {elapsed:?}"
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let waited_ms: u64 = response
+            .headers()
+            .get(POLL_WAIT_HEADER)
+            .expect("x-poll-wait-ms header missing")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(waited_ms < 1_000);
+        let body = body_json(response).await;
+        assert_eq!(body["data"]["status"], "grant");
+    }
+
+    #[tokio::test]
+    async fn poll_enter_long_poll_timeout_returns_accepted() {
+        let (app, _, _effects) = ready_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                authenticated(Request::builder().method("POST").uri("/enter/right"))
+                    .header("content-type", "application/json")
+                    .body(create_body("request-1", "lease-1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+
+        let start = tokio::time::Instant::now();
+        let response = app
+            .oneshot(
+                authenticated(Request::builder().uri("/enter/request/request-1?wait_ms=50"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "expected long-poll to wait until timeout, took {elapsed:?}"
+        );
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let waited_ms: u64 = response
+            .headers()
+            .get(POLL_WAIT_HEADER)
+            .expect("x-poll-wait-ms header missing")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            waited_ms >= 40,
+            "expected x-poll-wait-ms >= 40, got {waited_ms}"
+        );
+        assert_eq!(body_json(response).await["data"]["status"], "switching");
+    }
+
+    #[tokio::test]
+    async fn poll_enter_rejects_malformed_wait_ms_query() {
+        let (app, _, _effects) = ready_app().await;
+        for uri in [
+            "/enter/request/request-1?wait_ms=not-a-number",
+            "/enter/request/request-1?wait_ms=-1",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    authenticated(Request::builder().uri(uri))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(body_json(response).await["code"], "invalid_query");
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_enter_returns_coordinator_closed_when_channel_closes_during_wait() {
+        let (handle, _effects, task) =
+            coordinator::spawn(ProtocolState::new(Host::Controller, 32), TIMING, 8, 4);
+        let fence = handle.snapshot().native_capture_fence.clone();
+        handle
+            .apply_safety(Event::NativeCaptureReleased { fence })
+            .await
+            .unwrap();
+        handle
+            .apply_safety(Event::TransportSynchronized {
+                mode: TvMode::Fullscreen,
+                input: Some(Host::Controller),
+                signals: BTreeMap::from([
+                    (Host::Controller, true),
+                    (Host::Right, false),
+                    (Host::Left, false),
+                ]),
+            })
+            .await
+            .unwrap();
+        handle
+            .apply_safety(Event::PeerReadinessUpdated {
+                host: Host::Right,
+                readiness: PeerReadiness {
+                    online: true,
+                    keyboard_ready: true,
+                    pointer_ready: true,
+                    session_epoch: 9,
+                    observed_at_ms: handle.now_ms(),
+                },
+            })
+            .await
+            .unwrap();
+        let app = router(
+            handle,
+            "test-token".to_string(),
+            500,
+            RuntimeMetrics::default(),
+        );
+
+        let created = app
+            .clone()
+            .oneshot(
+                authenticated(Request::builder().method("POST").uri("/enter/right"))
+                    .header("content-type", "application/json")
+                    .body(create_body("request-1", "lease-1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+
+        let poll_task = tokio::spawn(async move {
+            app.oneshot(
+                authenticated(Request::builder().uri("/enter/request/request-1?wait_ms=5000"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+
+        let response = poll_task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["code"], "coordinator_closed");
     }
 }
