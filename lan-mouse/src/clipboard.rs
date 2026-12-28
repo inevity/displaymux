@@ -1466,24 +1466,19 @@ impl RuntimeCore {
             }
             return;
         }
+        let handoff_id = payload.handoff.handoff_id;
         let target_host = payload.handoff.target_token.owner_host_id.clone();
         let target_session = payload.handoff.target_process_session_id;
         let Some((peer, outbound)) = self.network_peers.get(&target_host) else {
-            self.skip(
-                payload.handoff.handoff_id,
-                ClipboardReason::ChannelUnavailable,
-            );
+            self.skip(handoff_id, ClipboardReason::ChannelUnavailable);
             return;
         };
         if peer.process_session_id != target_session
             || outbound
-                .try_send_payload(WireMessage::SnapshotDeliver(payload.clone()))
+                .try_send_payload(WireMessage::SnapshotDeliver(payload))
                 .is_err()
         {
-            self.skip(
-                payload.handoff.handoff_id,
-                ClipboardReason::ChannelUnavailable,
-            );
+            self.skip(handoff_id, ClipboardReason::ChannelUnavailable);
         }
     }
 
