@@ -184,6 +184,29 @@
                           </object>
                         </child>
                         <child>
+                          <object class="AdwPreferencesRow" id="port_error_row">
+                            <property name="activatable">false</property>
+                            <property name="selectable">false</property>
+                            <property name="focusable">false</property>
+                            <property name="visible">false</property>
+                            <property name="child">
+                              <object class="GtkLabel" id="port_error_label">
+                                <property name="visible">false</property>
+                                <property name="xalign">0</property>
+                                <property name="wrap">true</property>
+                                <property name="margin-top">6</property>
+                                <property name="margin-bottom">6</property>
+                                <property name="margin-start">12</property>
+                                <property name="margin-end">12</property>
+                                <style>
+                                  <class name="error"/>
+                                  <class name="caption"/>
+                                </style>
+                              </object>
+                            </property>
+                          </object>
+                        </child>
+                        <child>
                           <object class="AdwActionRow" id="fingerprint_row">
                             <property name="title">certificate fingerprint</property>
                             <property name="icon-name">auth-fingerprint-symbolic</property>

@@ -5,11 +5,11 @@ use adw::{ActionRow, ComboRow, prelude::*};
 use glib::{Binding, subclass::InitializingObject};
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
-use gtk::{Button, CompositeTemplate, Entry, Switch, glib};
+use gtk::{Button, CompositeTemplate, Entry, Label, Switch, glib};
 use lan_mouse_ipc::Position;
 use std::sync::OnceLock;
 
-use crate::client_object::ClientObject;
+use crate::{client_object::ClientObject, validation};
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/de/feschber/LanMouse/client_row.ui")]
@@ -22,6 +22,8 @@ pub struct ClientRow {
     pub hostname: TemplateChild<gtk::Entry>,
     #[template_child]
     pub port: TemplateChild<gtk::Entry>,
+    #[template_child]
+    pub port_error_label: TemplateChild<Label>,
     #[template_child]
     pub position: TemplateChild<ComboRow>,
     #[template_child]
@@ -146,9 +148,15 @@ impl ClientRow {
     }
 
     fn handle_port_changed(&self, port_entry: &Entry) {
-        if let Ok(port) = port_entry.text().parse::<u16>() {
-            self.obj()
-                .emit_by_name::<()>("request-port-change", &[&(port as u32)]);
+        match validation::validate_port(port_entry.text().as_str()) {
+            Ok(port) => {
+                validation::set_validation_error(port_entry, &self.port_error_label, None);
+                self.obj()
+                    .emit_by_name::<()>("request-port-change", &[&(port as u32)]);
+            }
+            Err(msg) => {
+                validation::set_validation_error(port_entry, &self.port_error_label, Some(msg));
+            }
         }
     }
 
@@ -188,6 +196,7 @@ impl ClientRow {
             .set_port(port as u32);
         self.port.unblock_signal(handler);
         self.port.set_position(position);
+        validation::set_validation_error(&*self.port, &self.port_error_label, None);
     }
 
     pub(super) fn set_pos(&self, pos: Position) {

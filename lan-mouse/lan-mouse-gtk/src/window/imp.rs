@@ -8,7 +8,7 @@ use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, gli
 
 use lan_mouse_ipc::{DEFAULT_PORT, FrontendRequestWriter};
 
-use crate::authorization_window::AuthorizationWindow;
+use crate::{authorization_window::AuthorizationWindow, validation};
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/de/feschber/LanMouse/window.ui")]
@@ -27,6 +27,8 @@ pub struct Window {
     pub client_placeholder: TemplateChild<ActionRow>,
     #[template_child]
     pub port_entry: TemplateChild<Entry>,
+    #[template_child]
+    pub port_error_label: TemplateChild<Label>,
     #[template_child]
     pub hostname_copy_icon: TemplateChild<Image>,
     #[template_child]
@@ -121,9 +123,19 @@ impl Window {
     }
 
     #[template_callback]
-    fn handle_port_changed(&self, _entry: &Entry) {
+    fn handle_port_changed(&self, entry: &Entry) {
         self.port_edit_apply.set_visible(true);
         self.port_edit_cancel.set_visible(true);
+        match validation::validate_port(entry.text().as_str()) {
+            Ok(_) => {
+                self.set_port_validation_error(None);
+                self.port_edit_apply.set_sensitive(true);
+            }
+            Err(msg) => {
+                self.set_port_validation_error(Some(msg));
+                self.port_edit_apply.set_sensitive(false);
+            }
+        }
     }
 
     #[template_callback]
@@ -134,10 +146,7 @@ impl Window {
     #[template_callback]
     fn handle_port_edit_cancel(&self) {
         log::debug!("cancel port edit");
-        self.port_entry
-            .set_text(self.port.get().to_string().as_str());
-        self.port_edit_apply.set_visible(false);
-        self.port_edit_cancel.set_visible(false);
+        self.set_port(self.port.get());
     }
 
     #[template_callback]
@@ -176,6 +185,10 @@ impl Window {
         self.obj().open_fingerprint_dialog(None);
     }
 
+    pub fn set_port_validation_error(&self, error: Option<&str>) {
+        validation::set_validation_error(&*self.port_entry, &self.port_error_label, error);
+    }
+
     pub fn set_port(&self, port: u16) {
         self.port.set(port);
         if port == DEFAULT_PORT {
@@ -185,6 +198,8 @@ impl Window {
         }
         self.port_edit_apply.set_visible(false);
         self.port_edit_cancel.set_visible(false);
+        self.port_edit_apply.set_sensitive(true);
+        self.set_port_validation_error(None);
     }
 }
 
