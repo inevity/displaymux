@@ -1,13 +1,18 @@
 use crate::config::SwitchControllerConfig;
+use displaymux_contract::{
+    ApiEnvelope, ApiError, CancelRequest, CommitRequest, CreateEnterRequest, EnterRequestDto,
+    ManualRecoveryResponse, NativeCaptureFenceDto, NativeCaptureStatus, PROTOCOL_VERSION,
+    ReadinessRequest, ReadinessResponse, RenewRequest, RenewResponse, RequestStatusDto,
+    denial_reasons, routes,
+};
 use futures::StreamExt;
 use lan_mouse_ipc::{ClientHandle, SwitchHost};
 use reqwest::{Client, Response, StatusCode, Url};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-const PROTOCOL_VERSION: u16 = 3;
 // Controller responses contain one state record. Capping them prevents a
 // broken or unauthenticated endpoint from turning control traffic into an
 // unbounded allocation.
@@ -549,11 +554,18 @@ pub(crate) enum SwitchClientError {
     StaleIdentity,
     #[error("controller denied request: {status}: {reason}")]
     Denied { status: String, reason: String },
-    #[error("controller returned HTTP {status}: {code}: {message}")]
+    #[error(
+        "controller returned HTTP {status}: {code}: {message}{}",
+        active_request_id
+            .as_deref()
+            .map(|id| format!(" (active_request_id={id})"))
+            .unwrap_or_default()
+    )]
     Http {
         status: StatusCode,
         code: String,
         message: String,
+        active_request_id: Option<String>,
     },
     #[error("controller URL cannot accept path segments")]
     InvalidBaseUrl,
@@ -590,28 +602,28 @@ impl SwitchClientError {
 
 fn controller_denial_notification(status: &str, reason: &str) -> (&'static str, String) {
     let (code, detail) = match reason {
-        "target_signal_absent" => (
-            "target_signal_absent",
+        denial_reasons::TARGET_SIGNAL_ABSENT => (
+            denial_reasons::TARGET_SIGNAL_ABSENT,
             "The TV selected the target input, but did not detect an active HDMI signal before verification timed out",
         ),
-        "target_signal_stale" => (
-            "target_signal_stale",
+        denial_reasons::TARGET_SIGNAL_STALE => (
+            denial_reasons::TARGET_SIGNAL_STALE,
             "The TV returned HDMI signal state from an older switch attempt, so ownership was not transferred",
         ),
-        "target_signal_not_observed" => (
-            "target_signal_not_observed",
+        denial_reasons::TARGET_SIGNAL_NOT_OBSERVED => (
+            denial_reasons::TARGET_SIGNAL_NOT_OBSERVED,
             "The TV did not return HDMI signal state for the target input before verification timed out",
         ),
-        "target_input_not_observed" => (
-            "target_input_not_observed",
+        denial_reasons::TARGET_INPUT_NOT_OBSERVED => (
+            denial_reasons::TARGET_INPUT_NOT_OBSERVED,
             "The TV did not confirm that it reached the target input before verification timed out",
         ),
-        "target_not_fullscreen" => (
-            "target_not_fullscreen",
+        denial_reasons::TARGET_NOT_FULLSCREEN => (
+            denial_reasons::TARGET_NOT_FULLSCREEN,
             "The TV did not confirm fullscreen mode before verification timed out",
         ),
-        "target_verification_timeout" | "observation_timeout" => (
-            "target_verification_timeout",
+        denial_reasons::TARGET_VERIFICATION_TIMEOUT | denial_reasons::OBSERVATION_TIMEOUT => (
+            denial_reasons::TARGET_VERIFICATION_TIMEOUT,
             "The TV did not confirm fullscreen mode, the target input, and an active HDMI signal before verification timed out",
         ),
         _ => {
@@ -699,7 +711,7 @@ impl SwitchController {
         let response = self
             .send(
                 self.http
-                    .get(self.endpoint(["internal", "capture"])?)
+                    .get(self.endpoint(routes::INTERNAL_CAPTURE_SEGMENTS)?)
                     .bearer_auth(&self.config.token),
                 cancellation,
             )
@@ -724,13 +736,13 @@ impl SwitchController {
 
     async fn report_local_capture_released(
         &self,
-        fence: &NativeCaptureFence,
+        fence: &NativeCaptureFenceDto,
         cancellation: &CancellationToken,
     ) -> Result<(), SwitchClientError> {
         let response = self
             .send(
                 self.http
-                    .post(self.endpoint(["internal", "capture", "released"])?)
+                    .post(self.endpoint(routes::INTERNAL_CAPTURE_RELEASED_SEGMENTS)?)
                     .bearer_auth(&self.config.token)
                     .json(fence),
                 cancellation,
@@ -801,7 +813,7 @@ impl SwitchController {
         let mut result = self
             .request_enter(
                 self.http
-                    .post(self.endpoint(["enter", &context.target.to_string()])?)
+                    .post(self.endpoint(routes::enter_segments(context.target))?)
                     .bearer_auth(&self.config.token)
                     .json(&body),
                 cancellation,
@@ -811,7 +823,7 @@ impl SwitchController {
         loop {
             self.validate_request(context, &result.envelope.data)?;
             match result.envelope.data.status {
-                RemoteRequestStatus::Grant => {
+                RequestStatusDto::Grant => {
                     let grant = result
                         .envelope
                         .data
@@ -833,7 +845,7 @@ impl SwitchController {
                         )?,
                     });
                 }
-                RemoteRequestStatus::Waking | RemoteRequestStatus::Switching => {}
+                RequestStatusDto::Waking | RequestStatusDto::Switching => {}
                 status => {
                     return Err(SwitchClientError::Denied {
                         status: status.as_str().to_string(),
@@ -865,7 +877,9 @@ impl SwitchController {
             result = self
                 .request_enter(
                     self.http
-                        .get(self.endpoint(["enter", "request", &context.lease.request_id])?)
+                        .get(self.endpoint(routes::enter_request_segments(
+                            &context.lease.request_id,
+                        ))?)
                         .bearer_auth(&self.config.token),
                     cancellation,
                 )
@@ -888,19 +902,16 @@ impl SwitchController {
         let result = self
             .request_enter(
                 self.http
-                    .post(self.endpoint([
-                        "enter",
-                        "request",
+                    .post(self.endpoint(routes::enter_request_commit_segments(
                         &context.lease.request_id,
-                        "commit",
-                    ])?)
+                    ))?)
                     .bearer_auth(&self.config.token)
                     .json(&body),
                 cancellation,
             )
             .await?;
         self.validate_request(context, &result.envelope.data)?;
-        if result.envelope.data.status != RemoteRequestStatus::Committed {
+        if result.envelope.data.status != RequestStatusDto::Committed {
             return Err(SwitchClientError::Denied {
                 status: result.envelope.data.status.as_str().to_string(),
                 reason: result
@@ -931,13 +942,9 @@ impl SwitchController {
         let response = self
             .send(
                 self.http
-                    .post(self.endpoint([
-                        "internal",
-                        "enter",
-                        "request",
+                    .post(self.endpoint(routes::internal_enter_request_renew_segments(
                         &context.lease.request_id,
-                        "renew",
-                    ])?)
+                    ))?)
                     .bearer_auth(&self.config.token)
                     .json(&body),
                 cancellation,
@@ -946,7 +953,7 @@ impl SwitchController {
         let envelope: ApiEnvelope<RenewResponse> = self.decode(response, cancellation).await?;
         if !envelope.data.renewed {
             return Err(SwitchClientError::Denied {
-                status: envelope.data.phase,
+                status: envelope.data.phase.as_str().to_string(),
                 reason: "lease renewal was rejected".to_string(),
             });
         }
@@ -969,19 +976,17 @@ impl SwitchController {
         let response = self
             .send(
                 self.http
-                    .post(self.endpoint([
-                        "internal",
-                        "enter",
-                        "request",
+                    .post(self.endpoint(routes::internal_enter_request_cancel_segments(
                         &context.lease.request_id,
-                        "cancel",
-                    ])?)
+                    ))?)
                     .bearer_auth(&self.config.token)
-                    .json(&CancelRequest { reason }),
+                    .json(&CancelRequest {
+                        reason: reason.to_string(),
+                    }),
                 cancellation,
             )
             .await?;
-        let _: ApiEnvelope<RemoteEnterRequest> = self.decode(response, cancellation).await?;
+        let _: ApiEnvelope<EnterRequestDto> = self.decode(response, cancellation).await?;
         Ok(())
     }
 
@@ -1046,7 +1051,7 @@ impl SwitchController {
         let response = self
             .send(
                 self.http
-                    .post(self.endpoint(["internal", "readiness", &host.to_string()])?)
+                    .post(self.endpoint(routes::internal_readiness_segments(host))?)
                     .bearer_auth(&self.config.token)
                     .json(&ReadinessRequest::from(readiness)),
                 cancellation,
@@ -1072,7 +1077,7 @@ impl SwitchController {
         let response = self
             .send(
                 self.http
-                    .post(self.endpoint(["internal", "manual-recovery", &target.to_string()])?)
+                    .post(self.endpoint(routes::internal_manual_recovery_segments(target))?)
                     .bearer_auth(&self.config.token),
                 cancellation,
             )
@@ -1100,7 +1105,7 @@ impl SwitchController {
         &self,
         request: reqwest::RequestBuilder,
         cancellation: &CancellationToken,
-    ) -> Result<TimedEnvelope<RemoteEnterRequest>, SwitchClientError> {
+    ) -> Result<TimedEnvelope<EnterRequestDto>, SwitchClientError> {
         let request_started_ms = self.now_ms();
         let response = self.send(request, cancellation).await?;
         let envelope = self.decode(response, cancellation).await?;
@@ -1159,6 +1164,7 @@ impl SwitchController {
                 status,
                 code: error.code,
                 message: error.message,
+                active_request_id: error.active_request_id,
             });
         }
         if !status.is_success() {
@@ -1166,6 +1172,7 @@ impl SwitchController {
                 status,
                 code: "invalid_error_response".to_string(),
                 message: "controller returned an unparseable error body".to_string(),
+                active_request_id: None,
             });
         }
         match serde_json::from_slice::<ApiEnvelope<T>>(&body) {
@@ -1177,7 +1184,7 @@ impl SwitchController {
     fn validate_request(
         &self,
         context: &GateContext,
-        request: &RemoteEnterRequest,
+        request: &EnterRequestDto,
     ) -> Result<(), SwitchClientError> {
         if request.request_id != context.lease.request_id
             || request.target != context.target
@@ -1211,70 +1218,6 @@ struct TimedEnvelope<T> {
     request_started_ms: u64,
 }
 
-#[derive(Deserialize)]
-struct ApiEnvelope<T> {
-    protocol_version: u16,
-    server_now_ms: u64,
-    data: T,
-}
-
-#[derive(Deserialize)]
-struct ApiError {
-    protocol_version: u16,
-    code: String,
-    message: String,
-}
-
-#[derive(Serialize)]
-struct CreateEnterRequest {
-    client_id: String,
-    request_id: String,
-    lease_id: String,
-    lease_epoch: u64,
-    peer_session_epoch: u64,
-    lease_ttl_ms: u64,
-}
-
-#[derive(Serialize)]
-struct CommitRequest {
-    request_epoch: u64,
-    grant_epoch: u64,
-    lease_id: String,
-    lease_epoch: u64,
-}
-
-#[derive(Serialize)]
-struct RenewRequest {
-    lease_id: String,
-    lease_epoch: u64,
-    peer_session_epoch: u64,
-}
-
-#[derive(Serialize)]
-struct CancelRequest<'a> {
-    reason: &'a str,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-struct NativeCaptureFence {
-    session_id: String,
-    generation: u64,
-}
-
-#[derive(Deserialize)]
-struct NativeCaptureStatus {
-    fence: NativeCaptureFence,
-    local: bool,
-}
-
-#[derive(Serialize)]
-struct ReadinessRequest {
-    online: bool,
-    keyboard_ready: bool,
-    pointer_ready: bool,
-    session_epoch: u64,
-}
-
 impl From<PeerBundleReadiness> for ReadinessRequest {
     fn from(readiness: PeerBundleReadiness) -> Self {
         Self {
@@ -1284,86 +1227,6 @@ impl From<PeerBundleReadiness> for ReadinessRequest {
             session_epoch: readiness.session_epoch,
         }
     }
-}
-
-#[derive(Deserialize)]
-struct RemoteEnterRequest {
-    request_id: String,
-    target: SwitchHost,
-    request_epoch: u64,
-    lease: RemoteLeaseIdentity,
-    status: RemoteRequestStatus,
-    grant: Option<RemoteGrantIdentity>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RemoteLeaseIdentity {
-    lease_id: String,
-    lease_epoch: u64,
-    peer_session_epoch: u64,
-    expires_at_ms: u64,
-}
-
-#[derive(Deserialize)]
-struct RemoteGrantIdentity {
-    grant_epoch: u64,
-    expires_at_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum RemoteRequestStatus {
-    Waking,
-    Switching,
-    Grant,
-    Committed,
-    Denied,
-    Cancelled,
-    Fallback,
-    Expired,
-}
-
-impl RemoteRequestStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Waking => "waking",
-            Self::Switching => "switching",
-            Self::Grant => "grant",
-            Self::Committed => "committed",
-            Self::Denied => "denied",
-            Self::Cancelled => "cancelled",
-            Self::Fallback => "fallback",
-            Self::Expired => "expired",
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct RenewResponse {
-    renewed: bool,
-    renewed_until_ms: Option<u64>,
-    phase: String,
-}
-
-#[derive(Deserialize)]
-struct ReadinessResponse {
-    host: SwitchHost,
-    readiness: RemoteReadiness,
-}
-
-#[derive(Deserialize)]
-struct ManualRecoveryResponse {
-    target: SwitchHost,
-    armed: bool,
-}
-
-#[derive(Deserialize)]
-struct RemoteReadiness {
-    online: bool,
-    keyboard_ready: bool,
-    pointer_ready: bool,
-    session_epoch: u64,
 }
 
 #[cfg(test)]
@@ -1817,7 +1680,7 @@ mod tests {
 
     #[test]
     fn parses_versioned_grant_envelope() {
-        let envelope: ApiEnvelope<RemoteEnterRequest> = serde_json::from_value(serde_json::json!({
+        let envelope: ApiEnvelope<EnterRequestDto> = serde_json::from_value(serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
             "server_now_ms": 1000,
             "data": {
@@ -2804,6 +2667,92 @@ mod tests {
             err,
             SwitchClientError::Http { ref code, .. } if code == "readiness_failed"
         ));
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn renew_response_decodes_typed_phase_and_api_error_preserves_active_request_id() {
+        use displaymux_contract::ProtocolPhaseDto;
+        use std::str::FromStr;
+
+        let renew: ApiEnvelope<RenewResponse> = serde_json::from_value(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "server_now_ms": 1_000,
+            "data": {
+                "renewed": true,
+                "renewed_until_ms": 7_000,
+                "phase": "remote_owned"
+            }
+        }))
+        .unwrap();
+        assert_eq!(renew.data.phase, ProtocolPhaseDto::RemoteOwned);
+
+        let invalid_phase = serde_json::from_value::<ApiEnvelope<RenewResponse>>(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "server_now_ms": 1_000,
+            "data": {
+                "renewed": false,
+                "renewed_until_ms": null,
+                "phase": "unknown_phase"
+            }
+        }));
+        assert!(invalid_phase.is_err());
+
+        let busy: ApiError = serde_json::from_value(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "code": "request_busy",
+            "message": "another request is active",
+            "active_request_id": "request-9"
+        }))
+        .unwrap();
+        assert_eq!(busy.active_request_id.as_deref(), Some("request-9"));
+
+        assert_eq!(SwitchHost::from_str("left").unwrap(), SwitchHost::Left);
+        assert_eq!(SwitchHost::from_str("right").unwrap(), SwitchHost::Right);
+        assert_eq!(
+            SwitchHost::from_str("controller").unwrap(),
+            SwitchHost::Controller
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_conflict_preserves_active_request_id_in_http_error() {
+        let (base_url, shutdown, server) = spawn_concurrent_mock_server(|method, path| async move {
+            match (method.as_str(), path.as_str()) {
+                ("POST", "/internal/readiness/left") => (200, readiness_envelope()),
+                ("POST", "/enter/left") => (
+                    409,
+                    json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "code": "request_busy",
+                        "message": "another request is active",
+                        "active_request_id": "request-existing"
+                    }),
+                ),
+                other => panic!("unexpected request: {other:?}"),
+            }
+        })
+        .await;
+
+        let controller = test_controller(base_url);
+        let context = test_context();
+        let readiness = test_readiness();
+        let err = controller
+            .prepare(&context, readiness, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SwitchClientError::Http {
+                status: StatusCode::CONFLICT,
+                ref code,
+                active_request_id: Some(ref active_id),
+                ..
+            } if code == "request_busy" && active_id == "request-existing"
+        ));
+        assert!(err.to_string().contains("request-existing"));
 
         shutdown.cancel();
         let _ = server.await;

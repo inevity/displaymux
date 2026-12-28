@@ -1,8 +1,8 @@
 use crate::{
     coordinator::{CoordinatorError, CoordinatorHandle, CoordinatorQueueSnapshot},
     domain::{
-        Host, LeaseIdentity, NativeCaptureFence, PeerReadiness, ProtocolPhase, ProtocolState,
-        RequestStatus, SignalObservation, TvMode, WsState,
+        EnterRequest, GrantIdentity, Host, LeaseIdentity, NativeCaptureFence, PeerReadiness,
+        ProtocolPhase, ProtocolState, RequestStatus, SignalObservation, TvMode, WsState,
     },
     observability::{RuntimeMetrics, RuntimeSnapshot},
     protocol::{Event, ProtocolError},
@@ -15,11 +15,17 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+use displaymux_contract::{
+    routes, ApiEnvelope, ApiError, CancelRequest, CommitRequest, CreateEnterRequest,
+    EnterRequestDto, GrantIdentityDto, LeaseIdentityDto, ManualRecoveryResponse, MultiViewResponse,
+    NativeCaptureFenceDto, NativeCaptureStatus, PeerReadinessDto, ProtocolPhaseDto,
+    ReadinessRequest, ReadinessResponse, ReadyResponse, RenewRequest, RenewResponse,
+    RequestStatusDto,
+};
+use serde::Serialize;
 use std::{collections::BTreeMap, str::FromStr, sync::Arc};
 use tokio::sync::watch;
 
-const PROTOCOL_VERSION: u16 = 3;
 const AUTHORIZATION: &str = "authorization";
 
 #[derive(Clone)]
@@ -58,31 +64,25 @@ pub fn router(
         runtime_metrics,
     });
     let protected = Router::new()
-        .route("/ready", get(ready))
-        .route("/status", get(status))
-        .route("/enter/{target}", post(create_enter))
-        .route("/enter/request/{request_id}", get(poll_enter))
-        .route("/enter/request/{request_id}/commit", post(commit_enter))
+        .route(routes::READY, get(ready))
+        .route(routes::STATUS, get(status))
+        .route(routes::ENTER, post(create_enter))
+        .route(routes::ENTER_REQUEST, get(poll_enter))
+        .route(routes::ENTER_REQUEST_COMMIT, post(commit_enter))
+        .route(routes::INTERNAL_ENTER_REQUEST_CANCEL, post(cancel_enter))
+        .route(routes::INTERNAL_ENTER_REQUEST_RENEW, post(renew_enter))
+        .route(routes::INTERNAL_READINESS, post(update_readiness))
+        .route(routes::INTERNAL_CAPTURE, get(native_capture_status))
         .route(
-            "/internal/enter/request/{request_id}/cancel",
-            post(cancel_enter),
+            routes::INTERNAL_CAPTURE_RELEASED,
+            post(native_capture_released),
         )
-        .route(
-            "/internal/enter/request/{request_id}/renew",
-            post(renew_enter),
-        )
-        .route("/internal/readiness/{host}", post(update_readiness))
-        .route("/internal/capture", get(native_capture_status))
-        .route("/internal/capture/released", post(native_capture_released))
-        .route(
-            "/internal/manual-recovery/{target}",
-            post(arm_manual_recovery),
-        )
-        .route("/multiview/on", post(multiview_on))
-        .route("/multiview/off", post(multiview_off))
+        .route(routes::INTERNAL_MANUAL_RECOVERY, post(arm_manual_recovery))
+        .route(routes::MULTIVIEW_ON, post(multiview_on))
+        .route(routes::MULTIVIEW_OFF, post(multiview_off))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
     Router::new()
-        .route("/health", get(health))
+        .route(routes::HEALTH, get(health))
         .merge(protected)
         .with_state(state)
 }
@@ -102,18 +102,12 @@ async fn health() -> &'static str {
     "ok"
 }
 
-#[derive(Debug, Serialize)]
-struct NativeCaptureStatus {
-    fence: NativeCaptureFence,
-    local: bool,
-}
-
 async fn native_capture_status(State(state): State<Arc<AppState>>) -> Response {
     let snapshot = state.snapshot_rx.borrow().clone();
     Json(ApiEnvelope::new(
         state.coordinator.now_ms(),
         NativeCaptureStatus {
-            fence: snapshot.native_capture_fence.clone(),
+            fence: NativeCaptureFenceDto::from(&snapshot.native_capture_fence),
             local: snapshot.native_capture_local,
         },
     ))
@@ -122,10 +116,10 @@ async fn native_capture_status(State(state): State<Arc<AppState>>) -> Response {
 
 async fn native_capture_released(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<NativeCaptureFence>, JsonRejection>,
+    body: Result<Json<NativeCaptureFenceDto>, JsonRejection>,
 ) -> Response {
     let fence = match json_body(body) {
-        Ok(fence) => fence,
+        Ok(fence) => NativeCaptureFence::from(fence),
         Err(error) => return error.into_response(),
     };
     match state
@@ -136,7 +130,7 @@ async fn native_capture_released(
         Ok(snapshot) => Json(ApiEnvelope::new(
             state.coordinator.now_ms(),
             NativeCaptureStatus {
-                fence: snapshot.native_capture_fence.clone(),
+                fence: NativeCaptureFenceDto::from(&snapshot.native_capture_fence),
                 local: snapshot.native_capture_local,
             },
         ))
@@ -162,7 +156,7 @@ async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             server_now_ms,
             ReadyResponse {
                 ready: snapshot.ready(),
-                phase: snapshot.phase,
+                phase: snapshot.phase.into(),
                 fallback_required: snapshot.fallback_required,
             },
         )),
@@ -232,7 +226,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             ready: protocol.ready(),
             ws_state: protocol.ws_state,
             subscribe_active: protocol.subscribe_active,
-            protocol_phase: protocol.phase,
+            protocol_phase: protocol.phase.into(),
             request_id,
             request_epoch: protocol.request_epoch,
             switch_epoch: protocol.switch_epoch,
@@ -244,7 +238,7 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             keyboard_owner: protocol.keyboard_owner,
             pointer_owner: protocol.pointer_owner,
             native_capture_local: protocol.native_capture_local,
-            native_capture_fence: protocol.native_capture_fence.clone(),
+            native_capture_fence: NativeCaptureFenceDto::from(&protocol.native_capture_fence),
             reservation_target: pending_switch,
             grant_epoch: request
                 .and_then(|request| request.grant.as_ref())
@@ -252,7 +246,11 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             input_signal,
             signal_observations: protocol.input_signal.clone(),
             remote_online,
-            peer_readiness: protocol.peers.clone(),
+            peer_readiness: protocol
+                .peers
+                .iter()
+                .map(|(host, readiness)| (*host, PeerReadinessDto::from(readiness)))
+                .collect(),
             uptime_seconds: now_ms / 1_000,
             reconnect_total: protocol.reconnect_total,
             switch_count: protocol.switch_count.clone(),
@@ -465,7 +463,7 @@ async fn renew_enter(
                     .active_session
                     .as_ref()
                     .map(|session| session.renewed_until_ms),
-                phase: snapshot.phase,
+                phase: snapshot.phase.into(),
             },
         ))
         .into_response(),
@@ -509,7 +507,11 @@ async fn update_readiness(
             state.coordinator.now_ms(),
             ReadinessResponse {
                 host,
-                readiness: snapshot.peers.get(&host).cloned().unwrap_or_default(),
+                readiness: snapshot
+                    .peers
+                    .get(&host)
+                    .map(PeerReadinessDto::from)
+                    .unwrap_or_default(),
             },
         ))
         .into_response(),
@@ -569,7 +571,7 @@ async fn multiview(state: Arc<AppState>, headers: HeaderMap, enabled: bool) -> R
                 state.coordinator.now_ms(),
                 MultiViewResponse {
                     enabled,
-                    phase: snapshot.phase,
+                    phase: snapshot.phase.into(),
                     switch_epoch: snapshot.switch_epoch,
                 },
             )),
@@ -595,7 +597,14 @@ fn request_response(state: &ProtocolState, request_id: &str, server_now_ms: u64)
         | RequestStatus::Fallback
         | RequestStatus::Expired => StatusCode::CONFLICT,
     };
-    (status, Json(ApiEnvelope::new(server_now_ms, request))).into_response()
+    (
+        status,
+        Json(ApiEnvelope::new(
+            server_now_ms,
+            EnterRequestDto::from(request),
+        )),
+    )
+        .into_response()
 }
 
 fn coordinator_error(error: CoordinatorError) -> Response {
@@ -617,12 +626,11 @@ fn coordinator_error(error: CoordinatorError) -> Response {
         ),
         CoordinatorError::Protocol(ProtocolError::Busy { active_request_id }) => (
             StatusCode::CONFLICT,
-            Json(ApiError {
-                protocol_version: PROTOCOL_VERSION,
-                code: "request_busy",
-                message: "another request is active".to_string(),
-                active_request_id: Some(active_request_id),
-            }),
+            Json(ApiError::with_active_request_id(
+                "request_busy",
+                "another request is active",
+                active_request_id,
+            )),
         )
             .into_response(),
         CoordinatorError::Protocol(ProtocolError::RequestNotFound) => api_error(
@@ -683,87 +691,130 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 fn api_error(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(ApiError {
-            protocol_version: PROTOCOL_VERSION,
-            code,
-            message: message.into(),
-            active_request_id: None,
-        }),
-    )
-        .into_response()
+    (status, Json(ApiError::new(code, message))).into_response()
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateEnterRequest {
-    client_id: String,
-    request_id: String,
-    lease_id: String,
-    lease_epoch: u64,
-    peer_session_epoch: u64,
-    lease_ttl_ms: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct CommitRequest {
-    request_epoch: u64,
-    grant_epoch: u64,
-    lease_id: String,
-    lease_epoch: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct CancelRequest {
-    reason: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RenewRequest {
-    lease_id: String,
-    lease_epoch: u64,
-    peer_session_epoch: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReadinessRequest {
-    online: bool,
-    keyboard_ready: bool,
-    pointer_ready: bool,
-    session_epoch: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct ApiEnvelope<T> {
-    protocol_version: u16,
-    server_now_ms: u64,
-    data: T,
-}
-
-impl<T> ApiEnvelope<T> {
-    fn new(server_now_ms: u64, data: T) -> Self {
+impl From<NativeCaptureFenceDto> for NativeCaptureFence {
+    fn from(fence: NativeCaptureFenceDto) -> Self {
         Self {
-            protocol_version: PROTOCOL_VERSION,
-            server_now_ms,
-            data,
+            session_id: fence.session_id,
+            generation: fence.generation,
         }
     }
 }
 
-#[derive(Debug, Serialize)]
-struct ApiError {
-    protocol_version: u16,
-    code: &'static str,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active_request_id: Option<String>,
+impl From<&NativeCaptureFence> for NativeCaptureFenceDto {
+    fn from(fence: &NativeCaptureFence) -> Self {
+        Self {
+            session_id: fence.session_id.clone(),
+            generation: fence.generation,
+        }
+    }
 }
 
-#[derive(Debug, Serialize)]
-struct ReadyResponse {
-    ready: bool,
-    phase: crate::domain::ProtocolPhase,
-    fallback_required: bool,
+impl From<NativeCaptureFence> for NativeCaptureFenceDto {
+    fn from(fence: NativeCaptureFence) -> Self {
+        Self {
+            session_id: fence.session_id,
+            generation: fence.generation,
+        }
+    }
+}
+
+impl From<ProtocolPhase> for ProtocolPhaseDto {
+    fn from(phase: ProtocolPhase) -> Self {
+        match phase {
+            ProtocolPhase::Starting => Self::Starting,
+            ProtocolPhase::Idle => Self::Idle,
+            ProtocolPhase::Waking => Self::Waking,
+            ProtocolPhase::Switching => Self::Switching,
+            ProtocolPhase::Verifying => Self::Verifying,
+            ProtocolPhase::GrantPending => Self::GrantPending,
+            ProtocolPhase::RemoteOwned => Self::RemoteOwned,
+            ProtocolPhase::FallbackCommandPending => Self::FallbackCommandPending,
+            ProtocolPhase::FallbackVerifying => Self::FallbackVerifying,
+            ProtocolPhase::FallbackDeferred => Self::FallbackDeferred,
+            ProtocolPhase::FallbackInputPending => Self::FallbackInputPending,
+            ProtocolPhase::MultiviewChanging => Self::MultiviewChanging,
+        }
+    }
+}
+
+impl From<&PeerReadiness> for PeerReadinessDto {
+    fn from(readiness: &PeerReadiness) -> Self {
+        Self {
+            online: readiness.online,
+            keyboard_ready: readiness.keyboard_ready,
+            pointer_ready: readiness.pointer_ready,
+            session_epoch: readiness.session_epoch,
+            observed_at_ms: readiness.observed_at_ms,
+        }
+    }
+}
+
+impl From<PeerReadiness> for PeerReadinessDto {
+    fn from(readiness: PeerReadiness) -> Self {
+        Self {
+            online: readiness.online,
+            keyboard_ready: readiness.keyboard_ready,
+            pointer_ready: readiness.pointer_ready,
+            session_epoch: readiness.session_epoch,
+            observed_at_ms: readiness.observed_at_ms,
+        }
+    }
+}
+
+impl From<LeaseIdentity> for LeaseIdentityDto {
+    fn from(lease: LeaseIdentity) -> Self {
+        Self {
+            lease_id: lease.lease_id,
+            lease_epoch: lease.lease_epoch,
+            peer_session_epoch: lease.peer_session_epoch,
+            expires_at_ms: lease.expires_at_ms,
+        }
+    }
+}
+
+impl From<GrantIdentity> for GrantIdentityDto {
+    fn from(grant: GrantIdentity) -> Self {
+        Self {
+            grant_epoch: grant.grant_epoch,
+            switch_epoch: grant.switch_epoch,
+            expires_at_ms: grant.expires_at_ms,
+        }
+    }
+}
+
+impl From<RequestStatus> for RequestStatusDto {
+    fn from(status: RequestStatus) -> Self {
+        match status {
+            RequestStatus::Waking => Self::Waking,
+            RequestStatus::Switching => Self::Switching,
+            RequestStatus::Grant => Self::Grant,
+            RequestStatus::Committed => Self::Committed,
+            RequestStatus::Denied => Self::Denied,
+            RequestStatus::Cancelled => Self::Cancelled,
+            RequestStatus::Fallback => Self::Fallback,
+            RequestStatus::Expired => Self::Expired,
+        }
+    }
+}
+
+impl From<EnterRequest> for EnterRequestDto {
+    fn from(request: EnterRequest) -> Self {
+        Self {
+            request_id: request.request_id,
+            client_id: request.client_id,
+            target: request.target,
+            request_epoch: request.request_epoch,
+            lease: request.lease.into(),
+            status: request.status.into(),
+            switch_epoch: request.switch_epoch,
+            grant: request.grant.map(GrantIdentityDto::from),
+            deadline_ms: request.deadline_ms,
+            reason: request.reason,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -775,7 +826,7 @@ struct StatusResponse {
     ready: bool,
     ws_state: WsState,
     subscribe_active: bool,
-    protocol_phase: ProtocolPhase,
+    protocol_phase: ProtocolPhaseDto,
     request_id: Option<String>,
     request_epoch: u64,
     switch_epoch: u64,
@@ -787,13 +838,13 @@ struct StatusResponse {
     keyboard_owner: Host,
     pointer_owner: Host,
     native_capture_local: bool,
-    native_capture_fence: NativeCaptureFence,
+    native_capture_fence: NativeCaptureFenceDto,
     reservation_target: Option<Host>,
     grant_epoch: Option<u64>,
     input_signal: BTreeMap<Host, bool>,
     signal_observations: BTreeMap<Host, SignalObservation>,
     remote_online: BTreeMap<Host, bool>,
-    peer_readiness: BTreeMap<Host, PeerReadiness>,
+    peer_readiness: BTreeMap<Host, PeerReadinessDto>,
     uptime_seconds: u64,
     reconnect_total: u64,
     switch_count: BTreeMap<Host, u64>,
@@ -806,32 +857,6 @@ struct StatusResponse {
     observation_age_ms: Option<u64>,
     deadline_remaining_ms: Option<u64>,
     in_flight_operation: Option<&'static str>,
-}
-
-#[derive(Debug, Serialize)]
-struct RenewResponse {
-    renewed: bool,
-    renewed_until_ms: Option<u64>,
-    phase: crate::domain::ProtocolPhase,
-}
-
-#[derive(Debug, Serialize)]
-struct ReadinessResponse {
-    host: Host,
-    readiness: PeerReadiness,
-}
-
-#[derive(Debug, Serialize)]
-struct ManualRecoveryResponse {
-    target: Host,
-    armed: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct MultiViewResponse {
-    enabled: bool,
-    phase: crate::domain::ProtocolPhase,
-    switch_epoch: u64,
 }
 
 #[cfg(test)]
@@ -916,14 +941,14 @@ mod tests {
             500,
             RuntimeMetrics::default(),
         );
-        let fence = handle.snapshot().native_capture_fence.clone();
+        let fence = NativeCaptureFenceDto::from(&handle.snapshot().native_capture_fence);
         let response = app
             .clone()
             .oneshot(
                 authenticated(
                     Request::builder()
                         .method("POST")
-                        .uri("/internal/capture/released"),
+                        .uri(routes::INTERNAL_CAPTURE_RELEASED),
                 )
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&fence).unwrap()))
@@ -1532,5 +1557,61 @@ mod tests {
             expected_fence.generation
         );
         task.abort();
+    }
+
+    #[test]
+    fn contract_dto_conversions_preserve_wire_json_round_trip() {
+        let domain_request = EnterRequest {
+            request_id: "req-42".to_string(),
+            client_id: "controller".to_string(),
+            target: Host::from_str("right").unwrap(),
+            request_epoch: 5,
+            lease: LeaseIdentity {
+                lease_id: "lease-42".to_string(),
+                lease_epoch: 2,
+                peer_session_epoch: 11,
+                expires_at_ms: 9_000,
+            },
+            status: RequestStatus::Grant,
+            switch_epoch: Some(4),
+            grant: Some(GrantIdentity {
+                grant_epoch: 6,
+                switch_epoch: 4,
+                expires_at_ms: 8_500,
+            }),
+            deadline_ms: 8_000,
+            reason: None,
+        };
+        let dto = EnterRequestDto::from(domain_request);
+        let encoded = serde_json::to_value(ApiEnvelope::new(1_000, dto.clone())).unwrap();
+        let decoded: ApiEnvelope<EnterRequestDto> = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.protocol_version, displaymux_contract::PROTOCOL_VERSION);
+        assert_eq!(decoded.data, dto);
+
+        let renew = ApiEnvelope::new(
+            1_000,
+            RenewResponse {
+                renewed: true,
+                renewed_until_ms: Some(9_500),
+                phase: ProtocolPhase::RemoteOwned.into(),
+            },
+        );
+        let renew_json = serde_json::to_value(&renew).unwrap();
+        let decoded_renew: ApiEnvelope<RenewResponse> = serde_json::from_value(renew_json).unwrap();
+        assert_eq!(decoded_renew, renew);
+        assert_eq!(decoded_renew.data.phase, ProtocolPhaseDto::RemoteOwned);
+
+        let conflict = ApiError::with_active_request_id(
+            "request_busy",
+            "another request is active",
+            "req-42".to_string(),
+        );
+        let conflict_json = serde_json::to_value(&conflict).unwrap();
+        let decoded_conflict: ApiError = serde_json::from_value(conflict_json).unwrap();
+        assert_eq!(decoded_conflict, conflict);
+        assert_eq!(
+            decoded_conflict.active_request_id.as_deref(),
+            Some("req-42")
+        );
     }
 }

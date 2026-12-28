@@ -128,36 +128,7 @@ impl TryFrom<&str> for Position {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SwitchHost {
-    Controller,
-    Right,
-    Left,
-}
-
-impl std::fmt::Display for SwitchHost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Controller => "controller",
-            Self::Right => "right",
-            Self::Left => "left",
-        })
-    }
-}
-
-impl std::str::FromStr for SwitchHost {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "controller" => Ok(Self::Controller),
-            "right" => Ok(Self::Right),
-            "left" => Ok(Self::Left),
-            _ => Err(format!("unknown switch host: {value}")),
-        }
-    }
-}
+pub use displaymux_contract::Host as SwitchHost;
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {

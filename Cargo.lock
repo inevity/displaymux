@@ -904,6 +904,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "displaymux-contract"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2153,6 +2162,7 @@ name = "lan-mouse"
 version = "0.11.0"
 dependencies = [
  "clap",
+ "displaymux-contract",
  "env_logger",
  "futures",
  "input-capture",
@@ -2244,6 +2254,7 @@ dependencies = [
 name = "lan-mouse-ipc"
 version = "0.3.0"
 dependencies = [
+ "displaymux-contract",
  "futures",
  "log",
  "serde",
@@ -4304,6 +4315,7 @@ name = "tv-multiview"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "displaymux-contract",
  "futures-util",
  "native-tls",
  "rand 0.9.4",

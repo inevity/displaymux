@@ -1228,24 +1228,30 @@ fn target_verification_failure_reason(
     target: Host,
     switch_epoch: u64,
 ) -> &'static str {
+    use displaymux_contract::denial_reasons;
+
     if state.tv_mode != TvMode::Fullscreen {
-        "target_not_fullscreen"
+        denial_reasons::TARGET_NOT_FULLSCREEN
     } else if state.observed_input != Some(target) {
-        "target_input_not_observed"
+        denial_reasons::TARGET_INPUT_NOT_OBSERVED
     } else {
         match state.input_signal.get(&target) {
             Some(signal) if signal.switch_epoch == switch_epoch && !signal.present => {
-                "target_signal_absent"
+                denial_reasons::TARGET_SIGNAL_ABSENT
             }
-            Some(signal) if signal.switch_epoch != switch_epoch => "target_signal_stale",
-            _ => "target_signal_not_observed",
+            Some(signal) if signal.switch_epoch != switch_epoch => {
+                denial_reasons::TARGET_SIGNAL_STALE
+            }
+            _ => denial_reasons::TARGET_SIGNAL_NOT_OBSERVED,
         }
     }
 }
 
 fn verification_timeout_reason(state: &ProtocolState) -> &'static str {
+    use displaymux_contract::denial_reasons;
+
     if state.phase != ProtocolPhase::Verifying {
-        return "observation_timeout";
+        return denial_reasons::OBSERVATION_TIMEOUT;
     }
     state
         .active_request
@@ -1257,7 +1263,7 @@ fn verification_timeout_reason(state: &ProtocolState) -> &'static str {
                 request.switch_epoch.unwrap_or(state.switch_epoch),
             )
         })
-        .unwrap_or("target_verification_timeout")
+        .unwrap_or(denial_reasons::TARGET_VERIFICATION_TIMEOUT)
 }
 
 fn server_display_verified(state: &ProtocolState, switch_epoch: u64) -> bool {

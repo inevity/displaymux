@@ -1,53 +1,7 @@
+pub use displaymux_contract::Host;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fmt,
-    str::FromStr,
-};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Host {
-    Controller,
-    Right,
-    Left,
-}
-
-impl Host {
-    pub const ALL: [Self; 3] = [Self::Controller, Self::Left, Self::Right];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Controller => "controller",
-            Self::Right => "right",
-            Self::Left => "left",
-        }
-    }
-}
-
-impl fmt::Display for Host {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-#[error("unknown host: {0}")]
-pub struct HostParseError(String);
-
-impl FromStr for Host {
-    type Err = HostParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "controller" => Ok(Self::Controller),
-            "right" => Ok(Self::Right),
-            "left" => Ok(Self::Left),
-            _ => Err(HostParseError(value.to_string())),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
