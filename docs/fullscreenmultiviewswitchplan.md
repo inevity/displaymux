@@ -1,3 +1,5 @@
+> **Superseded:** This legacy design plan describes the removed Python `tv_multiview_daemon.py.j2` daemon and `WebOsClient` architecture. See [plan_main_fullscreen_multiview_switch_implementation.md](plan_main_fullscreen_multiview_switch_implementation.md) and the persistent SSAP implementation in `tv-multiview/src/` for the current architecture.
+
 # MultiView Daemon Implementation Plan
 
 ## TLA+ Refinement Mapping

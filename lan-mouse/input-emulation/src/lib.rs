@@ -116,7 +116,10 @@ impl InputEmulation {
             Backend::MacOs => {
                 EmulationBackend::MacOs(Box::new(macos::MacOSEmulation::new(display_selector)?))
             }
-            Backend::Dummy => EmulationBackend::Dummy(Box::new(dummy::DummyEmulation::new())),
+            Backend::Dummy => {
+                let _ = display_selector;
+                EmulationBackend::Dummy(Box::new(dummy::DummyEmulation::new()))
+            }
         };
         Ok(Self {
             backend,

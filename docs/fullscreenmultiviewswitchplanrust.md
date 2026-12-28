@@ -1,3 +1,5 @@
+> **Superseded:** This legacy design plan describes the removed `src/state.rs`, `src/tv.rs`, and `bscpylgtvcommand` subprocess-polling architecture. See [plan_main_fullscreen_multiview_switch_implementation.md](plan_main_fullscreen_multiview_switch_implementation.md) and the persistent SSAP implementation in `tv-multiview/src/` for the current architecture.
+
 # MultiView Daemon — Rust Implementation Plan
 
 ## TLA+ Refinement Mapping to Rust
