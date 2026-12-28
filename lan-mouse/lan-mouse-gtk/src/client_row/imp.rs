@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 
 use adw::subclass::prelude::*;
-use adw::{ActionRow, ComboRow, prelude::*};
+use adw::{ActionRow, ComboRow, EntryRow, prelude::*};
 use glib::{Binding, subclass::InitializingObject};
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
-use gtk::{Button, CompositeTemplate, Entry, Switch, glib};
+use gtk::{Button, CompositeTemplate, Switch, glib};
 use lan_mouse_ipc::Position;
 use std::sync::OnceLock;
 
@@ -19,9 +19,9 @@ pub struct ClientRow {
     #[template_child]
     pub dns_button: TemplateChild<gtk::Button>,
     #[template_child]
-    pub hostname: TemplateChild<gtk::Entry>,
+    pub hostname: TemplateChild<EntryRow>,
     #[template_child]
-    pub port: TemplateChild<gtk::Entry>,
+    pub port: TemplateChild<EntryRow>,
     #[template_child]
     pub position: TemplateChild<ComboRow>,
     #[template_child]
@@ -145,14 +145,14 @@ impl ClientRow {
         self.obj().emit_by_name::<()>("request-delete", &[]);
     }
 
-    fn handle_port_changed(&self, port_entry: &Entry) {
+    fn handle_port_changed(&self, port_entry: &EntryRow) {
         if let Ok(port) = port_entry.text().parse::<u16>() {
             self.obj()
                 .emit_by_name::<()>("request-port-change", &[&(port as u32)]);
         }
     }
 
-    fn handle_hostname_changed(&self, hostname_entry: &Entry) {
+    fn handle_hostname_changed(&self, hostname_entry: &EntryRow) {
         self.obj()
             .emit_by_name::<()>("request-hostname-change", &[&hostname_entry.text()]);
     }
