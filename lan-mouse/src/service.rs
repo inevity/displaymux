@@ -21,7 +21,7 @@ use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, Position, Status, SwitchHost,
 };
-use lan_mouse_proto::Ownership;
+use lan_mouse_proto::{Ownership, ProtoEvent};
 use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -107,6 +107,8 @@ pub struct Service<G = SwitchController, N = SystemNotifier> {
     config: Config,
     /// input capture
     capture: Capture,
+    /// outgoing peer connection
+    conn: LanMouseConnection,
     /// input emulation
     emulation: Emulation,
     /// dns resolver
@@ -265,11 +267,15 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let conn = LanMouseConnection::new(
+            cert.clone(),
+            client_manager.clone(),
+            authorized_keys.clone(),
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
-        let capture = Capture::new(capture_backend, conn, config.release_bind());
+        let capture = Capture::new(capture_backend, conn.sender(), config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, config.emulation_display(), listener);
 
@@ -280,6 +286,7 @@ impl Service {
         let service = Self {
             config,
             capture,
+            conn,
             emulation,
             frontend_listener: Some(frontend_listener),
             resolver,
@@ -338,6 +345,7 @@ impl Service {
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
+                (handle, event) = self.conn.recv() => self.handle_connection_event(handle, event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 event = self.switch_event_rx.recv() => {
                     self.handle_switch_task_event(event.expect("switch event channel closed"));
@@ -534,6 +542,10 @@ impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
         let capture_reconcile_interval = capture_reconcile_interval(switch_controller.as_ref());
         let (switch_event_tx, switch_event_rx) = mpsc::channel(8);
         let client_manager = ClientManager::default();
+        let authorized_keys: Arc<RwLock<HashMap<String, String>>> = Default::default();
+        let cert = webrtc_dtls::crypto::Certificate::generate_self_signed(["ignored".to_owned()])
+            .expect("test dtls cert");
+        let conn = LanMouseConnection::new(cert, client_manager.clone(), authorized_keys.clone());
         let capture = Capture::for_test();
         let emulation = Emulation::new(
             Some(input_emulation::Backend::Dummy),
@@ -544,10 +556,11 @@ impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
         Self {
             config: Config::for_test(),
             capture,
+            conn,
             emulation,
             frontend_listener: None,
             resolver,
-            authorized_keys: Default::default(),
+            authorized_keys,
             public_key_fingerprint: String::new(),
             client_manager,
             frontend_event_pending: Default::default(),
@@ -839,10 +852,6 @@ impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
                     self.release_gate_after_capture(reason.failure_reason());
                 }
             }
-            ICaptureEvent::PeerReadiness(handle) => {
-                self.broadcast_client(handle);
-                self.handle_peer_readiness_change(handle);
-            }
             ICaptureEvent::PeerTransportFailed(handle) => {
                 self.handle_peer_transport_loss(handle);
             }
@@ -861,6 +870,39 @@ impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
                     self.pending_clipboard_fallback = Some((handle, release_epoch));
                 }
             }
+        }
+    }
+
+    fn handle_connection_event(&mut self, handle: ClientHandle, event: ProtoEvent) {
+        match event {
+            ProtoEvent::Readiness {
+                keyboard_ready,
+                pointer_ready,
+                session_epoch,
+            } => {
+                self.broadcast_client(handle);
+                self.handle_peer_readiness_change(handle);
+                self.capture
+                    .peer_readiness(handle, keyboard_ready, pointer_ready, session_epoch);
+            }
+            ProtoEvent::Hello { .. } => {
+                self.broadcast_client(handle);
+                self.handle_peer_readiness_change(handle);
+            }
+            ProtoEvent::Ack { ownership } => {
+                self.capture.peer_ack(handle, ownership);
+            }
+            ProtoEvent::Leave { ownership } => {
+                self.capture.peer_leave(handle, ownership);
+            }
+            ProtoEvent::ReleaseRequest {
+                ownership,
+                release_epoch,
+            } => {
+                self.capture
+                    .peer_release_request(handle, ownership, release_epoch);
+            }
+            _ => {}
         }
     }
 
@@ -2319,6 +2361,285 @@ impl<G: SwitchGateway, N: SwitchNotifier> Service<G, N> {
 mod tests {
     use super::*;
     use crate::config::SwitchControllerConfig;
+    use tokio::task::LocalSet;
+
+    static TEST_FRONTEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn make_test_service(disabled_capture: bool) -> (Service, std::path::PathBuf) {
+        let unique = format!(
+            "lan-mouse-service-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config::for_test_in_dir(&dir);
+        let cert =
+            webrtc_dtls::crypto::Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+        let public_key_fingerprint = crypto::certificate_fingerprint(&cert);
+        let client_manager = ClientManager::default();
+        let authorized_keys = Arc::new(RwLock::new(HashMap::new()));
+        let listener = LanMouseListener::new(0, cert.clone(), authorized_keys.clone())
+            .await
+            .unwrap();
+        let conn = LanMouseConnection::new(cert, client_manager.clone(), authorized_keys.clone());
+        let capture = if disabled_capture {
+            Capture::new_disabled_for_test(conn.sender(), Vec::new())
+        } else {
+            Capture::new(
+                Some(input_capture::Backend::Dummy),
+                conn.sender(),
+                Vec::new(),
+            )
+        };
+        let emulation = Emulation::new(Some(input_emulation::Backend::Dummy), None, listener);
+        let resolver = DnsResolver::new().unwrap();
+        #[cfg(unix)]
+        let prev_xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+        #[cfg(unix)]
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let frontend_listener = AsyncFrontendListener::new().await.unwrap();
+        #[cfg(unix)]
+        match prev_xdg_runtime_dir {
+            Some(prev) => std::env::set_var("XDG_RUNTIME_DIR", prev),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        let (switch_event_tx, switch_event_rx) = mpsc::channel(1);
+        let clipboard = ClipboardRuntime::start(
+            config.clipboard(),
+            None,
+            None,
+            0,
+            None,
+            Vec::new(),
+            HashMap::new(),
+            SystemNotifier::disabled(),
+        );
+
+        let service = Service {
+            config,
+            capture,
+            conn,
+            emulation,
+            frontend_listener: Some(frontend_listener),
+            resolver,
+            authorized_keys,
+            public_key_fingerprint,
+            client_manager,
+            frontend_event_pending: Default::default(),
+            port: 0,
+            pending_frontend_events: Default::default(),
+            capture_status: if disabled_capture {
+                Status::Disabled
+            } else {
+                Status::Enabled
+            },
+            emulation_status: Status::Enabled,
+            incoming_conn_info: Default::default(),
+            incoming_conns: Default::default(),
+            next_trigger_handle: 0,
+            bundle_lease: Default::default(),
+            edge_intent_gate: None,
+            edge_context_epoch: 0,
+            switch_capture_context: None,
+            switch_controller: None,
+            capture_reconcile_interval: None,
+            capture_reconcile_task_epoch: None,
+            system_notifier: SystemNotifier::disabled(),
+            switch_deadline: None,
+            peer_transport_recovery: PeerTransportRecovery::default(),
+            peer_transport_deadline: None,
+            switch_event_rx,
+            switch_event_tx,
+            switch_task: None,
+            next_switch_task_epoch: 0,
+            active_switch_capture: None,
+            pending_switch_cleanup: None,
+            next_release_epoch: 0,
+            clipboard,
+            clipboard_tls_identity: None,
+            pending_clipboard_fallback: None,
+        };
+        (service, dir)
+    }
+
+    async fn shutdown_test_service(mut service: Service, dir: std::path::PathBuf) {
+        service.clipboard.shutdown();
+        service.capture.terminate().await;
+        service.emulation.terminate().await;
+        service.resolver.terminate().await;
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn standby_peer_readiness_and_hello_are_processed_during_active_lease() {
+        let _guard = TEST_FRONTEND_LOCK.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                let (mut service, dir) = make_test_service(false).await;
+
+                let active_handle = service.client_manager.add_client();
+                let standby_handle = service.client_manager.add_client();
+                service.client_manager.set_alive(active_handle, true);
+                service
+                    .client_manager
+                    .set_peer_readiness(active_handle, true, true, 10);
+
+                // Establish an active remote-owned capture lease for active_handle.
+                let reserved = service
+                    .bundle_lease
+                    .reserve(
+                        active_handle,
+                        SwitchHost::Left,
+                        "req-1".to_owned(),
+                        "lease-1".to_owned(),
+                        10,
+                        true,
+                        1_000,
+                        10_000,
+                    )
+                    .unwrap();
+                let (armed, _) = service
+                    .bundle_lease
+                    .arm_grant(&reserved, 1, 1, 11_000, 11_000, true, 10, 1_000)
+                    .unwrap();
+                let (committed, _) = service
+                    .bundle_lease
+                    .commit(active_handle, armed.lease.lease_epoch, true, 10, 1_000)
+                    .unwrap();
+                service.active_switch_capture = Some((active_handle, committed.lease.lease_epoch));
+                service.pending_frontend_events.clear();
+
+                // Standby peer publishes Readiness while active_handle holds the capture lease.
+                service.client_manager.set_alive(standby_handle, true);
+                service
+                    .client_manager
+                    .set_peer_readiness(standby_handle, true, true, 5);
+                service.conn.inject_event_for_test(
+                    standby_handle,
+                    ProtoEvent::Readiness {
+                        keyboard_ready: true,
+                        pointer_ready: true,
+                        session_epoch: 5,
+                    },
+                );
+                let (handle, event) = service.conn.recv().await;
+                service.handle_connection_event(handle, event);
+
+                assert!(matches!(
+                    service.pending_frontend_events.pop_front(),
+                    Some(FrontendEvent::State(h, _, state))
+                        if h == standby_handle
+                            && state.keyboard_ready
+                            && state.pointer_ready
+                            && state.peer_session_epoch == 5
+                ));
+                assert!(service.bundle_lease.is_remote_owned());
+
+                // Standby peer publishes Hello while active_handle still holds the lease.
+                let commit = [0xab; 8];
+                service
+                    .client_manager
+                    .set_peer_commit(standby_handle, Some(commit));
+                service
+                    .conn
+                    .inject_event_for_test(standby_handle, ProtoEvent::Hello { commit });
+                let (handle, event) = service.conn.recv().await;
+                service.handle_connection_event(handle, event);
+
+                assert!(matches!(
+                    service.pending_frontend_events.pop_front(),
+                    Some(FrontendEvent::State(h, _, state))
+                        if h == standby_handle && state.peer_commit == Some(commit)
+                ));
+                assert!(service.bundle_lease.is_remote_owned());
+
+                // Active peer losing readiness triggers handle_peer_readiness_change and fails the lease.
+                service
+                    .client_manager
+                    .set_peer_readiness(active_handle, false, true, 10);
+                service.conn.inject_event_for_test(
+                    active_handle,
+                    ProtoEvent::Readiness {
+                        keyboard_ready: false,
+                        pointer_ready: true,
+                        session_epoch: 10,
+                    },
+                );
+                let (handle, event) = service.conn.recv().await;
+                service.handle_connection_event(handle, event);
+
+                assert!(matches!(
+                    service.pending_frontend_events.pop_front(),
+                    Some(FrontendEvent::State(h, _, state))
+                        if h == active_handle && !state.keyboard_ready
+                ));
+                assert!(service.bundle_lease.context().is_none());
+
+                shutdown_test_service(service, dir).await;
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn readiness_and_hello_are_processed_while_capture_task_is_disabled() {
+        let _guard = TEST_FRONTEND_LOCK.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                let (mut service, dir) = make_test_service(true).await;
+                let peer_handle = service.client_manager.add_client();
+                service.pending_frontend_events.clear();
+
+                // Yield once so CaptureTask is parked inside wait_while_disabled().
+                tokio::task::yield_now().await;
+
+                service.client_manager.set_alive(peer_handle, true);
+                service
+                    .client_manager
+                    .set_peer_readiness(peer_handle, true, true, 9);
+                service.conn.inject_event_for_test(
+                    peer_handle,
+                    ProtoEvent::Readiness {
+                        keyboard_ready: true,
+                        pointer_ready: true,
+                        session_epoch: 9,
+                    },
+                );
+                let (handle, event) = service.conn.recv().await;
+                service.handle_connection_event(handle, event);
+
+                assert!(matches!(
+                    service.pending_frontend_events.pop_front(),
+                    Some(FrontendEvent::State(h, _, state))
+                        if h == peer_handle
+                            && state.keyboard_ready
+                            && state.pointer_ready
+                            && state.peer_session_epoch == 9
+                ));
+
+                let commit = [0xcd; 8];
+                service
+                    .client_manager
+                    .set_peer_commit(peer_handle, Some(commit));
+                service
+                    .conn
+                    .inject_event_for_test(peer_handle, ProtoEvent::Hello { commit });
+                let (handle, event) = service.conn.recv().await;
+                service.handle_connection_event(handle, event);
+
+                assert!(matches!(
+                    service.pending_frontend_events.pop_front(),
+                    Some(FrontendEvent::State(h, _, state))
+                        if h == peer_handle && state.peer_commit == Some(commit)
+                ));
+
+                // Let CaptureTask drain forwarded requests while remaining in its disabled loop.
+                tokio::task::yield_now().await;
+                shutdown_test_service(service, dir).await;
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn controller_and_both_remote_roles_require_two_distinct_edge_contacts() {
@@ -2371,7 +2692,6 @@ mod tests {
     use crate::switch::{BundleGateState, CaptureReleaser};
     use std::cell::RefCell;
     use std::rc::Rc;
-    use tokio::task::LocalSet;
 
     type RecordedFailure = (Option<SwitchHost>, SwitchFailureReason, Option<String>);
 

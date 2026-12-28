@@ -797,6 +797,25 @@ impl Config {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_in_dir(dir: &Path) -> Self {
+        let config_path = dir.join(CONFIG_FILE_NAME);
+        let cert_path = dir.join(CERT_FILE_NAME);
+        Self {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path,
+            config_path,
+            config_dir: dir.to_path_buf(),
+            config_toml: None,
+            watcher: None,
+            watch_rx: None,
+            writer: None,
+            pending_read: None,
+            reload_pending: false,
+            test_hooks: TestIoHooks::default(),
+        }
+    }
+
     fn is_relevant_watch_event(&self, event: &notify::Event) -> bool {
         event.paths.contains(&self.config_path)
             && matches!(
