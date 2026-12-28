@@ -578,6 +578,29 @@ impl Config {
         Ok(config)
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(dir: &Path) -> Self {
+        let config_path = dir.join(CONFIG_FILE_NAME);
+        let cert_path = dir.join(CERT_FILE_NAME);
+        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        let watcher = RecommendedWatcher::new(
+            move |res| {
+                let _ = tx.blocking_send(res);
+            },
+            notify::Config::default(),
+        )
+        .expect("create test watcher");
+        Self {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path,
+            config_path,
+            config_dir: dir.to_path_buf(),
+            config_toml: None,
+            watcher,
+            watch_rx,
+        }
+    }
+
     fn watch(&mut self) -> Result<(), notify::Error> {
         self.watcher
             .watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
