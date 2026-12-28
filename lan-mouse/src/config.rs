@@ -660,6 +660,21 @@ impl Config {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test_in_dir(dir: &Path) -> Self {
+        let config_path = dir.join(CONFIG_FILE_NAME);
+        let cert_path = dir.join(CERT_FILE_NAME);
+        Self {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path,
+            config_path,
+            config_dir: dir.to_path_buf(),
+            config_toml: None,
+            watcher: None,
+            watch_rx: None,
+        }
+    }
+
     fn watch(&mut self) -> Result<(), notify::Error> {
         if let Some(watcher) = self.watcher.as_mut() {
             watcher.watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
