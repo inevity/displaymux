@@ -33,7 +33,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
     thread::{self},
@@ -56,35 +56,63 @@ struct Bounds {
 const EDGE_REARM_DISTANCE: f64 = 3.0;
 const ACTIVE_DISPLAY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+type DisplayGeometry = (u32, (f64, f64, f64, f64));
+
 fn covering_bounds(rectangles: impl IntoIterator<Item = (f64, f64, f64, f64)>) -> Option<Bounds> {
-    let rectangles = rectangles.into_iter().collect::<Vec<_>>();
-    if rectangles.iter().any(|&(x, y, width, height)| {
-        !x.is_finite()
+    let mut bounds: Option<Bounds> = None;
+    for (x, y, width, height) in rectangles {
+        let xmax = x + width;
+        let ymax = y + height;
+        if !x.is_finite()
             || !y.is_finite()
             || !width.is_finite()
             || !height.is_finite()
             || width <= 0.0
             || height <= 0.0
-            || !(x + width).is_finite()
-            || !(y + height).is_finite()
-    }) {
-        return None;
+            || !xmax.is_finite()
+            || !ymax.is_finite()
+        {
+            return None;
+        }
+        match &mut bounds {
+            Some(current) => {
+                current.xmin = current.xmin.min(x);
+                current.xmax = current.xmax.max(xmax);
+                current.ymin = current.ymin.min(y);
+                current.ymax = current.ymax.max(ymax);
+            }
+            None => {
+                bounds = Some(Bounds {
+                    xmin: x,
+                    xmax,
+                    ymin: y,
+                    ymax,
+                });
+            }
+        }
     }
-    let mut rectangles = rectangles.into_iter();
-    let (xmin, ymin, width, height) = rectangles.next()?;
-    let mut bounds = Bounds {
-        xmin,
-        xmax: xmin + width,
-        ymin,
-        ymax: ymin + height,
-    };
-    for (xmin, ymin, width, height) in rectangles {
-        bounds.xmin = bounds.xmin.min(xmin);
-        bounds.xmax = bounds.xmax.max(xmin + width);
-        bounds.ymin = bounds.ymin.min(ymin);
-        bounds.ymax = bounds.ymax.max(ymin + height);
-    }
-    Some(bounds)
+    bounds
+}
+
+fn enumerate_displays() -> Result<Vec<DisplayGeometry>, MacosCaptureCreationError> {
+    CGDisplay::active_displays()
+        .map_err(MacosCaptureCreationError::ActiveDisplays)
+        .map(|ids| {
+            ids.into_iter()
+                .map(|display| {
+                    let bounds = CGDisplay::new(display).bounds();
+                    (
+                        display,
+                        (
+                            bounds.origin.x,
+                            bounds.origin.y,
+                            bounds.size.width,
+                            bounds.size.height,
+                        ),
+                    )
+                })
+                .collect()
+        })
 }
 
 fn point_in_bounds(bounds: &Bounds, location: CGPoint) -> bool {
@@ -355,13 +383,15 @@ struct InputCaptureState {
     context: CaptureContext,
     observed_context_epoch: u64,
     display_changing: Arc<AtomicBool>,
+    display_generation: Arc<AtomicU64>,
+    cached_display_generation: u64,
     /// the currently entered capture position, if any
     current_pos: Option<Position>,
     /// released edge waiting for authoritative inward pointer motion
     rearm_pos: Option<Position>,
     /// bounds of the input capture area
     bounds: Bounds,
-    display_geometry: Vec<(u32, (f64, f64, f64, f64))>,
+    display_geometry: Vec<DisplayGeometry>,
     bounds_ready: bool,
     cursor_hidden: bool,
     cursor_disassociated: bool,
@@ -388,6 +418,8 @@ impl InputCaptureState {
             observed_context_epoch: context.epoch(),
             context,
             display_changing: Arc::new(AtomicBool::new(false)),
+            display_generation: Arc::new(AtomicU64::new(0)),
+            cached_display_generation: 0,
             current_pos: None,
             rearm_pos: None,
             bounds: Bounds::default(),
@@ -442,29 +474,20 @@ impl InputCaptureState {
 
     // Get the max bounds of all displays
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
-        let result = CGDisplay::active_displays()
-            .map_err(MacosCaptureCreationError::ActiveDisplays)
-            .and_then(|ids| {
-                let mut geometry = ids
-                    .into_iter()
-                    .map(|display| {
-                        let bounds = CGDisplay::new(display).bounds();
-                        (
-                            display,
-                            (
-                                bounds.origin.x,
-                                bounds.origin.y,
-                                bounds.size.width,
-                                bounds.size.height,
-                            ),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                geometry.sort_by_key(|(display, _)| *display);
-                covering_bounds(geometry.iter().map(|(_, rectangle)| *rectangle))
-                    .map(|bounds| (bounds, geometry))
-                    .ok_or(MacosCaptureCreationError::NoActiveDisplay)
-            });
+        self.update_bounds_with(enumerate_displays)
+    }
+
+    fn update_bounds_with(
+        &mut self,
+        enumerate: impl FnOnce() -> Result<Vec<DisplayGeometry>, MacosCaptureCreationError>,
+    ) -> Result<(), MacosCaptureCreationError> {
+        let generation_before = self.display_generation.load(Ordering::Acquire);
+        let result = enumerate().and_then(|mut geometry| {
+            geometry.sort_by_key(|(display, _)| *display);
+            covering_bounds(geometry.iter().map(|(_, rectangle)| *rectangle))
+                .map(|bounds| (bounds, geometry))
+                .ok_or(MacosCaptureCreationError::NoActiveDisplay)
+        });
         match result {
             Ok((bounds, geometry)) => {
                 if !self.bounds_ready || self.display_geometry != geometry {
@@ -475,6 +498,9 @@ impl InputCaptureState {
                 self.bounds = bounds;
                 self.display_geometry = geometry;
                 self.bounds_ready = true;
+                if self.display_generation.load(Ordering::Acquire) == generation_before {
+                    self.cached_display_generation = generation_before;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -488,27 +514,58 @@ impl InputCaptureState {
         }
     }
 
-    fn synchronize_context(&mut self) {
+    fn refresh_bounds_if_stale(&mut self) -> Result<bool, MacosCaptureCreationError> {
+        self.refresh_bounds_if_stale_with(enumerate_displays)
+    }
+
+    fn refresh_bounds_if_stale_with(
+        &mut self,
+        enumerate: impl FnOnce() -> Result<Vec<DisplayGeometry>, MacosCaptureCreationError>,
+    ) -> Result<bool, MacosCaptureCreationError> {
+        let generation = self.display_generation.load(Ordering::Acquire);
+        if self.bounds_ready && self.cached_display_generation == generation {
+            return Ok(false);
+        }
+        self.update_bounds_with(enumerate)?;
+        Ok(true)
+    }
+
+    fn synchronize_context(&mut self) -> u64 {
         let epoch = self.context.epoch();
         if self.observed_context_epoch != epoch {
             self.rearm_pos = None;
             self.observed_context_epoch = epoch;
         }
+        epoch
     }
 
     fn refresh_for_motion(&mut self) -> bool {
-        self.synchronize_context();
+        self.refresh_for_motion_with(enumerate_displays)
+    }
+
+    fn refresh_for_motion_with(
+        &mut self,
+        enumerate: impl FnOnce() -> Result<Vec<DisplayGeometry>, MacosCaptureCreationError>,
+    ) -> bool {
+        let epoch = self.synchronize_context();
         if self.display_changing.load(Ordering::Acquire) {
             return false;
         }
-        let epoch = self.context.epoch();
-        if let Err(error) = self.update_bounds() {
-            tracing::debug!(%error, "No current display geometry for capture");
-            return false;
+        match self.refresh_bounds_if_stale_with(enumerate) {
+            Ok(false) => true,
+            Ok(true) => {
+                // A motion sampled across a configuration change cannot prove either
+                // contact or retreat. The next sample starts a fresh gesture context.
+                self.context.is_current(epoch)
+                    && !self.display_changing.load(Ordering::Acquire)
+                    && self.cached_display_generation
+                        == self.display_generation.load(Ordering::Acquire)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "No current display geometry for capture");
+                false
+            }
         }
-        // A motion sampled across a configuration change cannot prove either
-        // contact or retreat. The next sample starts a fresh gesture context.
-        self.context.is_current(epoch) && !self.display_changing.load(Ordering::Acquire)
     }
 
     fn lifecycle_and_ops(&mut self) -> (CursorLifecycleState<'_>, NativeCursorOps<'_>) {
@@ -568,7 +625,9 @@ impl InputCaptureState {
             }
             ProducerEvent::ResumeIfFocused(pos, context_epoch, completion) => {
                 self.synchronize_context();
-                if self.display_changing.load(Ordering::Acquire) || self.update_bounds().is_err() {
+                if self.display_changing.load(Ordering::Acquire)
+                    || self.refresh_bounds_if_stale().is_err()
+                {
                     let _ = completion.send(false);
                     return Ok(());
                 }
@@ -627,6 +686,9 @@ impl InputCaptureState {
             }
             ProducerEvent::DisplayReconfigured => {
                 self.rearm_pos = None;
+                if self.display_changing.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 // The macOS display configuration changed — a monitor
                 // was plugged in/out, the resolution changed, the
                 // arrangement was rearranged, etc. Re-fetch the
@@ -634,10 +696,10 @@ impl InputCaptureState {
                 // cursor-warp on capture-start use the current
                 // geometry instead of whatever was true at process
                 // start.
-                if let Err(e) = self.update_bounds() {
-                    log::warn!("failed to refresh display bounds: {e}");
-                } else {
-                    log::info!("display reconfigured: {:?}", self.bounds);
+                match self.refresh_bounds_if_stale() {
+                    Ok(true) => log::info!("display reconfigured: {:?}", self.bounds),
+                    Ok(false) => {}
+                    Err(e) => log::warn!("failed to refresh display bounds: {e}"),
                 }
             }
         };
@@ -1088,6 +1150,7 @@ fn event_tap_thread(
             notify: notify_tx.clone(),
             context: state.context.clone(),
             changing: state.display_changing.clone(),
+            generation: state.display_generation.clone(),
         }
     };
 
@@ -1172,6 +1235,7 @@ struct DisplayNotifications {
     notify: UnboundedSender<ProducerEvent>,
     context: CaptureContext,
     changing: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 }
 
 /// Quartz display-reconfiguration callback. Fires twice per change:
@@ -1189,6 +1253,7 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
     // unregistration. Its shared fields support calls from Quartz threads.
     let notifications = unsafe { &*(user_info as *const DisplayNotifications) };
     let beginning = flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG != 0;
+    notifications.generation.fetch_add(1, Ordering::Release);
     notifications.changing.store(beginning, Ordering::Release);
     notifications.context.invalidate();
     if beginning {
@@ -1658,6 +1723,303 @@ mod tests {
     fn remote_return_crossing_does_not_grab_native_cursor() {
         assert!(!crossing_requires_native_grab(true));
         assert!(crossing_requires_native_grab(false));
+    }
+
+    fn test_capture_state() -> InputCaptureState {
+        let context = CaptureContext::default();
+        let cursor_hidden = context.cursor_hidden();
+        InputCaptureState {
+            active_clients: Lazy::new(HashMap::new),
+            observed_context_epoch: context.epoch(),
+            context,
+            display_changing: Arc::new(AtomicBool::new(false)),
+            display_generation: Arc::new(AtomicU64::new(0)),
+            cached_display_generation: 0,
+            current_pos: None,
+            rearm_pos: None,
+            bounds: Bounds::default(),
+            display_geometry: Vec::new(),
+            bounds_ready: false,
+            cursor_hidden,
+            cursor_disassociated: false,
+            cursor_disassociated_flag: Arc::new(AtomicBool::new(false)),
+            modifier_state: Default::default(),
+        }
+    }
+
+    #[test]
+    fn refresh_for_motion_caches_bounds_across_ten_thousand_steady_state_moves() {
+        let mut state = test_capture_state();
+        let initial_epoch = state.context.epoch();
+        let mut enum_calls = 0usize;
+        let sample = vec![
+            (1u32, (0.0, 0.0, 1920.0, 1080.0)),
+            (2u32, (1920.0, 0.0, 2560.0, 1440.0)),
+        ];
+
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(sample.clone())
+        }));
+        assert_eq!(enum_calls, 1);
+        assert!(state.bounds_ready);
+        assert_eq!(state.context.epoch(), initial_epoch + 1);
+        assert_eq!(
+            state.bounds,
+            Bounds {
+                xmin: 0.0,
+                xmax: 4480.0,
+                ymin: 0.0,
+                ymax: 1440.0,
+            }
+        );
+
+        for _ in 0..10_000 {
+            assert!(state.refresh_for_motion_with(|| {
+                enum_calls += 1;
+                Ok(sample.clone())
+            }));
+        }
+
+        assert_eq!(enum_calls, 1);
+        assert_eq!(state.context.epoch(), initial_epoch + 1);
+    }
+
+    #[test]
+    fn refresh_for_motion_reenumerates_once_after_generation_increment() {
+        let mut state = test_capture_state();
+        let mut enum_calls = 0usize;
+        let mut displays = vec![(1u32, (0.0, 0.0, 1920.0, 1080.0))];
+
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(displays.clone())
+        }));
+        assert_eq!(enum_calls, 1);
+        assert!(state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(displays.clone())
+        }));
+        assert_eq!(enum_calls, 1);
+
+        state.rearm_pos = Some(Position::Right);
+        let epoch_before_change = state.context.epoch();
+        displays = vec![(1u32, (0.0, 0.0, 2560.0, 1440.0))];
+        state.display_generation.fetch_add(1, Ordering::Release);
+
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(displays.clone())
+        }));
+        assert_eq!(enum_calls, 2);
+        assert_eq!(state.context.epoch(), epoch_before_change + 1);
+        assert_eq!(state.rearm_pos, None);
+        assert_eq!(
+            state.bounds,
+            Bounds {
+                xmin: 0.0,
+                xmax: 2560.0,
+                ymin: 0.0,
+                ymax: 1440.0,
+            }
+        );
+        assert_eq!(state.display_geometry, displays);
+
+        for _ in 0..10 {
+            assert!(state.refresh_for_motion_with(|| {
+                enum_calls += 1;
+                Ok(displays.clone())
+            }));
+        }
+        assert_eq!(enum_calls, 2);
+    }
+
+    #[test]
+    fn display_reconfiguration_callback_invalidates_and_avoids_duplicate_refresh() {
+        const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
+        let mut state = test_capture_state();
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
+        let notifications = DisplayNotifications {
+            notify: notify_tx,
+            context: state.context.clone(),
+            changing: state.display_changing.clone(),
+            generation: state.display_generation.clone(),
+        };
+        let user_info = (&notifications as *const DisplayNotifications) as *mut c_void;
+
+        let mut enum_calls = 0usize;
+        let initial = vec![(1u32, (0.0, 0.0, 1920.0, 1080.0))];
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(initial.clone())
+        }));
+        assert_eq!(enum_calls, 1);
+
+        // Begin reconfiguration: sets changing, increments generation, invalidates context,
+        // does not emit ProducerEvent::DisplayReconfigured.
+        display_reconfiguration_callback(1, K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG, user_info);
+        assert!(state.display_changing.load(Ordering::Acquire));
+        assert_eq!(state.display_generation.load(Ordering::Acquire), 1);
+        assert!(notify_rx.try_recv().is_err());
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(initial.clone())
+        }));
+        assert_eq!(enum_calls, 1);
+
+        // Complete reconfiguration: clears changing, increments generation, invalidates context,
+        // and emits ProducerEvent::DisplayReconfigured.
+        let updated = vec![(1u32, (0.0, 0.0, 3840.0, 2160.0))];
+        display_reconfiguration_callback(1, 0, user_info);
+        assert!(!state.display_changing.load(Ordering::Acquire));
+        assert_eq!(state.display_generation.load(Ordering::Acquire), 2);
+        assert!(matches!(
+            notify_rx.try_recv(),
+            Ok(ProducerEvent::DisplayReconfigured)
+        ));
+
+        // Idle DisplayReconfigured refreshes once; subsequent motion hits cache.
+        assert!(
+            state
+                .refresh_bounds_if_stale_with(|| {
+                    enum_calls += 1;
+                    Ok(updated.clone())
+                })
+                .unwrap()
+        );
+        assert_eq!(enum_calls, 2);
+        assert!(state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(updated.clone())
+        }));
+        assert_eq!(enum_calls, 2);
+
+        // If motion refreshes first after a reconfiguration, DisplayReconfigured skips duplicate IPC.
+        let updated_again = vec![(1u32, (0.0, 0.0, 2560.0, 1440.0))];
+        display_reconfiguration_callback(1, 0, user_info);
+        assert!(matches!(
+            notify_rx.try_recv(),
+            Ok(ProducerEvent::DisplayReconfigured)
+        ));
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(updated_again.clone())
+        }));
+        assert_eq!(enum_calls, 3);
+        assert!(
+            !state
+                .refresh_bounds_if_stale_with(|| {
+                    enum_calls += 1;
+                    Ok(updated_again.clone())
+                })
+                .unwrap()
+        );
+        assert_eq!(enum_calls, 3);
+    }
+
+    #[test]
+    fn refresh_for_motion_retries_when_reconfiguration_races_enumeration() {
+        let mut state = test_capture_state();
+        let generation = state.display_generation.clone();
+        let initial = vec![(1u32, (0.0, 0.0, 1920.0, 1080.0))];
+        let updated = vec![(1u32, (0.0, 0.0, 2560.0, 1440.0))];
+        let mut enum_calls = 0usize;
+
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(initial.clone())
+        }));
+        assert_eq!(enum_calls, 1);
+
+        // Trigger a reconfiguration, then simulate another reconfiguration racing mid-enumeration.
+        generation.fetch_add(1, Ordering::Release);
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            generation.fetch_add(1, Ordering::Release);
+            Ok(initial.clone())
+        }));
+        assert_eq!(enum_calls, 2);
+        assert_ne!(
+            state.cached_display_generation,
+            generation.load(Ordering::Acquire)
+        );
+
+        // Next motion re-enumerates because the raced snapshot did not advance the cached generation.
+        assert!(!state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(updated.clone())
+        }));
+        assert_eq!(enum_calls, 3);
+        assert_eq!(
+            state.cached_display_generation,
+            generation.load(Ordering::Acquire)
+        );
+
+        // Subsequent motion hits cache.
+        assert!(state.refresh_for_motion_with(|| {
+            enum_calls += 1;
+            Ok(updated.clone())
+        }));
+        assert_eq!(enum_calls, 3);
+    }
+
+    #[test]
+    fn refresh_for_motion_retries_after_transient_empty_enumeration() {
+        let mut state = test_capture_state();
+        let initial_epoch = state.context.epoch();
+        let enum_calls = std::cell::Cell::new(0usize);
+        let expected = vec![(1u32, (0.0, 0.0, 1920.0, 1080.0))];
+
+        let enumerate = || {
+            let call = enum_calls.get() + 1;
+            enum_calls.set(call);
+            if call >= 3 {
+                Ok(expected.clone())
+            } else {
+                Ok(Vec::new())
+            }
+        };
+
+        assert!(!state.refresh_for_motion_with(enumerate));
+        assert_eq!(enum_calls.get(), 1);
+        assert!(!state.bounds_ready);
+        assert_eq!(state.context.epoch(), initial_epoch);
+
+        assert!(!state.refresh_for_motion_with(enumerate));
+        assert_eq!(enum_calls.get(), 2);
+        assert!(!state.bounds_ready);
+        assert_eq!(state.context.epoch(), initial_epoch);
+
+        assert!(!state.refresh_for_motion_with(enumerate));
+        assert_eq!(enum_calls.get(), 3);
+        assert!(state.bounds_ready);
+        assert_eq!(state.context.epoch(), initial_epoch + 1);
+        assert_eq!(state.display_geometry, expected);
+
+        assert!(state.refresh_for_motion_with(enumerate));
+        assert_eq!(enum_calls.get(), 3);
+    }
+
+    #[test]
+    fn covering_bounds_single_pass_rejects_invalid_and_empty_inputs() {
+        assert_eq!(covering_bounds([]), None);
+        assert_eq!(covering_bounds([(0.0, 0.0, 0.0, 100.0)]), None);
+        assert_eq!(covering_bounds([(0.0, 0.0, 100.0, -1.0)]), None);
+        assert_eq!(covering_bounds([(f64::INFINITY, 0.0, 100.0, 100.0)]), None);
+        assert_eq!(covering_bounds([(f64::MAX, 0.0, f64::MAX, 100.0)]), None);
+        assert_eq!(
+            covering_bounds([(0.0, 0.0, 100.0, 100.0), (0.0, 0.0, f64::NAN, 100.0)]),
+            None
+        );
+        assert_eq!(
+            covering_bounds([(0.0, 0.0, 1280.0, 800.0), (-1920.0, -200.0, 1920.0, 1080.0),]),
+            Some(Bounds {
+                xmin: -1920.0,
+                xmax: 1280.0,
+                ymin: -200.0,
+                ymax: 880.0,
+            })
+        );
     }
 
     #[derive(Debug, Default)]
