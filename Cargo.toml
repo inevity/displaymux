@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "displaymux-contract",
     "lan-mouse",
     "lan-mouse/input-capture",
     "lan-mouse/input-emulation",
