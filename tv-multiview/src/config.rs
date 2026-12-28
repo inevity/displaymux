@@ -18,6 +18,10 @@ pub struct DaemonConfig {
     pub server_host: Host,
     pub controller_token: String,
     pub client_key_path: PathBuf,
+    #[serde(default)]
+    pub tls_cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key_path: Option<PathBuf>,
     pub inputs: BTreeMap<Host, String>,
     #[serde(default)]
     pub wake_on_lan: BTreeMap<Host, String>,
@@ -108,6 +112,24 @@ impl DaemonConfig {
         if self.controller_token.is_empty() {
             return Err(ConfigError::EmptyControllerToken);
         }
+        match (self.tls_cert_path.as_ref(), self.tls_key_path.as_ref()) {
+            (Some(cert), Some(key)) => {
+                if cert.as_os_str().is_empty() {
+                    return Err(ConfigError::EmptyTlsPath("tls_cert_path"));
+                }
+                if key.as_os_str().is_empty() {
+                    return Err(ConfigError::EmptyTlsPath("tls_key_path"));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ConfigError::IncompleteTlsConfig);
+            }
+            (None, None) => {
+                if !self.bind_address.ip().is_loopback() {
+                    return Err(ConfigError::MissingTlsForNonLoopback(self.bind_address));
+                }
+            }
+        }
         let server_input = self
             .inputs
             .get(&self.server_host)
@@ -149,6 +171,13 @@ impl DaemonConfig {
         Ok(())
     }
 
+    pub fn tls_paths(&self) -> Option<(&Path, &Path)> {
+        match (self.tls_cert_path.as_deref(), self.tls_key_path.as_deref()) {
+            (Some(cert), Some(key)) => Some((cert, key)),
+            _ => None,
+        }
+    }
+
     pub fn input_for(&self, host: Host) -> Option<&str> {
         self.inputs.get(&host).map(String::as_str)
     }
@@ -171,6 +200,12 @@ pub enum ConfigError {
     Toml(#[from] toml::de::Error),
     #[error("controller_token must not be empty")]
     EmptyControllerToken,
+    #[error("TLS certificate and key paths are required when binding to non-loopback address {0}")]
+    MissingTlsForNonLoopback(SocketAddr),
+    #[error("both tls_cert_path and tls_key_path must be set together")]
+    IncompleteTlsConfig,
+    #[error("TLS path {0} must not be empty")]
+    EmptyTlsPath(&'static str),
     #[error("missing HDMI input mapping for server host {0}")]
     MissingInput(Host),
     #[error("HDMI input mapping for {0} is empty")]
@@ -241,6 +276,50 @@ left = "HDMI_2"
         assert!(matches!(
             config.validate(),
             Err(ConfigError::ZeroLimit("reconnect_alert_after"))
+        ));
+    }
+
+    #[test]
+    fn rejects_non_loopback_bind_without_tls() {
+        let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+        config.bind_address = "192.0.2.50:8765".parse().unwrap();
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::MissingTlsForNonLoopback(addr)) if addr == config.bind_address
+        ));
+    }
+
+    #[test]
+    fn accepts_non_loopback_bind_with_tls() {
+        let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+        config.bind_address = "192.0.2.50:8765".parse().unwrap();
+        config.tls_cert_path = Some(PathBuf::from("/tmp/cert.pem"));
+        config.tls_key_path = Some(PathBuf::from("/tmp/key.pem"));
+        config.validate().unwrap();
+        assert_eq!(
+            config.tls_paths(),
+            Some((Path::new("/tmp/cert.pem"), Path::new("/tmp/key.pem")))
+        );
+    }
+
+    #[test]
+    fn rejects_partial_tls_configuration() {
+        let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+        config.tls_cert_path = Some(PathBuf::from("/tmp/cert.pem"));
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::IncompleteTlsConfig)
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_tls_path() {
+        let mut config: DaemonConfig = toml::from_str(VALID).unwrap();
+        config.tls_cert_path = Some(PathBuf::new());
+        config.tls_key_path = Some(PathBuf::from("/tmp/key.pem"));
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::EmptyTlsPath("tls_cert_path"))
         ));
     }
 }

@@ -41,6 +41,14 @@ impl CertificateFingerprint {
         }
         Ok(Self(bytes))
     }
+
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(&other.0)
+            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+            == 0
+    }
 }
 
 impl fmt::Debug for CertificateFingerprint {
@@ -427,6 +435,27 @@ mod tests {
         );
         assert!(CertificateFingerprint::parse("00:11").is_err());
         assert!(CertificateFingerprint::parse(&format!("{}:00", fingerprint)).is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_matches_identical_and_rejects_any_byte_difference() {
+        let server_fp = identity("server").fingerprint();
+        let parsed = CertificateFingerprint::parse(&server_fp.to_string()).unwrap();
+        assert!(server_fp.constant_time_eq(&server_fp));
+        assert!(server_fp.constant_time_eq(&parsed));
+
+        let other_fp = identity("other").fingerprint();
+        assert!(!server_fp.constant_time_eq(&other_fp));
+
+        for index in 0..32 {
+            let mut mutated = server_fp.0;
+            mutated[index] ^= 0x01;
+            let different = CertificateFingerprint(mutated);
+            assert!(
+                !server_fp.constant_time_eq(&different),
+                "expected mismatch when byte {index} differs"
+            );
+        }
     }
 
     #[tokio::test]

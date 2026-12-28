@@ -8,6 +8,7 @@ mod http;
 mod observability;
 mod protocol;
 mod ssap;
+mod tls;
 
 use config::DaemonConfig;
 use domain::ProtocolState;
@@ -27,6 +28,10 @@ async fn run(
     runtime_metrics: observability::RuntimeMetrics,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = DaemonConfig::load()?;
+    let tls_config = match config.tls_paths() {
+        Some((cert_path, key_path)) => Some(tls::load_server_config(cert_path, key_path)?),
+        None => None,
+    };
     let timing = ProtocolTiming {
         command_ms: config.timeouts.command_ms,
         observation_ms: config.timeouts.observation_ms,
@@ -63,14 +68,19 @@ async fn run(
     info!(
         event = "startup",
         bind_address = %config.bind_address,
+        tls_enabled = tls_config.is_some(),
         tv_ip = %config.tv_ip,
         server_host = %config.server_host,
         command_queue = config.limits.command_queue,
         safety_queue = config.limits.safety_queue,
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    if let Some(tls_config) = tls_config {
+        tls::serve_tls(listener, tls_config, app, shutdown_signal()).await?;
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
 
     let _ = coordinator.apply_safety(Event::Shutdown).await;
     ssap_task.abort();

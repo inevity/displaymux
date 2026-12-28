@@ -284,13 +284,34 @@
   tags: [tv_multiview_mutation]
   when: displaymux_host_role == 'controller'
 
-- name: Select Linux controller client-key path
+- name: Select Linux controller client-key and TLS paths
   ansible.builtin.set_fact:
     effective_tv_multiview_client_key_path: >-
       {{ (tv_multiview_client_key_paths | default({})).get(
            inventory_hostname,
            ansible_facts.env.HOME ~ '/.config/lg-buddy/.aiopylgtv.sqlite'
          ) }}
+    effective_tv_multiview_tls_cert_path: "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-cert.pem"
+    effective_tv_multiview_tls_key_path: "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-key.pem"
+  when: displaymux_host_role == 'controller'
+
+- name: Deploy controller TLS certificate on Linux
+  ansible.builtin.copy:
+    src: "{{ tv_multiview_tls_cert_file }}"
+    dest: "{{ effective_tv_multiview_tls_cert_path }}"
+    mode: "0644"
+  register: daemon_tls_cert
+  tags: [tv_multiview_mutation]
+  when: displaymux_host_role == 'controller'
+
+- name: Deploy controller TLS private key on Linux
+  ansible.builtin.copy:
+    src: "{{ tv_multiview_tls_key_file }}"
+    dest: "{{ effective_tv_multiview_tls_key_path }}"
+    mode: "0600"
+  register: daemon_tls_key
+  no_log: true
+  tags: [tv_multiview_mutation]
   when: displaymux_host_role == 'controller'
 
 - name: Verify shared LG client-key database exists
@@ -319,10 +340,14 @@
   tags: [tv_multiview_mutation]
   when: displaymux_host_role == 'controller'
 
-- name: Remove stale Linux controller configuration
+- name: Remove stale Linux controller configuration and TLS material
   ansible.builtin.file:
-    path: "{{ tv_multiview_config_path }}"
+    path: "{{ item }}"
     state: absent
+  loop:
+    - "{{ tv_multiview_config_path }}"
+    - "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-cert.pem"
+    - "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-key.pem"
   when: displaymux_host_role != 'controller'
 
 - name: Deploy role-selected lan-mouse configuration on Linux
@@ -389,6 +414,8 @@
     tv_multiview_runtime_changed: >-
       {{ displaymux_host_role == 'controller'
          and ((tv_multiview_binary_install.changed | default(false))
+         or (daemon_tls_cert.changed | default(false))
+         or (daemon_tls_key.changed | default(false))
          or (daemon_config_template.changed | default(false))
          or (daemon_service_template.changed | default(false))) }}
 
@@ -460,7 +487,9 @@
 - name: Verify daemon health endpoint
   ansible.builtin.uri:
     url: >-
-      http://{{ hostvars[displaymux_controller_inventory_host].ansible_host }}:{{ daemon_port }}/health
+      https://{{ hostvars[displaymux_controller_inventory_host].ansible_host }}:{{ daemon_port }}/health
+    ca_path: "{{ effective_tv_multiview_tls_cert_path }}"
+    validate_certs: true
     status_code: 200
   register: daemon_health
   retries: 10
@@ -472,7 +501,9 @@
 - name: Require synchronized daemon readiness after Linux deployment
   ansible.builtin.uri:
     url: >-
-      http://{{ hostvars[displaymux_controller_inventory_host].ansible_host }}:{{ daemon_port }}/ready
+      https://{{ hostvars[displaymux_controller_inventory_host].ansible_host }}:{{ daemon_port }}/ready
+    ca_path: "{{ effective_tv_multiview_tls_cert_path }}"
+    validate_certs: true
     headers:
       Authorization: "Bearer {{ lookup('ansible.builtin.file', lan_mouse_controller_token_file) | trim }}"
     status_code: 200

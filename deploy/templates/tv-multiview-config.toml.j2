@@ -3,6 +3,8 @@ tv_ip = "{{ tv_ip }}"
 server_host = "controller"
 controller_token = "{{ lookup('ansible.builtin.file', lan_mouse_controller_token_file) | trim }}"
 client_key_path = "{{ effective_tv_multiview_client_key_path }}"
+tls_cert_path = "{{ effective_tv_multiview_tls_cert_path }}"
+tls_key_path = "{{ effective_tv_multiview_tls_key_path }}"
 
 [inputs]
 {% for role in displaymux_host_roles if displaymux_inventory_hosts[role] in tv_inputs %}

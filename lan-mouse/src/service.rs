@@ -2653,6 +2653,8 @@ mod tests {
                 edge_double_tap_ms: 3000,
                 lease_ttl_ms: 10000,
                 renew_interval_ms: 1000,
+                tls_cert_path: None,
+                tls_fingerprint: None,
             })
             .unwrap();
             let mut gate = switch_edge_intent_gate(Some(&controller))

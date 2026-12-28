@@ -339,6 +339,21 @@
     mode: "0700"
   when: displaymux_host_role == 'controller'
 
+- name: Deploy controller TLS certificate on macOS
+  ansible.builtin.copy:
+    src: "{{ tv_multiview_tls_cert_file }}"
+    dest: "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-cert.pem"
+    mode: "0644"
+  when: displaymux_host_role == 'controller'
+
+- name: Deploy controller TLS private key on macOS
+  ansible.builtin.copy:
+    src: "{{ tv_multiview_tls_key_file }}"
+    dest: "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-key.pem"
+    mode: "0600"
+  no_log: true
+  when: displaymux_host_role == 'controller'
+
 - name: Deploy selected macOS controller configuration
   ansible.builtin.template:
     src: templates/tv-multiview-config.toml.j2
@@ -350,13 +365,19 @@
            inventory_hostname,
            ansible_facts.env.HOME ~ '/.config/lg-buddy/.aiopylgtv.sqlite'
          ) }}
+    effective_tv_multiview_tls_cert_path: "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-cert.pem"
+    effective_tv_multiview_tls_key_path: "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-key.pem"
   no_log: true
   when: displaymux_host_role == 'controller'
 
-- name: Remove stale macOS controller configuration
+- name: Remove stale macOS controller configuration and TLS material
   ansible.builtin.file:
-    path: "{{ tv_multiview_config_path }}"
+    path: "{{ item }}"
     state: absent
+  loop:
+    - "{{ tv_multiview_config_path }}"
+    - "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-cert.pem"
+    - "{{ ansible_facts.env.HOME }}/.config/tv-multiview/tls-key.pem"
   when: displaymux_host_role != 'controller'
 
 - name: Deploy bounded macOS log wrapper
