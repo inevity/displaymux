@@ -155,9 +155,22 @@ consumed by this playbook.
    retain the same designated requirement and do not require another grant.
    Replacing the Keychain identity or reinstalling the Mac requires a new
    one-time grant.
-3. **Linux firewall**: admit UDP `4243` for lan-mouse and authenticated TCP
-   `8765` for the controller. macOS and Windows application rules are managed
-   by the playbook; Linux firewall policy remains externally owned.
+3. **Linux and Windows firewalls**: on Linux, admit UDP `4243` for lan-mouse
+   and authenticated TCP `8765` for the controller; Linux firewall policy
+   remains externally owned. macOS and Windows application rules are managed by
+   the playbook. On Windows, the inbound `lan-mouse` (UDP) and
+   `lan-mouse-clipboard` (TCP) rules on `lan_mouse_port` are restricted to the
+   `Private,Domain` network profiles and scoped by `RemoteAddress` to the
+   configured inventory peer IPs (falling back to `LocalSubnet` when peer
+   addresses are not literal IPs). Set
+   `lan_mouse_windows_firewall_remote_addresses` in `group_vars/all.yml` to
+   override the allowed remote addresses (for example `["LocalSubnet"]` or
+   explicit routed/VPN peer IPs/CIDRs). If a Windows host's LAN adapter is set
+   to the `Public` network profile, inbound `lan-mouse` traffic will be blocked
+   until the adapter is switched to `Private`. Verify on Windows with:
+   `Get-NetFirewallRule -Name lan-mouse,lan-mouse-clipboard | Select-Object Name,Enabled,Profile,Direction,Action`
+   and
+   `Get-NetFirewallRule -Name lan-mouse,lan-mouse-clipboard | Get-NetFirewallAddressFilter`.
 
 ## Runtime and logs
 
