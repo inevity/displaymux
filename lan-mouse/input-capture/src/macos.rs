@@ -34,7 +34,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     thread::{self},
@@ -300,11 +300,11 @@ impl CursorController {
         loop {
             let want_captured = self.desired_captured.load(Ordering::Acquire);
             if want_captured {
-                if hw.disassociated && hw.hidden {
-                    return Ok(());
-                }
                 if let Some(pos) = warp_pos.take() {
                     ops.warp(pos)?;
+                }
+                if hw.disassociated && hw.hidden {
+                    return Ok(());
                 }
                 if !hw.disassociated {
                     ops.disassociate()?;
@@ -370,7 +370,9 @@ struct InputCaptureState {
     active_clients: Lazy<HashMap<Position, u64>>,
     context: CaptureContext,
     observed_context_epoch: u64,
+    capture_epoch: u64,
     display_changing: Arc<AtomicBool>,
+    display_generation: Arc<AtomicU64>,
     /// the currently entered capture position, if any
     current_pos: Option<Position>,
     /// released edge waiting for authoritative inward pointer motion
@@ -398,8 +400,10 @@ impl InputCaptureState {
         let mut res = Self {
             active_clients: Lazy::new(HashMap::new),
             observed_context_epoch: context.epoch(),
+            capture_epoch: 0,
             context,
             display_changing: Arc::new(AtomicBool::new(false)),
+            display_generation: Arc::new(AtomicU64::new(0)),
             current_pos: None,
             rearm_pos: None,
             bounds: Bounds::default(),
@@ -499,9 +503,18 @@ impl InputCaptureState {
         self.context.is_current(motion_epoch) && !self.display_changing.load(Ordering::Acquire)
     }
 
-    /// start the input capture state transition and return the edge warp position;
-    /// caller warps once, decouples cursor motion, and hides the cursor outside the state mutex
-    fn start_capture(&mut self, event: &CGEvent, position: Position) -> CGPoint {
+    fn bump_capture_epoch(&mut self) -> u64 {
+        self.capture_epoch = self
+            .capture_epoch
+            .checked_add(1)
+            .expect("capture epoch exhausted");
+        self.capture_epoch
+    }
+
+    /// start the input capture state transition and return the edge warp position
+    /// and capture epoch; caller warps once, decouples cursor motion, and hides
+    /// the cursor outside the state mutex
+    fn start_capture(&mut self, event: &CGEvent, position: Position) -> (CGPoint, u64) {
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -515,7 +528,8 @@ impl InputCaptureState {
         // A queued Grab could otherwise execute after a completed Release.
         self.current_pos = Some(position);
         self.rearm_pos = None;
-        location
+        let epoch = self.bump_capture_epoch();
+        (location, epoch)
     }
 }
 
@@ -549,6 +563,7 @@ fn handle_producer_event_with(
             let released_pos = {
                 let mut state = lock_state(state);
                 let released_pos = state.current_pos.take();
+                state.bump_capture_epoch();
                 state.context.release_delivery();
                 if released_pos.is_some() {
                     state.rearm_pos = released_pos;
@@ -577,32 +592,48 @@ fn handle_producer_event_with(
                 return Ok(());
             }
             let bounds_result = fetch_bounds();
-            let eligible = {
+            let resume_attempt = {
                 let mut state = lock_state(state);
                 state.synchronize_context();
                 if state.display_changing.load(Ordering::Acquire)
                     || state.apply_bounds_update(bounds_result).is_err()
                 {
-                    false
+                    None
                 } else if state.context.is_current(context_epoch)
                     && state.current_pos.is_none()
                     && state.rearm_pos == Some(pos)
                     && state.active_clients.contains_key(&pos)
                 {
+                    state.current_pos = Some(pos);
+                    state.rearm_pos = None;
+                    let resume_epoch = state.bump_capture_epoch();
+                    let delivery_epoch = state.context.delivery_epoch();
                     cursor.set_desired_captured(true);
-                    true
+                    Some((resume_epoch, delivery_epoch))
                 } else {
-                    false
+                    None
                 }
             };
-            if !eligible {
+            let Some((resume_epoch, delivery_epoch)) = resume_attempt else {
                 let _ = completion.send(false);
                 return Ok(());
-            }
+            };
             if let Err(error) = sync_cursor() {
-                {
-                    let state = lock_state(state);
-                    cursor.set_desired_captured(state.current_pos.is_some());
+                let need_restore = {
+                    let mut state = lock_state(state);
+                    if state.current_pos == Some(pos) && state.capture_epoch == resume_epoch {
+                        state.current_pos = None;
+                        state.rearm_pos = Some(pos);
+                        state.bump_capture_epoch();
+                        cursor.set_desired_captured(false);
+                        true
+                    } else {
+                        cursor.set_desired_captured(state.current_pos.is_some());
+                        state.current_pos.is_none()
+                    }
+                };
+                if need_restore {
+                    let _ = sync_cursor();
                 }
                 let _ = completion.send(false);
                 return Err(error);
@@ -610,27 +641,32 @@ fn handle_producer_event_with(
             let outcome = {
                 let mut state = lock_state(state);
                 if state.context.is_current(context_epoch)
-                    && state.current_pos.is_none()
-                    && state.rearm_pos == Some(pos)
+                    && state.context.delivery_epoch() == delivery_epoch
+                    && state.current_pos == Some(pos)
+                    && state.capture_epoch == resume_epoch
                     && state.active_clients.contains_key(&pos)
                 {
                     let source = state
                         .source(pos, context_epoch)
                         .expect("registered position");
                     match event_queue.push(source, CaptureEvent::Begin) {
-                        PushOutcome::Queued => {
-                            state.current_pos = Some(pos);
-                            state.rearm_pos = None;
-                            Ok(true)
-                        }
+                        PushOutcome::Queued => Ok(true),
                         PushOutcome::Overflow => {
                             log::error!(
                                 "failed to queue resumed capture for {pos}: critical event queue overflowed; staying local"
                             );
                             state.current_pos = None;
                             state.rearm_pos = Some(pos);
+                            state.bump_capture_epoch();
                             cursor.set_desired_captured(false);
                             Err(CaptureError::CriticalQueueOverflow)
+                        }
+                        PushOutcome::Closed => {
+                            state.current_pos = None;
+                            state.rearm_pos = Some(pos);
+                            state.bump_capture_epoch();
+                            cursor.set_desired_captured(false);
+                            Ok(false)
                         }
                     }
                 } else {
@@ -670,6 +706,7 @@ fn handle_producer_event_with(
                 let mut need_restore = false;
                 if state.current_pos == Some(p) {
                     state.current_pos = None;
+                    state.bump_capture_epoch();
                     cursor.set_desired_captured(false);
                     need_restore = true;
                 }
@@ -692,6 +729,7 @@ fn handle_producer_event_with(
                 let mut state = lock_state(state);
                 state.current_pos = None;
                 state.rearm_pos = None;
+                state.bump_capture_epoch();
                 cursor.set_desired_captured(false);
             }
             sync_cursor()?;
@@ -704,8 +742,27 @@ fn handle_producer_event_with(
             // active-display bounds outside the state mutex so
             // barrier crossings and the cursor-warp on capture-start
             // use the current geometry without blocking the tap callback.
+            let generation_before = {
+                let state = lock_state(state);
+                let generation = state.display_generation.load(Ordering::Acquire);
+                if state.display_changing.load(Ordering::Acquire) {
+                    log::debug!(
+                        "skipping display bounds refresh while reconfiguration is in progress"
+                    );
+                    return Ok(());
+                }
+                generation
+            };
             let bounds_result = fetch_bounds();
             let mut state = lock_state(state);
+            if state.display_changing.load(Ordering::Acquire)
+                || state.display_generation.load(Ordering::Acquire) != generation_before
+            {
+                log::debug!(
+                    "discarding stale display bounds snapshot after newer display reconfiguration"
+                );
+                return Ok(());
+            }
             state.rearm_pos = None;
             if let Err(e) = state.apply_bounds_update(bounds_result) {
                 log::warn!("failed to refresh display bounds: {e}");
@@ -948,9 +1005,12 @@ fn push_callback_events(
     res_events: &[CaptureEvent],
 ) -> (bool, bool) {
     let mut overflowed = false;
+    let mut closed = false;
     if let Some(source) = retreat_source {
-        if event_queue.push(source, CaptureEvent::EdgeRetreated) == PushOutcome::Overflow {
-            overflowed = true;
+        match event_queue.push(source, CaptureEvent::EdgeRetreated) {
+            PushOutcome::Queued => {}
+            PushOutcome::Overflow => overflowed = true,
+            PushOutcome::Closed => closed = true,
         }
     }
     let drop_event = dispatch_capture_events(
@@ -958,16 +1018,18 @@ fn push_callback_events(
         capture_position,
         res_events,
         |_position, event| {
-            if !overflowed {
+            if !overflowed && !closed {
                 if let Some(source) = source {
-                    if event_queue.push(source, event) == PushOutcome::Overflow {
-                        overflowed = true;
+                    match event_queue.push(source, event) {
+                        PushOutcome::Queued => {}
+                        PushOutcome::Overflow => overflowed = true,
+                        PushOutcome::Closed => closed = true,
                     }
                 }
             }
         },
     );
-    (drop_event, overflowed)
+    (drop_event && !closed, overflowed)
 }
 
 fn fail_closed_on_overflow(
@@ -979,12 +1041,78 @@ fn fail_closed_on_overflow(
     {
         let mut state = lock_state(client_state);
         state.current_pos = None;
+        state.bump_capture_epoch();
         cursor.set_desired_captured(false);
     }
     if let Err(error) = sync_cursor() {
         tracing::warn!(%error, "Could not restore cursor after queue overflow");
     }
     CallbackResult::Keep
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_native_capture_start(
+    client_state: &Mutex<InputCaptureState>,
+    cursor: &CursorController,
+    new_pos: Position,
+    start_epoch: u64,
+    observation_epoch: u64,
+    start_delivery_epoch: u64,
+    sync_enter: impl FnOnce() -> Result<(), CaptureError>,
+    sync_rollback: impl FnOnce() -> Result<(), CaptureError>,
+) -> bool {
+    match sync_enter() {
+        Ok(()) => {
+            let need_rollback = {
+                let state = lock_state(client_state);
+                let still_active = state.current_pos == Some(new_pos)
+                    && state.capture_epoch == start_epoch
+                    && state.context.is_current(observation_epoch)
+                    && state.context.delivery_epoch() == start_delivery_epoch;
+                if still_active {
+                    return true;
+                }
+                let want_captured = state.current_pos.is_some();
+                cursor.set_desired_captured(want_captured);
+                !want_captured
+            };
+            if need_rollback {
+                if let Err(error) = sync_rollback() {
+                    tracing::warn!(
+                        %error,
+                        "Could not restore cursor after concurrent capture release"
+                    );
+                }
+            }
+            false
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Native capture did not start");
+            let need_rollback = {
+                let mut state = lock_state(client_state);
+                if state.current_pos == Some(new_pos) && state.capture_epoch == start_epoch {
+                    state.current_pos = None;
+                    state.bump_capture_epoch();
+                    cursor.set_desired_captured(false);
+                } else if state.current_pos.is_none() && state.rearm_pos == Some(new_pos) {
+                    state.rearm_pos = None;
+                    cursor.set_desired_captured(false);
+                } else {
+                    cursor.set_desired_captured(state.current_pos.is_some());
+                }
+                state.current_pos.is_none()
+            };
+            if need_rollback {
+                if let Err(rollback_error) = sync_rollback() {
+                    tracing::warn!(
+                        %rollback_error,
+                        "Could not restore cursor after failed capture start"
+                    );
+                }
+            }
+            false
+        }
+    }
 }
 
 fn create_event_tap<'a>(
@@ -1046,6 +1174,7 @@ fn create_event_tap<'a>(
                 let mut state = lock_state(&client_state);
                 state.current_pos = None;
                 state.rearm_pos = None;
+                state.bump_capture_epoch();
                 cursor.set_desired_captured(false);
                 state.context.invalidate();
             }
@@ -1088,6 +1217,7 @@ fn create_event_tap<'a>(
             state.synchronize_context();
             if state.display_changing.load(Ordering::Acquire) {
                 state.current_pos = None;
+                state.bump_capture_epoch();
                 cursor.set_desired_captured(false);
                 drop(state);
                 if let Err(error) = cursor.sync() {
@@ -1101,6 +1231,7 @@ fn create_event_tap<'a>(
             state = lock_state(&client_state);
             if !state.complete_motion_refresh(motion_epoch, bounds_result) {
                 state.current_pos = None;
+                state.bump_capture_epoch();
                 cursor.set_desired_captured(false);
                 drop(state);
                 if let Err(error) = cursor.sync() {
@@ -1137,9 +1268,11 @@ fn create_event_tap<'a>(
                 // Did we cross a barrier?
                 capture_position = Some(new_pos);
                 if crossing_requires_native_grab(lan_mouse_event) {
-                    let enter_position = state.start_capture(cg_ev, new_pos);
+                    let (enter_position, start_epoch) = state.start_capture(cg_ev, new_pos);
+                    let start_delivery_epoch = state.context.delivery_epoch();
                     cursor.set_desired_captured(true);
-                    started_native_capture = Some((new_pos, enter_position));
+                    started_native_capture =
+                        Some((new_pos, enter_position, start_epoch, start_delivery_epoch));
                 } else {
                     // Remote motion never grabs the local cursor. Still require an
                     // inward retreat before emitting the next return-edge contact.
@@ -1167,14 +1300,19 @@ fn create_event_tap<'a>(
             retreat_position.and_then(|position| state.source(position, observation_epoch));
         drop(state);
 
-        if let Some((new_pos, enter_position)) = started_native_capture {
-            if let Err(error) = cursor.sync_enter(enter_position) {
-                tracing::warn!(%error, "Native capture did not start");
-                let mut state = lock_state(&client_state);
-                if state.current_pos == Some(new_pos) {
-                    state.current_pos = None;
-                    cursor.set_desired_captured(false);
-                }
+        if let Some((new_pos, enter_position, start_epoch, start_delivery_epoch)) =
+            started_native_capture
+        {
+            if !complete_native_capture_start(
+                &client_state,
+                &cursor,
+                new_pos,
+                start_epoch,
+                observation_epoch,
+                start_delivery_epoch,
+                || cursor.sync_enter(enter_position),
+                || cursor.sync(),
+            ) {
                 return CallbackResult::Keep;
             }
         }
@@ -1250,6 +1388,7 @@ fn event_tap_thread(
             notify: notify_tx.clone(),
             context: state.context.clone(),
             changing: state.display_changing.clone(),
+            generation: state.display_generation.clone(),
         }
     };
 
@@ -1335,6 +1474,7 @@ struct DisplayNotifications {
     notify: UnboundedSender<ProducerEvent>,
     context: CaptureContext,
     changing: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 }
 
 /// Quartz display-reconfiguration callback. Fires twice per change:
@@ -1352,7 +1492,13 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
     // unregistration. Its shared fields support calls from Quartz threads.
     let notifications = unsafe { &*(user_info as *const DisplayNotifications) };
     let beginning = flags & K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG != 0;
-    notifications.changing.store(beginning, Ordering::Release);
+    if beginning {
+        notifications.changing.store(true, Ordering::Release);
+        notifications.generation.fetch_add(1, Ordering::AcqRel);
+    } else {
+        notifications.generation.fetch_add(1, Ordering::AcqRel);
+        notifications.changing.store(false, Ordering::Release);
+    }
     notifications.context.invalidate();
     if beginning {
         return;
@@ -1454,6 +1600,7 @@ impl MacOSInputCapture {
             {
                 let mut state = lock_state(&state);
                 state.current_pos = None;
+                state.bump_capture_epoch();
                 cursor.set_desired_captured(false);
             }
             let _ = cursor.sync();
@@ -1571,12 +1718,29 @@ impl Capture for MacOSInputCapture {
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {
-        self.event_queue.close();
-        let result = self.release().await;
-        self.run_loop.stop();
-        let _ = (&mut self.task).await;
-        result
+        let release_result = self.release().await;
+        terminate_with(
+            &self.event_queue,
+            release_result,
+            || self.run_loop.stop(),
+            async {
+                let _ = (&mut self.task).await;
+            },
+        )
+        .await
     }
+}
+
+async fn terminate_with(
+    event_queue: &EventQueue,
+    release_result: Result<(), CaptureError>,
+    stop_run_loop: impl FnOnce(),
+    wait_task: impl std::future::Future<Output = ()>,
+) -> Result<(), CaptureError> {
+    stop_run_loop();
+    event_queue.close();
+    wait_task.await;
+    release_result
 }
 
 fn poll_event_queue(
@@ -1898,8 +2062,10 @@ mod tests {
         let mut state = InputCaptureState {
             active_clients: Lazy::new(HashMap::new),
             observed_context_epoch: context.epoch(),
+            capture_epoch: 0,
             context,
             display_changing: Arc::new(AtomicBool::new(false)),
+            display_generation: Arc::new(AtomicU64::new(0)),
             current_pos: None,
             rearm_pos: None,
             bounds: Bounds {
@@ -2660,6 +2826,320 @@ mod tests {
             max_latency < Duration::from_millis(10),
             "callback latency exceeded bound: {max_latency:?}"
         );
+    }
+
+    #[test]
+    fn capture_start_does_not_override_concurrent_release_and_returns_passthrough() {
+        let context = CaptureContext::default();
+        let state = Mutex::new(test_state(context.clone()));
+        let cursor = CursorController::new(context.clone());
+        let disassociated = cursor.disassociated_flag();
+        let queue = EventQueue::new();
+        let ops = std::cell::RefCell::new(MockCursorOps::default());
+        let enter = CGPoint::new(1.0, 500.0);
+
+        let (observation_epoch, start_epoch, start_delivery_epoch) = {
+            let mut inner = lock_state(&state);
+            let obs = inner.context.epoch();
+            let delivery = inner.context.delivery_epoch();
+            inner.current_pos = Some(Position::Left);
+            inner.rearm_pos = None;
+            let epoch = inner.bump_capture_epoch();
+            cursor.set_desired_captured(true);
+            (obs, epoch, delivery)
+        };
+
+        let should_publish = complete_native_capture_start(
+            &state,
+            &cursor,
+            Position::Left,
+            start_epoch,
+            observation_epoch,
+            start_delivery_epoch,
+            || {
+                // Capture enter finishes hardware sync, then a concurrent Release
+                // intervenes before the callback re-checks state.
+                cursor.sync_with(Some(enter), &mut *ops.borrow_mut())?;
+                let (tx, rx) = oneshot::channel();
+                handle_producer_event_with(
+                    &state,
+                    &cursor,
+                    ProducerEvent::Release(tx),
+                    &queue,
+                    || unreachable!(),
+                    || cursor.sync_with(None, &mut *ops.borrow_mut()),
+                )?;
+                assert!(rx.blocking_recv().unwrap());
+                Ok(())
+            },
+            || cursor.sync_with(None, &mut *ops.borrow_mut()),
+        );
+
+        let ops = ops.into_inner();
+        assert!(!should_publish);
+        assert_eq!(lock_state(&state).current_pos, None);
+        assert_eq!(lock_state(&state).rearm_pos, Some(Position::Left));
+        assert!(!context.cursor_hidden());
+        assert!(!disassociated.load(Ordering::Acquire));
+        assert_eq!(ops.warps.len(), 1);
+        assert_eq!((ops.warps[0].x, ops.warps[0].y), (enter.x, enter.y));
+        assert_eq!(ops.disassociates, 1);
+        assert_eq!(ops.reassociates, 1);
+        assert_eq!(ops.hides, 1);
+        assert_eq!(ops.shows, 1);
+    }
+
+    #[test]
+    fn capture_start_failure_rolls_back_rearm_pos_and_cursor_after_concurrent_release() {
+        let context = CaptureContext::default();
+        let state = Mutex::new(test_state(context.clone()));
+        let cursor = CursorController::new(context.clone());
+        let disassociated = cursor.disassociated_flag();
+        let queue = EventQueue::new();
+        let ops = std::cell::RefCell::new(MockCursorOps {
+            fail_hide: true,
+            ..Default::default()
+        });
+        let enter = CGPoint::new(1.0, 500.0);
+
+        let (observation_epoch, start_epoch, start_delivery_epoch) = {
+            let mut inner = lock_state(&state);
+            let obs = inner.context.epoch();
+            let delivery = inner.context.delivery_epoch();
+            inner.current_pos = Some(Position::Left);
+            inner.rearm_pos = None;
+            let epoch = inner.bump_capture_epoch();
+            cursor.set_desired_captured(true);
+            (obs, epoch, delivery)
+        };
+
+        let should_publish = complete_native_capture_start(
+            &state,
+            &cursor,
+            Position::Left,
+            start_epoch,
+            observation_epoch,
+            start_delivery_epoch,
+            || {
+                let err = cursor
+                    .sync_with(Some(enter), &mut *ops.borrow_mut())
+                    .unwrap_err();
+                // Simulate a concurrent Release seeing the transient current_pos
+                // and arming rearm_pos before the failed start rolls back.
+                let (tx, rx) = oneshot::channel();
+                handle_producer_event_with(
+                    &state,
+                    &cursor,
+                    ProducerEvent::Release(tx),
+                    &queue,
+                    || unreachable!(),
+                    || cursor.sync_with(None, &mut *ops.borrow_mut()),
+                )
+                .unwrap();
+                assert!(rx.blocking_recv().unwrap());
+                assert_eq!(lock_state(&state).rearm_pos, Some(Position::Left));
+                Err(err)
+            },
+            || cursor.sync_with(None, &mut *ops.borrow_mut()),
+        );
+
+        let ops = ops.into_inner();
+        assert!(!should_publish);
+        assert_eq!(lock_state(&state).current_pos, None);
+        assert_eq!(lock_state(&state).rearm_pos, None);
+        assert!(!context.cursor_hidden());
+        assert!(!disassociated.load(Ordering::Acquire));
+        assert_eq!(ops.disassociates, 1);
+        assert_eq!(ops.reassociates, 1);
+    }
+
+    #[test]
+    fn resume_if_focused_sets_current_pos_before_cursor_sync_and_barrier_still_warps() {
+        let context = CaptureContext::default();
+        let mut inner = test_state(context.clone());
+        inner.rearm_pos = Some(Position::Left);
+        let state = Mutex::new(inner);
+        let cursor = CursorController::new(context.clone());
+        let queue = EventQueue::new();
+        let epoch = context.epoch();
+        let mut ops = MockCursorOps::default();
+        let mut observed_pos_during_sync = None;
+        let mut observed_rearm_during_sync = Some(Position::Left);
+
+        let (tx, rx) = oneshot::channel();
+        handle_producer_event_with(
+            &state,
+            &cursor,
+            ProducerEvent::ResumeIfFocused(Position::Left, epoch, tx),
+            &queue,
+            || {
+                Ok((
+                    Bounds {
+                        xmin: 0.0,
+                        xmax: 1920.0,
+                        ymin: 0.0,
+                        ymax: 1080.0,
+                    },
+                    vec![(1, (0.0, 0.0, 1920.0, 1080.0))],
+                ))
+            },
+            || {
+                let guard = lock_state(&state);
+                observed_pos_during_sync = guard.current_pos;
+                observed_rearm_during_sync = guard.rearm_pos;
+                drop(guard);
+                cursor.sync_with(None, &mut ops)
+            },
+        )
+        .unwrap();
+
+        assert!(rx.blocking_recv().unwrap());
+        assert_eq!(observed_pos_during_sync, Some(Position::Left));
+        assert_eq!(observed_rearm_during_sync, None);
+        assert!(context.cursor_hidden());
+        assert!(ops.warps.is_empty());
+
+        // Even when cursor is already hidden and disassociated, entering via a
+        // barrier crossing must still warp the cursor to the enter position.
+        let enter_pos = CGPoint::new(1.0, 420.0);
+        cursor.sync_with(Some(enter_pos), &mut ops).unwrap();
+        assert_eq!(ops.warps.len(), 1);
+        assert_eq!((ops.warps[0].x, ops.warps[0].y), (enter_pos.x, enter_pos.y));
+    }
+
+    #[test]
+    fn display_reconfigured_discards_stale_bounds_on_concurrent_reconfiguration() {
+        let context = CaptureContext::default();
+        let state = Mutex::new(test_state(context.clone()));
+        let cursor = CursorController::new(context);
+        let queue = EventQueue::new();
+        let initial_bounds = Bounds {
+            xmin: 0.0,
+            xmax: 1920.0,
+            ymin: 0.0,
+            ymax: 1080.0,
+        };
+        let stale_bounds = || {
+            Ok((
+                Bounds {
+                    xmin: -800.0,
+                    xmax: 800.0,
+                    ymin: 0.0,
+                    ymax: 600.0,
+                },
+                vec![(2, (-800.0, 0.0, 1600.0, 600.0))],
+            ))
+        };
+
+        // 1. Reconfiguration already in progress skips fetch_bounds altogether.
+        lock_state(&state)
+            .display_changing
+            .store(true, Ordering::Release);
+        handle_producer_event_with(
+            &state,
+            &cursor,
+            ProducerEvent::DisplayReconfigured,
+            &queue,
+            || unreachable!("fetch_bounds must be skipped while display_changing is true"),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(lock_state(&state).bounds, initial_bounds);
+        lock_state(&state)
+            .display_changing
+            .store(false, Ordering::Release);
+
+        // 2. Reconfiguration starts while fetch_bounds is in flight -> discard stale snapshot.
+        let changing = lock_state(&state).display_changing.clone();
+        let generation = lock_state(&state).display_generation.clone();
+        handle_producer_event_with(
+            &state,
+            &cursor,
+            ProducerEvent::DisplayReconfigured,
+            &queue,
+            || {
+                changing.store(true, Ordering::Release);
+                generation.fetch_add(1, Ordering::AcqRel);
+                stale_bounds()
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(lock_state(&state).bounds, initial_bounds);
+        changing.store(false, Ordering::Release);
+
+        // 3. A newer reconfiguration begins and finishes while fetch_bounds is in flight
+        //    (changing returns to false, generation advances) -> discard stale snapshot.
+        handle_producer_event_with(
+            &state,
+            &cursor,
+            ProducerEvent::DisplayReconfigured,
+            &queue,
+            || {
+                generation.fetch_add(2, Ordering::AcqRel);
+                stale_bounds()
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(lock_state(&state).bounds, initial_bounds);
+    }
+
+    #[test]
+    fn terminate_stops_run_loop_before_closing_queue_and_avoids_overflow_errors() {
+        let context = CaptureContext::default();
+        let source = context.source(Position::Left, 1);
+        let queue = EventQueue::new();
+        assert_eq!(queue.push(source, button_event(1)), PushOutcome::Queued);
+
+        let order = std::cell::RefCell::new(Vec::new());
+        let result = futures::executor::block_on(terminate_with(
+            &queue,
+            Ok(()),
+            || {
+                order.borrow_mut().push("stop_run_loop");
+                // Queue must still be open when run_loop.stop() is invoked.
+                assert_eq!(queue.push(source, button_event(0)), PushOutcome::Queued);
+            },
+            async {
+                // Queue is already closed before awaiting the producer task,
+                // so in-flight pushes see Closed (not Overflow) and consumers unblock.
+                order.borrow_mut().push("wait_task");
+                let (drop_event, overflowed) = push_callback_events(
+                    &queue,
+                    false,
+                    Some(Position::Left),
+                    Some(source),
+                    None,
+                    &[motion_event(5.0)],
+                );
+                assert!(!drop_event);
+                assert!(!overflowed);
+            },
+        ));
+        assert!(result.is_ok());
+        assert_eq!(order.into_inner(), vec!["stop_run_loop", "wait_task"]);
+
+        // Consumer drains queued events cleanly and then observes None (no overflow error).
+        let mut cx = noop_context();
+        assert!(matches!(
+            poll_event_queue(&queue, &mut cx),
+            Poll::Ready(Some(Ok((
+                _,
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Button { state: 1, .. }))
+            ))))
+        ));
+        assert!(matches!(
+            poll_event_queue(&queue, &mut cx),
+            Poll::Ready(Some(Ok((
+                _,
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Button { state: 0, .. }))
+            ))))
+        ));
+        assert!(matches!(
+            poll_event_queue(&queue, &mut cx),
+            Poll::Ready(None)
+        ));
     }
 }
 
