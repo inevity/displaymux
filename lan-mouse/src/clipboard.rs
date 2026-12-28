@@ -1376,6 +1376,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::clipboard_transport::{ClipboardPeerConfig, PeerEndpoint};
+    use crate::notification::SystemNotifier;
 
     struct MemoryBackend {
         generation: u64,
