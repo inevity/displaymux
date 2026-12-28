@@ -511,6 +511,19 @@ impl Config {
         Self::load_from_args(Args::parse())
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            args: Args::parse_from(["lan-mouse"]),
+            cert_path: PathBuf::from("/tmp/lan-mouse-test.pem"),
+            config_path: PathBuf::from("/tmp/lan-mouse-test.toml"),
+            config_dir: PathBuf::from("/tmp"),
+            config_toml: None,
+            watcher: None,
+            watch_rx: None,
+        }
+    }
+
     fn load_from_args(args: Args) -> Result<Self, ConfigError> {
         // --config <file> overrules default location
         let config_path = match args.config.clone() {
