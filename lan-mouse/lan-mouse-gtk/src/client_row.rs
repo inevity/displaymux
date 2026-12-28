@@ -56,7 +56,16 @@ impl ClientRow {
         // bind hostname to title
         let title_binding = client_object
             .bind_property("hostname", self, "title")
-            .transform_to(|_, v: Option<String>| v.or(Some("<span font_style=\"italic\" font_weight=\"light\" foreground=\"darkgrey\">no hostname!</span>".to_string())))
+            .transform_to(|binding, v: Option<String>| {
+                if let Some(row) = binding.target().and_downcast::<Self>() {
+                    if v.is_some() {
+                        row.remove_css_class("hostname-fallback");
+                    } else {
+                        row.add_css_class("hostname-fallback");
+                    }
+                }
+                v.or_else(|| Some("no hostname!".to_string()))
+            })
             .sync_create()
             .build();
 
@@ -135,6 +144,7 @@ impl ClientRow {
         for binding in self.imp().bindings.borrow_mut().drain(..) {
             binding.unbind();
         }
+        self.remove_css_class("hostname-fallback");
     }
 
     pub fn set_active(&self, active: bool) {
