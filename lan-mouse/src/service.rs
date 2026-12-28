@@ -402,6 +402,8 @@ impl Service {
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        log::debug!("flushing pending config writes ...");
+        self.config.shutdown().await;
 
         Ok(())
     }
