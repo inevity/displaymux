@@ -1370,7 +1370,7 @@ mod tests {
         AuthenticatedPeer, AuthorizedPeers, CLIPBOARD_TEXT_V1, CertificateFingerprint,
         ClipboardBackend, ClipboardData, ClipboardHello, ClipboardKind, HandoffEpoch,
         OwnershipEpoch, PeerRegistry, RegistrationOutcome, SnapshotId, SnapshotSequence,
-        read_frame, run_writer, spawn_actor, transport_queues,
+        authenticate_hello, read_frame, run_writer, spawn_actor, transport_queues,
     };
     use std::{net::SocketAddr, time::Duration};
     use tokio_util::sync::CancellationToken;
@@ -1461,8 +1461,9 @@ mod tests {
             offered_capabilities: CLIPBOARD_TEXT_V1,
             max_receive_bytes: 1024,
         };
+        let authenticated_hello = authenticate_hello(authenticated, hello).unwrap();
         match PeerRegistry::default()
-            .register(&authenticated, &hello, 1024)
+            .register(&authenticated_hello, 1024)
             .unwrap()
         {
             RegistrationOutcome::Accepted(peer) => peer,

@@ -20,9 +20,9 @@ pub use frame::{
 };
 pub use peer::{PeerCommand, PeerCoordinator, PeerPreparation};
 pub use tls::{
-    AuthenticatedPeer, AuthorizedPeers, CertificateFingerprint, TlsError, TlsIdentity,
-    authenticate_alpn, authenticate_hello, authenticate_peer_certificates, client_config,
-    clipboard_server_name, server_config,
+    AuthenticatedHello, AuthenticatedPeer, AuthorizedPeers, CertificateFingerprint, TlsError,
+    TlsIdentity, authenticate_alpn, authenticate_hello, authenticate_peer_certificates,
+    client_config, clipboard_server_name, server_config,
 };
 pub use transport::{
     ConnectionId, InboundTransport, NegotiatedPeer, PeerFence, PeerRegistry, RegistrationOutcome,

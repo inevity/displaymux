@@ -1,8 +1,7 @@
 use crate::frame::{encode_message_async, read_next_frame_validated};
 use crate::{
-    AuthenticatedPeer, AuthoritySessionId, ClipboardHello, ClipboardPayload, ClipboardReason,
-    FrameError, FrameMetadata, HandoffEnvelope, HandoffId, HostId, ProcessSessionId, WireMessage,
-    authenticate_hello, write_frame,
+    AuthenticatedHello, AuthoritySessionId, ClipboardPayload, ClipboardReason, FrameError,
+    FrameMetadata, HandoffEnvelope, HandoffId, HostId, ProcessSessionId, WireMessage, write_frame,
 };
 use std::{
     collections::HashMap,
@@ -56,12 +55,12 @@ pub struct PeerRegistry {
 impl PeerRegistry {
     pub fn register(
         &mut self,
-        authenticated_peer: &AuthenticatedPeer,
-        hello: &ClipboardHello,
+        authenticated_hello: &AuthenticatedHello,
         local_max_bytes: usize,
     ) -> Result<RegistrationOutcome, TransportError> {
-        authenticate_hello(authenticated_peer, hello)?;
-        if let Some(active) = self.peers.get(&authenticated_peer.host_id) {
+        let hello = authenticated_hello.hello();
+        let host_id = authenticated_hello.host_id();
+        if let Some(active) = self.peers.get(host_id) {
             if active.process_session_id == hello.process_session_id {
                 return Ok(RegistrationOutcome::DuplicateRejected {
                     active_connection_id: active.connection_id,
@@ -75,7 +74,7 @@ impl PeerRegistry {
         self.next_connection_id = connection_id;
         let peer = NegotiatedPeer {
             connection_id: ConnectionId(connection_id),
-            host_id: authenticated_peer.host_id.clone(),
+            host_id: host_id.clone(),
             process_session_id: hello.process_session_id,
             effective_max_bytes: hello.supports_text_v1().then(|| {
                 local_max_bytes.min(usize::try_from(hello.max_receive_bytes).unwrap_or(usize::MAX))
@@ -622,9 +621,10 @@ fn message_handoff_id(message: &WireMessage) -> Option<HandoffId> {
 mod tests {
     use super::*;
     use crate::{
-        CertificateFingerprint, ClipboardData, ClipboardKind, ClipboardReason, ClipboardText,
-        HandoffEpoch, NativeGeneration, OperationResult, OwnershipEpoch, OwnershipToken,
-        SnapshotId, SnapshotSequence, encode_message, read_frame,
+        AuthenticatedPeer, CertificateFingerprint, ClipboardData, ClipboardHello, ClipboardKind,
+        ClipboardReason, ClipboardText, HandoffEpoch, NativeGeneration, OperationResult,
+        OwnershipEpoch, OwnershipToken, SnapshotId, SnapshotSequence, authenticate_hello,
+        encode_message, read_frame,
     };
     use std::sync::{
         Arc,
@@ -684,26 +684,20 @@ mod tests {
     fn peer_process_replacement_is_deterministic_and_old_disconnect_is_ignored() {
         let mut registry = PeerRegistry::default();
         let peer = authenticated("remote-a");
-        let first = match registry
-            .register(&peer, &hello("remote-a", 11), 64)
-            .unwrap()
-        {
+        let first_hello = authenticate_hello(peer.clone(), hello("remote-a", 11)).unwrap();
+        let first = match registry.register(&first_hello, 64).unwrap() {
             RegistrationOutcome::Accepted(peer) => peer,
             other => panic!("unexpected registration: {other:?}"),
         };
         assert_eq!(first.effective_max_bytes, Some(64));
         assert_eq!(
-            registry
-                .register(&peer, &hello("remote-a", 11), 64)
-                .unwrap(),
+            registry.register(&first_hello, 64).unwrap(),
             RegistrationOutcome::DuplicateRejected {
                 active_connection_id: first.connection_id,
             }
         );
-        let second = match registry
-            .register(&peer, &hello("remote-a", 12), 64)
-            .unwrap()
-        {
+        let second_hello = authenticate_hello(peer, hello("remote-a", 12)).unwrap();
+        let second = match registry.register(&second_hello, 64).unwrap() {
             RegistrationOutcome::Replaced {
                 previous_connection_id,
                 peer,
@@ -719,10 +713,10 @@ mod tests {
 
     #[test]
     fn certificate_host_mismatch_is_rejected_before_registration() {
-        let mut registry = PeerRegistry::default();
+        let registry = PeerRegistry::default();
         assert!(matches!(
-            registry.register(&authenticated("remote-a"), &hello("remote-b", 11), 64),
-            Err(TransportError::Tls(crate::TlsError::HostIdentityMismatch))
+            authenticate_hello(authenticated("remote-a"), hello("remote-b", 11)),
+            Err(crate::TlsError::HostIdentityMismatch)
         ));
         assert!(registry.get(&HostId::from("remote-a")).is_none());
     }
