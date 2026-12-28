@@ -202,7 +202,6 @@ pub struct ProtocolState {
     pub reconnect_total: u64,
     pub switch_count: BTreeMap<Host, u64>,
     pub last_error: Option<String>,
-    pub dropped_logs: u64,
 }
 
 impl ProtocolState {
@@ -271,7 +270,6 @@ impl ProtocolState {
             reconnect_total: 0,
             switch_count,
             last_error: None,
-            dropped_logs: 0,
         }
     }
 
