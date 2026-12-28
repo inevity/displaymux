@@ -727,22 +727,165 @@
     that: win_logs.results | selectattr('stat.exists', 'equalto', true) | list | length == 2
   when: win_interactive_desktop_available
 
-- name: Open Windows Firewall for lan-mouse (UDP {{ lan_mouse_port }})
-  ansible.windows.win_shell: |
-    $existing = Get-NetFirewallRule -Name lan-mouse -ErrorAction SilentlyContinue
-    if (-not $existing) {
-      New-NetFirewallRule -Name lan-mouse -DisplayName lan-mouse -Enabled True -Profile Any -Direction Inbound -Protocol UDP -Action Allow -LocalPort {{ lan_mouse_port }} | Out-Null
-      Write-Output "created"
-    }
-  register: win_firewall
-  changed_when: "'created' in win_firewall.stdout"
+- name: Resolve Windows Firewall peer addresses
+  ansible.builtin.set_fact:
+    win_firewall_override_addresses: >-
+      {{
+        [lan_mouse_windows_firewall_remote_addresses]
+        if (lan_mouse_windows_firewall_remote_addresses | default([], true)) is string
+        else (lan_mouse_windows_firewall_remote_addresses | default([], true))
+      }}
+    win_firewall_peer_hosts: >-
+      {{
+        ([displaymux_inventory_hosts['left'], displaymux_inventory_hosts['right']]
+         if displaymux_host_role == 'controller'
+         else [displaymux_controller_inventory_host])
+        | map('extract', hostvars)
+        | map('default', {})
+        | map(attribute='ansible_host', default='')
+        | map('string')
+        | map('trim')
+        | list
+      }}
 
-- name: Open Windows Firewall for authenticated clipboard (TCP {{ lan_mouse_port }})
+- name: Configure Windows Firewall rules for lan-mouse (UDP and TCP {{ lan_mouse_port }})
   ansible.windows.win_shell: |
-    $existing = Get-NetFirewallRule -Name lan-mouse-clipboard -ErrorAction SilentlyContinue
-    if (-not $existing) {
-      New-NetFirewallRule -Name lan-mouse-clipboard -DisplayName "lan-mouse authenticated clipboard" -Enabled True -Profile Any -Direction Inbound -Protocol TCP -Action Allow -LocalPort {{ lan_mouse_port }} | Out-Null
-      Write-Output "created"
+    $ErrorActionPreference = 'Stop'
+
+    $ruleName = '{{ item.name | replace("'", "''") }}'
+    $displayName = '{{ item.display_name | replace("'", "''") }}'
+    $protocol = '{{ item.protocol | replace("'", "''") }}'
+    $port = '{{ lan_mouse_port | string | replace("'", "''") }}'
+    $desiredProfiles = @('Domain', 'Private')
+
+    $overrideAddresses = @(
+      ('{{ win_firewall_override_addresses | to_json | replace("'", "''") }}' | ConvertFrom-Json) |
+        Where-Object { $null -ne $_ } |
+        ForEach-Object { ([string]$_).Trim() } |
+        Where-Object { $_ -ne '' }
+    )
+
+    function Test-LiteralIpAddress([string]$Value) {
+      $parsed = $null
+      if ($Value -match '^\d+\.\d+\.\d+\.\d+$') {
+        return [System.Net.IPAddress]::TryParse($Value, [ref]$parsed)
+      }
+      if ($Value.Contains(':')) {
+        return [System.Net.IPAddress]::TryParse($Value, [ref]$parsed)
+      }
+      return $false
     }
-  register: win_clipboard_firewall
-  changed_when: "'created' in win_clipboard_firewall.stdout"
+
+    function Normalize-RemoteAddress([string]$Value) {
+      $trimmed = $Value.Trim()
+      if ($trimmed -match '^(\d+\.\d+\.\d+\.\d+)/(\d+)$') {
+        $ip = $Matches[1]
+        $prefix = [int]$Matches[2]
+        if ($prefix -ge 0 -and $prefix -le 32) {
+          if ($prefix -eq 32) {
+            return $ip.ToLowerInvariant()
+          }
+          $maskInt = if ($prefix -eq 0) {
+            [uint32]0
+          } else {
+            [uint32](([uint64][uint32]::MaxValue -shl (32 - $prefix)) -band [uint64][uint32]::MaxValue)
+          }
+          $bytes = [BitConverter]::GetBytes([uint32]$maskInt)
+          [Array]::Reverse($bytes)
+          $mask = ([System.Net.IPAddress]::new([byte[]]$bytes)).IPAddressToString
+          return "$ip/$mask".ToLowerInvariant()
+        }
+      }
+      return $trimmed.ToLowerInvariant()
+    }
+
+    if ($overrideAddresses.Count -gt 0) {
+      $desiredRemoteAddresses = @($overrideAddresses | Sort-Object -Unique)
+    } else {
+      $peerHosts = @(
+        ('{{ win_firewall_peer_hosts | to_json | replace("'", "''") }}' | ConvertFrom-Json) |
+          ForEach-Object { if ($null -eq $_) { '' } else { ([string]$_).Trim() } }
+      )
+      if ($peerHosts.Count -gt 0 -and (@($peerHosts | Where-Object { -not (Test-LiteralIpAddress $_) })).Count -eq 0) {
+        $desiredRemoteAddresses = @($peerHosts | Sort-Object -Unique)
+      } else {
+        $desiredRemoteAddresses = @('LocalSubnet')
+      }
+    }
+
+    $existing = @(Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)
+    if ($existing.Count -eq 0) {
+      New-NetFirewallRule `
+        -Name $ruleName `
+        -DisplayName $displayName `
+        -Enabled True `
+        -Profile Private,Domain `
+        -Direction Inbound `
+        -Protocol $protocol `
+        -Action Allow `
+        -LocalPort $port `
+        -RemoteAddress $desiredRemoteAddresses | Out-Null
+      Write-Output "created"
+    } else {
+      $rule = $existing[0]
+      $portFilter = $rule | Get-NetFirewallPortFilter
+      $addressFilter = $rule | Get-NetFirewallAddressFilter
+
+      $currentProfiles = @(
+        ([string]$rule.Profile) -split ',' |
+          ForEach-Object { $_.Trim() } |
+          Where-Object { $_ -ne '' } |
+          Sort-Object -Unique
+      )
+      $currentLocalPorts = @(
+        $portFilter.LocalPort |
+          ForEach-Object { [string]$_ } |
+          Sort-Object -Unique
+      )
+      $currentRemoteNormalized = @(
+        $addressFilter.RemoteAddress |
+          ForEach-Object { Normalize-RemoteAddress ([string]$_) } |
+          Sort-Object -Unique
+      )
+      $desiredRemoteNormalized = @(
+        $desiredRemoteAddresses |
+          ForEach-Object { Normalize-RemoteAddress $_ } |
+          Sort-Object -Unique
+      )
+
+      $needsUpdate = (
+        ([string]$rule.DisplayName -ne $displayName) -or
+        ([string]$rule.Enabled -ne 'True') -or
+        ([string]$rule.Direction -ne 'Inbound') -or
+        ([string]$rule.Action -ne 'Allow') -or
+        (($currentProfiles -join ',') -ne ($desiredProfiles -join ',')) -or
+        ([string]$portFilter.Protocol -ne $protocol) -or
+        (($currentLocalPorts -join ',') -ne $port) -or
+        (($currentRemoteNormalized -join ',') -ne ($desiredRemoteNormalized -join ','))
+      )
+
+      if ($needsUpdate) {
+        Set-NetFirewallRule `
+          -Name $ruleName `
+          -NewDisplayName $displayName `
+          -Enabled True `
+          -Profile Private,Domain `
+          -Direction Inbound `
+          -Protocol $protocol `
+          -Action Allow `
+          -LocalPort $port `
+          -RemoteAddress $desiredRemoteAddresses | Out-Null
+        Write-Output "updated"
+      }
+    }
+  loop:
+    - name: lan-mouse
+      display_name: lan-mouse
+      protocol: UDP
+    - name: lan-mouse-clipboard
+      display_name: lan-mouse authenticated clipboard
+      protocol: TCP
+  loop_control:
+    label: "{{ item.name }} ({{ item.protocol }}/{{ lan_mouse_port }})"
+  register: win_firewall
+  changed_when: "'created' in win_firewall.stdout or 'updated' in win_firewall.stdout"

@@ -16,6 +16,7 @@ lan_mouse_windows_root: "D:\\lanmouse"
 lan_mouse_windows_install_dir: "{{ lan_mouse_windows_root }}"
 lan_mouse_windows_build_cache: "{{ lan_mouse_windows_root }}\\build"
 lan_mouse_windows_msvc_dir: "{{ lan_mouse_windows_build_cache }}\\msvc"
+lan_mouse_windows_firewall_remote_addresses: []  # Optional RemoteAddress allowlist (IPs, CIDRs, or LocalSubnet); empty derives peer IPs from hostvars or falls back to LocalSubnet.
 lan_mouse_linux_features: "layer_shell_capture,libei_capture,x11_capture,wlroots_emulation,libei_emulation,x11_emulation,rdp_emulation"
 lan_mouse_log_filter: "lan_mouse=info,lan_mouse::clipboard=debug,lan_mouse::clipboard_transport=debug,lan_mouse_clipboard=debug"
 displaymux_host_assignments:
